@@ -73,6 +73,9 @@ eq('重复投递 replayed=true', replay.replayed, true)
 eq('重复投递返回原 sourceId', replay.sourceId, original.sourceId)
 eq('sources 只多一条', sourceCount(), 3)
 
+// 2b. 第 74/8 轮：先补采、后事件时间重放 —— 原行的时间与可信度不得被改写
+// （放在文件末尾跑，避免影响前面按绝对条数写的断言）
+
 // 3. 同身份不同内容：明确冲突，不覆盖
 let conflict = null
 try {
@@ -124,6 +127,36 @@ const results = await Promise.all(
 )
 eq('并发只产生一条', sourceCount(), 5)
 eq('并发里恰好一个首次', results.filter((item) => item.replayed === false).length, 1)
+
+// 5. 第 74/8 轮：先补采、后事件时间重放 —— 原行的时间与可信度不得被改写
+const firstCapture = await core.capture({
+  text: '先补采后事件',
+  sessionRef: 's2b',
+  captureKey: 's2b:1',
+  at: '2026-11-04T10:05:00.000Z',
+  metadata: { dsh: { timeSource: 'capture' } },
+})
+const eventReplay = await core.capture({
+  text: '先补采后事件',
+  sessionRef: 's2b',
+  captureKey: 's2b:1',
+  at: '2026-11-04T10:09:00.000Z',
+  metadata: { dsh: { timeSource: 'event' } },
+})
+eq('补采后事件重放 replayed=true', eventReplay.replayed, true)
+eq('补采后事件重放返回原 sourceId', eventReplay.sourceId, firstCapture.sourceId)
+eq(
+  '原行时间仍是补采时间',
+  String(db.get(`SELECT captured_at FROM sources WHERE source_id = ?`, [firstCapture.sourceId]).captured_at),
+  '2026-11-04T10:05:00.000Z',
+)
+eq(
+  '原行可信度仍是 capture（不被升级）',
+  JSON.parse(
+    String(db.get(`SELECT metadata FROM sources WHERE source_id = ?`, [firstCapture.sourceId]).metadata),
+  ).dsh.timeSource,
+  'capture',
+)
 
 db.close()
 rmSync(dir, { recursive: true, force: true })

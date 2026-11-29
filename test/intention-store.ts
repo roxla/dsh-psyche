@@ -73,8 +73,8 @@ function choose(intentionId: string, choice: ChoiceDecision['choice'] = 'interna
 await test('Schema v36 建出两张意愿表', async () => {
   const f = await setup()
   try {
-    assert.equal(SCHEMA_VERSION, 42)
-    assert.equal(EXPECTED_TABLE_COUNT, 81)
+    assert.equal(SCHEMA_VERSION, 48)
+    assert.equal(EXPECTED_TABLE_COUNT, 85)
     const names = f.db
       .all<{ name: string }>(`SELECT name FROM sqlite_master WHERE type='table' AND name IN ('intentions','intention_events')`)
       .map((row) => row.name)

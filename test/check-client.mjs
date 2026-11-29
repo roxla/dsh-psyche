@@ -21,9 +21,9 @@ const marks = {
   // 花费页（参考 dsh-qq-main 控制台）：区间标签与走势图标题必须在，否则等于页签是空的
   spendTab: text.includes('消耗走势'),
   spendRange: text.includes('30 天'),
-  // 口径必须是「心灵自己花的钱」：空态卡与「不含对话」的说明是这条口径的可见证据
+  // 口径必须是「灵伴自己花的钱」：空态卡与「不含对话」的说明是这条口径的可见证据
   spendSelfScope: text.includes('不含对话本身的消耗'),
-  spendSelfEmpty: text.includes('还没有心灵自己的消耗'),
+  spendSelfEmpty: text.includes('还没有灵伴自己的消耗'),
   // C2-D：每轮末尾的记忆标签必须注册到 turnTail，并只读 injection 回执接口
   memoryChip: text.includes('conversation.chat.turnTail'),
   memoryChipLabel: text.includes('记忆上下文'),
@@ -39,8 +39,98 @@ const marks = {
   qqTab: text.includes("'qq'"),
   qqCounts: text.includes('未授权私聊'),
   qqLogs: text.includes('运行日志'),
-  qqReadonly: !text.includes('send_private_msg') && !text.includes('启动 SnowLuma'),
+  // QQ-UI-2c：进程控制从控制中心搬到页内（第 107/8 轮批准），客户端仍然不许直接发 QQ 消息；
+  // 进程与名单类写操作一律走带令牌的 /api/psyche/qq/admin/* 路由。
+  qqReadonly: !text.includes('send_private_msg') && text.includes('/api/psyche/qq/admin/snowluma'),
   pendingReminders: text.includes('待投递提醒'),
+  // Assemblies：组装回执检查器从 QQ 控制中心迁到运维页（只读、首次展开才读），
+  // 端点、卡片标题与「按需加载」的入口文案三者必须同时在，否则等于卡片被悄悄摘掉。
+  assemblyEndpoint: text.includes('/api/psyche/assemblies'),
+  assemblyCard: text.includes('提示词装配'),
+  assemblyLazy: text.includes('展开最近 20 条'),
+  // 第 141 轮：迁移不许丢授权（取数要带管理令牌），QQ 诊断页要留入口指引。
+  assemblyToken: text.includes('ensureAssemblyToken') && text.includes('x-psyche-admin'),
+  assemblyPointer: text.includes('提示词装配') && text.includes('去运维页'),
+  // UI-1A：卡片与表格收成一组公共类，两套实现（shared 的 card 与设置页的 consoleCard）都要落到
+  // `.lb-card*`，否则说明又有人写回一份内联样式，深蓝科技风会再次分裂。
+  ui1aCard: text.includes('.lb-card') && text.includes('lb-card-title'),
+  ui1aCardShared: text.includes("className: 'lb-card'"),
+  ui1aTable: text.includes('.lb-table'),
+  // 第 152 轮：`.lb-pill` 必须是**真接上**的（产物里有 className 调用），不能只定义一段没人用的 CSS。
+  ui1aPill: text.includes('.lb-pill') && text.includes("className: 'lb-pill'"),
+  // 第 152 轮：兜底配色只许长在公共变量层——深色主题下的深蓝兜底与浅色兜底都要在，
+  // 且卡片类里不许再出现写死的 hex（否则等于绕过变量层各画一套）。
+  ui1aDarkFallback: text.includes('prefers-color-scheme: dark') && text.includes('#0b1220') && text.includes('#f4f6f9'),
+  // UI-1A：一级页签保持六项且顺序固定（花费仍在一级，2026-11-26 用户指令优先于 v4.3 §2.2 的五页收编）。
+  // UI-1B：时段编辑器的两种视图都必须进产物——网格是 7 行 × 24 格的**真按钮**（键盘与鼠标
+  // 走同一个 onClick），文本与网格共享一份草稿；少了任何一个，VIS-04/VIS-06 就不成立。
+  ui1bGrid: text.includes("id: 'lb-sched-cell-'") && text.includes('.lb-sched-cell') && text.includes("'aria-pressed'") && text.includes('.lb-sched-cell[aria-pressed=true]'),
+  ui1bPane: text.includes("id: 'lb-sched-pane-text'") && text.includes("id: 'lb-sched-pane-grid'") && text.includes("id: 'lb-sched-lines'"),
+  ui1bDraft: text.includes('applyScheduleDraft(') && text.includes('qqToggleHour(') && text.includes('qqLinesToWindows('),
+  // 第 153 轮复核：网格要有行列语义与方向键移格，文本解析失败要有可见错误且不许被旧草稿覆盖。
+  ui1bKeys: text.includes("role: 'grid'") && text.includes("role: 'gridcell'") && text.includes('qqStepCell(') &&
+    text.includes("id: 'lb-sched-text-error'") && text.includes("if (scheduleTextError !== '')"),
+  // QQ-UI-3a：诊断行要有可读摘要、行内详情、深链按钮，并且详情明确标「当时未记录」。
+  ui3aDiag: text.includes('lb-diag-summary-') && text.includes('lb-diag-detail-') &&
+    text.includes('lb-diag-open-') && text.includes('查看对象策略') &&
+    text.includes('策略来源：当时未记录') && text.includes('允许时段：当时未记录'),
+  // QQ-UI-3b：联系人策略要有对象表、可开抽屉、对象已移除时的提示，且额度如实标「未接入」。
+  ui3bObjects: text.includes('lb-object-table') && text.includes('lb-object-drawer') &&
+    text.includes('lb-object-missing') && text.includes('lb-object-limit-input') &&
+    text.includes('contact-limits') && text.includes('—（不适用）'),
+  // 第 172 轮：诊断分类要是有状态的筛选（按钮带 aria-pressed，列表按它过滤）。
+  ui3bCats: text.includes('lb-diag-cat-') && text.includes("'aria-pressed': diagCategory === name") &&
+    text.includes('qqDiagReason(item).category === diagCategory'),
+  // QQ-UI-3c：模型页先回答「配置在哪、对谁生效」——宿主配置文件 / 新建 Agent 的配置 / 适用范围说明。
+  ui3cEffective: text.includes('QQ 模型配置与适用范围') && text.includes('宿主当前配置') &&
+    text.includes('新建 QQ Agent 的模型配置') && text.includes('lb-model-scope-note') &&
+    text.includes('已保存的推理档位') && text.includes('modelEffective?.host'),
+  // QQ-UI-3d：运行日志是整宽表格（时间/级别/内容三列、行 id 带 seq）、清空按钮改名、
+  // 暂停时记下并恢复滚动位置、详情直接显示结构化原因码与对象（没有就写未记录）。
+  ui3dLogs: text.includes('lb-log-table') && text.includes('lb-log-row-${item.seq}') &&
+    text.includes("h('span', null, '时间')") && text.includes('lb-log-clear') &&
+    text.includes('清空当前视图') && text.includes('logScrollerRef') && text.includes('logScrollTop') &&
+    text.includes('lb-log-detail-reason') && text.includes('lb-log-detail-object') &&
+    text.includes("selectedLog.reason ?? '未记录'"),
+  // QQ-UI-3e：运行概览的三个计数是可点的按钮（收到不做假链接）、计数与事件口径不同要写在界面上；
+  // 每个入口按计数来源预设「方向 / 对象 / 结果」并清掉无关筛选（第 179 轮），工作区四行各带 id。
+  ui3eOps: text.includes('lb-stat-${key}') && text.includes('lb-stat-hint') &&
+    text.includes('lb-stat-received') === false &&
+    text.includes('setFilterResult(preset.result)') && text.includes('setFilterDirection(preset.direction)') &&
+    text.includes('setFilterTarget(preset.target)') && text.includes("setDiagCategory('全部')") &&
+    text.includes('setFilterContact(\'\')') && text.includes("setQqSection('events')") &&
+    text.includes("direction: 'in', target: 'private'") &&
+    text.includes('lb-ws-four') && text.includes('lb-ws-target') && text.includes('lb-ws-receipt') &&
+    text.includes('lb-ws-verify') && text.includes('lb-ws-readback') && text.includes('最近有效读回'),
+  // QQ-UI-3f：对象表列宽交给 CSS 类（行内不再写死六列），单列时把列名显示出来；
+  // 抽屉标题与动作行各带标记并贴住两端，Esc 与「关闭」走同一条出口；
+  // 第 181 轮：底栏也要能直接保存，行用 data-object-row-key，找回按钮只认 button[data-object-key]。
+  // 第 182 轮：按下标兜底前必须先核对对象键，核对不过就回对象表的稳定入口（联系人策略页签有 id）。
+  ui3fResponsive: text.includes('lb-obj-head') && text.includes('lb-obj-row') &&
+    text.includes('lb-obj-cell-label') && text.includes('lb-object-drawer-actions') &&
+    text.includes("'data-dsh-part': 'drawer-head'") && text.includes("'data-dsh-part': 'drawer-actions'") &&
+    text.includes('closeObjectDrawer') && text.includes("event?.key ?? ''") &&
+    // 用户 m16579：白名单吃逗号、时段可直接按对象新增、这一页不再有黑名单写入口。
+    text.includes('lb-sched-pick') && text.includes('splitAccessList') &&
+    text.includes('逗号或换行分隔') && text.includes('把号码从白名单里移出就等于拉黑它') &&
+    text.includes('lb-blocked') === false &&
+    text.includes('lb-object-drawer-save') && text.includes('保存时段') &&
+    text.includes('data-object-row-key') && text.includes('button[data-object-key=') &&
+    text.includes('void saveSchedule(drawerRow.key)') &&
+    text.includes("id: 'lb-qq-tab-' + id") && text.includes('objectDrawerIndex') &&
+    text.includes("getAttribute?.('data-object-key') === key") &&
+    text.includes("getElementById('lb-qq-tab-contacts')") &&
+    text.includes("gridTemplateColumns: '1.3fr 0.8fr 1.5fr 1fr 1fr 0.6fr'") === false,
+  ui1aTabs: (() => {
+    const wanted = ['概览', '记忆', '情绪', '花费', 'QQ', '设置']
+    let from = 0
+    for (const label of wanted) {
+      const at = text.indexOf(`label: '${label}'`, from)
+      if (at === -1) return false
+      from = at + 1
+    }
+    return true
+  })(),
 }
 console.log(JSON.stringify({ file, bytes: Buffer.byteLength(text), bad, hasEsm, loads, marks }, null, 2))
 if (bad || hasEsm || !loads || Object.values(marks).some((ok) => !ok)) process.exitCode = 1

@@ -13,7 +13,9 @@ import {
   QqLogBuffer,
   buildQqAdminPayload,
   formatQqLogLine,
+  logExtraFromDetail,
   maskQqId,
+  recordConfigEvent,
   redactQqLog,
 } from '../dist/lib/qq-admin.js'
 
@@ -62,6 +64,43 @@ const flush = async () => {
   ok('B4 长数字按 ID 脱敏', !digits.includes('123456789'), digits)
   const plain = redactQqLog('[psyche][qq] OneBot WS 已连接')
   eq('B5 普通文本不变', plain, '[psyche][qq] OneBot WS 已连接')
+  // DG-09：运行日志出口与诊断聚合同样不许留凭证——这里补三条最容易被漏掉的形态。
+  const hex = redactQqLog('管理请求失败 token=0123456789abcdef0123456789abcdef0123456789abcdef')
+  ok('B6 48 位十六进制令牌被替换', !hex.includes('0123456789abcdef0123456789abcdef'), hex)
+  const header = redactQqLog('x-psyche-admin: deadbeefcafe 被拒绝')
+  ok('B7 管理令牌头值被替换', !header.includes('deadbeefcafe'), header)
+  const sk = redactQqLog('模型调用失败 key=sk-live-abcdef123456')
+  ok('B8 sk- 密钥串被替换', !sk.includes('sk-live-abcdef123456'), sk)
+}
+
+// ── B9–B11. 配置生命周期事件去重（第 116/8 轮）────────────────────────────
+{
+  const buffer = new QqLogBuffer()
+  let sig = ''
+  sig = recordConfigEvent(buffer, sig, 'applied', 1, null)
+  eq('B9 首次应用记一行', buffer.size, 1)
+  // 轮询只是读 snapshot，不会 push；再算一次同样的事件签名必须丢弃。
+  sig = recordConfigEvent(buffer, sig, 'applied', 1, null)
+  eq('B10 同一事件重复上报不追加', buffer.size, 1)
+  sig = recordConfigEvent(buffer, sig, 'applied', 2, null)
+  eq('B11 revision 变化才追加', buffer.size, 2)
+  const lines = buffer.snapshot().map((entry) => entry.message)
+  ok('B11 日志里带 revision', lines[1].includes('revision=2'), lines.join(' | '))
+
+  // 第 117/8 轮：另外两种状态也必须留痕，否则「已保存未应用」和「失败后恢复」
+  // 在日志里与普通保存长得一样，排障分不出来。
+  sig = recordConfigEvent(buffer, sig, 'pending', 3, '桥接未连接')
+  const pendingEntry = buffer.snapshot()[buffer.size - 1]
+  eq('B12 已保存未应用记一行 warn', pendingEntry.level, 'warn')
+  ok('B12 日志写明尚未应用', pendingEntry.message.includes('尚未应用'), pendingEntry.message)
+
+  sig = recordConfigEvent(buffer, sig, 'failed', 4, '桥断了')
+  sig = recordConfigEvent(buffer, sig, 'recovered', 4, '此前应用失败已恢复')
+  const recoveredEntry = buffer.snapshot()[buffer.size - 1]
+  ok('B13 失败后恢复单独记一条', recoveredEntry.message.includes('已恢复应用'), recoveredEntry.message)
+  const before = buffer.size
+  recordConfigEvent(buffer, sig, 'recovered', 4, '此前应用失败已恢复')
+  eq('B14 恢复事件的重复上报同样被去重', buffer.size, before)
 }
 
 // ── C. Ring buffer ──────────────────────────────────────────────────────────
@@ -85,6 +124,16 @@ const flush = async () => {
   secret.push('info', 'token=abc123456，账号 123456789')
   const stored = secret.snapshot()[0].message
   ok('C7 入环前已脱敏', !stored.includes('abc123456') && !stored.includes('123456789'), stored)
+
+  // ── C8–C11（QQ-UI-3d）：结构化字段只认调用方给的值，并且同样脱敏 ──
+  const structured = new QqLogBuffer()
+  const withExtra = structured.push('warn', '联系人策略抑制', undefined as any, { reason: 'contact-suppressed', object: '123456789' })
+  eq('C8 结构化原因码原样带出', withExtra.reason, 'contact-suppressed')
+  ok('C9 结构化对象同样打码', (withExtra.object ?? '').includes('*') && !(withExtra.object ?? '').includes('123456789'), withExtra.object)
+  const plain = structured.push('info', '没有结构化字段')
+  ok('C10 没给就不写键（不是空串占位）', plain.reason === undefined && plain.object === undefined, JSON.stringify(plain))
+  const redacted = structured.push('error', '失败', undefined as any, { reason: 'token=abc123456' })
+  ok('C11 原因码也走脱敏', !(redacted.reason ?? '').includes('abc123456'), redacted.reason)
 }
 
 // ── D. 行格式 ───────────────────────────────────────────────────────────────
@@ -92,6 +141,11 @@ const flush = async () => {
   eq('D1 无 detail 原样', formatQqLogLine('hello'), 'hello')
   const withDetail = formatQqLogLine('投递失败', { sessionId: 'qq-private-1', error: 'boom' })
   ok('D2 detail 被 JSON 化', withDetail.includes('qq-private-1') && withDetail.includes('boom'), withDetail)
+  // ── D3–D6（QQ-UI-3d）：结构化字段只从明确的键取，不从正文反推 ──
+  eq('D3 detail.reason 直接成为原因码', logExtraFromDetail({ reason: 'rate-limited' }), { reason: 'rate-limited' })
+  eq('D4 contactRef 就是对象', logExtraFromDetail({ contactRef: '17***22', reason: 'suppressed' }), { reason: 'suppressed', object: '17***22' })
+  eq('D5 不相干的键不进结构化', logExtraFromDetail({ sessionId: 's1', error: 'boom' }), {})
+  eq('D6 没有 detail 时是空对象', logExtraFromDetail(undefined), {})
 }
 
 // ── E. payload 组装 ─────────────────────────────────────────────────────────

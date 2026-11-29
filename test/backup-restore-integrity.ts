@@ -159,7 +159,7 @@ async function main() {
   const forgottenHead = before.heads.find((row) => row.state === 'forgotten')
   ok('备份前遗忘状态在', forgottenHead !== undefined, before.heads)
 
-  writeFileSync(join(sourceDir, 'identity.md'), '# 心灵\n\n她是深海里的鲸。\n', 'utf8')
+  writeFileSync(join(sourceDir, 'identity.md'), '# 灵伴\n\n她是深海里的鲸。\n', 'utf8')
   const archive = createArchive({
     db,
     dataDir: sourceDir,

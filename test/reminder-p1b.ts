@@ -313,7 +313,7 @@ console.log('[B8] 规则变更与暂停（第 9 轮第 4 条）')
       return plan.until
     },
   })
-  const delivery = createReminderDelivery({
+  const delivery = createReminderDelivery({ isAllowed: () => true,
     db,
     personaId: 'main',
     ownerId: 'owner',
@@ -392,7 +392,7 @@ console.log('[B8] 规则变更与暂停（第 9 轮第 4 条）')
       return new Date(plan.until)
     },
   }
-  const delivery = createReminderDelivery({
+  const delivery = createReminderDelivery({ isAllowed: () => true,
     db, personaId: 'main', ownerId: 'owner',
     bridge: () => bridge,
     now: () => new Date(clock),

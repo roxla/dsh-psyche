@@ -89,7 +89,7 @@ async function main() {
 
   setEpoch(7) // 撤权 + 重新授权，代次涨过一轮
 
-  const delivery = createReminderDelivery({
+  const delivery = createReminderDelivery({ isAllowed: () => true,
     db, personaId: 'main', ownerId: 'main',
     bridge: () => ({ transportId: 'probe-transport', accessEpochOf: () => 7 }),
     enqueue: (input) => enqueueReminderReply(input as never),

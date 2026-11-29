@@ -164,7 +164,7 @@ async function main(): Promise<void> {
     await test('保存产生 revision 1，并回传 checkpointId', async () => {
       const reply = await ui.save({
         draftKey,
-        canonicalName: '心灵',
+        canonicalName: '灵伴',
         workspaceKey: 'ws-ui',
         branchKey: 'main',
         currentGoal: '做完手动交接 UI',
@@ -187,7 +187,7 @@ async function main(): Promise<void> {
       const before = snapshotCounts(fixture.db)
       const reply = await ui.save({
         draftKey,
-        canonicalName: '心灵',
+        canonicalName: '灵伴',
         workspaceKey: 'ws-ui',
         branchKey: 'main',
         currentGoal: '做完手动交接 UI',
@@ -242,7 +242,7 @@ async function main(): Promise<void> {
         // 所以用「不存在的 draftKey」等价验证 —— 真实重启后旧键必然落到这个分支。
         const stale = await ui2.save({
           draftKey: 'drf_never_issued',
-          canonicalName: '心灵',
+          canonicalName: '灵伴',
           branchKey: 'main',
           currentGoal: 'x',
           completed: [],
@@ -270,7 +270,7 @@ async function main(): Promise<void> {
       const empty = await ui.preview(sessionId)
       const reply = await ui.save({
         draftKey: empty.body.draftKey,
-        canonicalName: '心灵',
+        canonicalName: '灵伴',
         branchKey: 'main',
         currentGoal: '',
         completed: [],
@@ -292,7 +292,7 @@ async function main(): Promise<void> {
       assert.equal(draft.body.range.fromSeq, draft.body.range.toSeq, '零证据不能推出区间')
       const reply = await ui.save({
         draftKey: draft.body.draftKey,
-        canonicalName: '心灵',
+        canonicalName: '灵伴',
         branchKey: 'no-evidence',
         currentGoal: '只写正文',
         completed: [],
@@ -314,7 +314,7 @@ async function main(): Promise<void> {
       const again = await ui.preview(sessionId)
       const reply = await ui.save({
         draftKey: again.body.draftKey,
-        canonicalName: '心灵',
+        canonicalName: '灵伴',
         workspaceKey: 'ws-ui',
         branchKey: 'main',
         currentGoal: '第二轮：仍然选同两条来源',
@@ -336,7 +336,7 @@ async function main(): Promise<void> {
       const draft = await ui.preview(sessionId)
       const first = await ui.save({
         draftKey: draft.body.draftKey,
-        canonicalName: '心灵',
+        canonicalName: '灵伴',
         workspaceKey: 'ws-ui',
         branchKey: 'main',
         currentGoal: '第一次内容',
@@ -348,7 +348,7 @@ async function main(): Promise<void> {
       const before = snapshotCounts(fixture.db)
       const second = await ui.save({
         draftKey: draft.body.draftKey,
-        canonicalName: '心灵',
+        canonicalName: '灵伴',
         workspaceKey: 'ws-ui',
         branchKey: 'main',
         currentGoal: '改过的内容',

@@ -11,14 +11,14 @@ async function env(extra={},roomCount=1){
  const dir=mkdtempSync(join(tmpdir(),'psyche-group-scheduler-')),{db}=await openDatabase({file:join(dir,'memory.sqlite3'),logger:{}})
  const core=new Core({db,config:{},logger:{},dataDir:dir}),runs=[],warnings=[],timers=new Map()
  let wall=T,mono=0,seq=0,connected=true,available=true,tid=0
- const policies=new Map(Array.from({length:roomCount},(_,i)=>{const p=roomPolicy({externalRoomId:String(41001+i),names:['心灵'],silence:{timezone:'UTC'},reply:{enabled:true},...extra});return [p.externalRoomId,p]}))
+ const policies=new Map(Array.from({length:roomCount},(_,i)=>{const p=roomPolicy({externalRoomId:String(41001+i),names:['灵伴'],silence:{timezone:'UTC'},reply:{enabled:true},...extra});return [p.externalRoomId,p]}))
  const scheduler=new GroupScheduler(core,{policies:()=>policies,account:()=> '39999',connected:()=>connected,available:()=>available,provider:'fixed',model:'test',warn:code=>warnings.push(code),lease:async()=>({release:async()=>{}}),
   clock:{now:()=>wall,monotonic:()=>mono,setTimeout:(fn,delay)=>{timers.set(++tid,{fn,delay});return tid},clearTimeout:id=>timers.delete(id)},
   run:(snapshot,ctx)=>new Promise(resolve=>{runs.push({snapshot,ctx,release:()=>resolve(true)})}),
   cancel:async()=>{for(const r of runs)r.release();return true},
  })
  await scheduler.start()
- const ingest=async(text='心灵，你好',index=0)=>{
+ const ingest=async(text='灵伴，你好',index=0)=>{
   const policy=policies.get(String(41001+index))
   const result=await core.ingestGroupMessage({externalRoomId:policy.externalRoomId,stableUserId:'31001',selfId:'39999',messageId:'m'+(++seq),parts:[{type:'text',text}],text,policy,captureMode:policy.captureMode,schedulingReady:true,at:new Date(wall).toISOString()})
   await scheduler.notify(result.roomId);return result
@@ -53,7 +53,7 @@ async function env(extra={},roomCount=1){
 }
 {
  const e=await env({},6)
- for(let r=0;r<6;r++)await e.ingest('心灵，独立群'+r,r)
+ for(let r=0;r<6;r++)await e.ingest('灵伴，独立群'+r,r)
  await e.advance(2000)
  eq('跨Room最多4在途',e.runs.length,4)
  eq('4个输入Room不同',new Set(e.runs.map(r=>r.snapshot.batch.room_id)).size,4)

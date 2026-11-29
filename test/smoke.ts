@@ -61,13 +61,13 @@ console.log(`  驱动：${opened.driver}；自检：${opened.selfCheck.ok ? '通
 ok('能力自检五项全过', opened.selfCheck.ok, selfFailures)
 eq('自检五项都在', opened.selfCheck.items.length, 5)
 ok('驱动是 node:sqlite', opened.driver === 'node:sqlite', opened.driver)
-eq('user_version=42', db.userVersion(), 42)
+eq('user_version=48', db.userVersion(), 48)
 
 const tables = db
   .all(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'fts_index_%'`)
   .map((row) => row.name)
 console.log(`  表：${tables.length} 张${tables.includes('fts_index') ? '（含 fts_index）' : ''}`)
-ok('v37 八十一张业务表齐全（含授权代次）', tables.filter((t) => t !== 'fts_index').length === 81, tables.filter((t) => t !== 'fts_index').length)
+ok('v43 八十五张业务表齐全（含授权代次、摘要封存与额度账本）', tables.filter((t) => t !== 'fts_index').length === 85, tables.filter((t) => t !== 'fts_index').length)
 ok('FTS5 壳表已建', tables.includes('fts_index'))
 eq('journal_mode = wal', String(db.pragma('journal_mode')).toLowerCase(), 'wal')
 eq('foreign_keys = 1', Number(db.pragma('foreign_keys')), 1)
@@ -377,7 +377,7 @@ ok('fetch 遵守字符预算', fetched.used <= fetched.budget, { used: fetched.u
 
 const state = await core.getState()
 ok('state 报的规模与库里一致', state.counts.events === db.all(`SELECT count(*) AS n FROM events`)[0].n, state.counts)
-ok('state 带存储健康信息', state.storage.driver === 'node:sqlite' && state.storage.tables === 81, state.storage.tables)
+ok('state 带存储健康信息', state.storage.driver === 'node:sqlite' && state.storage.tables === 85, state.storage.tables)
 
 console.log('\n[11] 只追加触发器')
 try {
@@ -421,7 +421,7 @@ const subjectRemember = await core.remember({
   text: '用户在推 dsh-psyche 的 TypeScript 改造',
   eventType: 'conversation',
   kind: 'fact',
-  statement: '心灵插件改用 TypeScript 开发',
+  statement: '灵伴插件改用 TypeScript 开发',
   subject: 'dsh-psyche',
   disclosure: 'public',
 })
@@ -667,8 +667,8 @@ const v1TriggerNames = v1
   .all(`SELECT name FROM sqlite_master WHERE type = 'trigger'`)
   .map((row) => String(row.name))
 const appliedV2 = migrate(v1)
-eq('v1→v42 应用四十一步（v2 至 v42）', appliedV2.length, 41)
-eq('迁移后 user_version=42', v1.userVersion(), 42)
+eq('v1→v48 应用四十七步（v2 至 v48）', appliedV2.length, 47)
+eq('迁移后 user_version=48', v1.userVersion(), 48)
 eq('v1 时代的提案还在', String(scalar(v1, `SELECT partition FROM proposals WHERE proposal_id = 'prop_v1_keep'`)), 'life')
 eq('外键仍然是开着的', String(v1.pragma('foreign_keys')), '1')
 ok(
@@ -729,13 +729,13 @@ eq(
   Number(scalar<number>(v1b, `SELECT COUNT(*) FROM pragma_table_info('phase_evidence') WHERE name = 'milestone_id'`) ?? 0),
   0,
 )
-eq('重跑迁移能补上（v2 至 v42 共四十一步）', migrate(v1b).length, 41)
+eq('重跑迁移能补上（v2 至 v48 共四十七步）', migrate(v1b).length, 47)
 eq(
   '重跑后列有了',
   Number(scalar<number>(v1b, `SELECT COUNT(*) FROM pragma_table_info('phase_evidence') WHERE name = 'milestone_id'`) ?? 0),
   1,
 )
-eq('重跑后版本是 42', v1b.userVersion(), 42)
+eq('重跑后版本是 48', v1b.userVersion(), 48)
 v1b.close()
 v1.close()
 
@@ -1301,7 +1301,7 @@ console.log('\n[24] 提案审批（人侧）')
   )
 }
 
-// 25. 心灵自用账本（v16 §32.1 更正口径）：这一页只记插件自己发起的模型调用。
+// 25. 灵伴自用账本（v16 §32.1 更正口径）：这一页只记插件自己发起的模型调用。
 {
   // 25.1 一条记录：归一化、缺省会话名、用途带上
   const ledger = new SelfUsageLedger()

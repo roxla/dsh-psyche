@@ -38,6 +38,8 @@ export interface ReminderDeliveryBridge {
 }
 
 export interface ReminderDeliveryOptions {
+  /** BL-06：到期提醒入队前再判一次运行时权限；缺省视为不判权限，保持旧行为。 */
+  isAllowed?(stableUserId: string): boolean
   db: Parameters<typeof dispatchDueReminders>[0]['db']
   personaId: string
   ownerId: string
@@ -164,6 +166,12 @@ export function createReminderDelivery(options: ReminderDeliveryOptions) {
         )
         const stableUserId = typeof stable?.stable_user_id === 'string' ? stable.stable_user_id : ''
         if (stableUserId.length === 0) return { kind: 'skipped' as const, reason: 'missing-stable-id' as const }
+        // BL-06：拉黑/撤权期间到期的提醒不得入队。只靠行里的 access_epoch 不够——
+        // 拉黑之后新登记的提醒拿到的就是新代次，凭据是合法的，必须在入队口拦一次。
+        // 第 134/8 轮：缺失权限判定等于无法证明允许 → 失败关闭（不是默认放行）。
+        if (options.isAllowed === undefined || !options.isAllowed(stableUserId)) {
+          return { kind: 'skipped' as const, reason: 'access-revoked' as const }
+        }
         const enqueued = options.enqueue({
           db: options.db,
           ownerId: options.ownerId,

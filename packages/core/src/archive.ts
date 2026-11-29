@@ -482,7 +482,7 @@ function readArchive(file: string, limits: ArchiveLimits = ARCHIVE_LIMITS): {
   }
   const parsed = parseTar(tar, limits)
   const manifestMember = parsed.find((member) => member.name === MANIFEST_NAME)
-  if (!manifestMember) throw new Error(`包里没有 ${MANIFEST_NAME}：不像是心灵的迁移包`)
+  if (!manifestMember) throw new Error(`包里没有 ${MANIFEST_NAME}：不像是灵伴的迁移包`)
   let manifest: ArchiveManifest
   try {
     manifest = JSON.parse(manifestMember.data.toString('utf8')) as ArchiveManifest
@@ -551,7 +551,7 @@ export function verifyArchive(file: string, options: { limits?: ArchiveLimits } 
   } catch (error) {
     return { ok: false, manifest, problems: [{ path: '', reason: (error as Error).message }], bytes }
   }
-  if (manifest.format !== ARCHIVE_FORMAT) problems.push({ path: '', reason: `不是心灵迁移包（format=${String(manifest.format)}）` })
+  if (manifest.format !== ARCHIVE_FORMAT) problems.push({ path: '', reason: `不是灵伴迁移包（format=${String(manifest.format)}）` })
   if (manifest.formatVersion > ARCHIVE_FORMAT_VERSION) {
     problems.push({ path: '', reason: `包格式版本 ${manifest.formatVersion} 比插件支持的 ${ARCHIVE_FORMAT_VERSION} 新，请先升级插件` })
   }

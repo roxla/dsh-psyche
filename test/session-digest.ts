@@ -23,6 +23,7 @@ import {
   readDigestOfJob,
   successfulWatermark,
 } from '../packages/core/dist/index.js'
+import { assignPendingConsumptionWindows } from './digest-fixture.ts'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 
@@ -67,6 +68,8 @@ try {
   await test('G2-A-1 同一个区间重复入队只留一条，返回既有行', () => {
     const first = enqueueDigestJob({ db, bindingId: 'bind_digest', fromSeq: 1, toSeq: 8, now: NOW })
     assert.equal(first.status, 'created')
+    // 第 87/8 轮方案 B：绕开规划直接入队的夹具，要补上封存本该写好的消费区间。
+    assignPendingConsumptionWindows(db)
     assert.notEqual(first.job, null)
     const again = enqueueDigestJob({ db, bindingId: 'bind_digest', fromSeq: 1, toSeq: 8, now: NOW })
     assert.equal(again.status, 'replayed', '重复入队应返回既有任务')
@@ -134,11 +137,17 @@ try {
     assert.equal(successfulWatermark(db, 'bind_digest'), 8, '水位应推到 toSeq')
     assert.equal(pendingDigestCount(db, 'bind_digest'), 0)
     // 第 44 轮外部评审 Q3：成功摘要要在同一事务里推进项目绑定的连续水位。
-    const binding = db.get<{ committed_to_seq: number }>(
-      `SELECT committed_to_seq FROM project_session_bindings WHERE binding_id = ?`,
+    // 第 87/8 轮方案 B：推进的是消费序号水位；旧的轮号水位只读保留，不再由摘要路径写。
+    const binding = db.get<{ committed_to_seq: number; committed_consumption_seq: number }>(
+      `SELECT committed_to_seq, committed_consumption_seq FROM project_session_bindings WHERE binding_id = ?`,
       ['bind_digest'],
     )
-    assert.equal(Number(binding?.committed_to_seq ?? 0), 8, 'project_session_bindings.committed_to_seq 应同步推进到 8')
+    assert.equal(
+      Number(binding?.committed_consumption_seq ?? 0),
+      8,
+      'project_session_bindings.committed_consumption_seq 应同步推进到 8',
+    )
+    assert.equal(Number(binding?.committed_to_seq ?? 0), 0, '旧轮号水位保持只读（不再推进）')
   })
 
   await test('G2-A-6 重放同一 job 的提交不新增摘要', () => {
@@ -163,6 +172,7 @@ try {
   await test('G2-A-7 no_change 也算处理完并推水位', () => {
     const next = enqueueDigestJob({ db, bindingId: 'bind_digest', fromSeq: 9, toSeq: 16, now: NOW })
     assert.equal(next.status, 'created')
+    assignPendingConsumptionWindows(db)
     const claimed = claimDigestJob({ db, now: NOW })
     assert.equal(claimed?.fromSeq, 9)
     const done = completeDigestJob({
@@ -199,6 +209,7 @@ try {
       ['bind_lease', 'proj_lease', NOW.toISOString()],
     )
     enqueueDigestJob({ db, bindingId: 'bind_lease', fromSeq: 1, toSeq: 8, now: NOW })
+    assignPendingConsumptionWindows(db)
     const w1 = claimDigestJob({ db, now: NOW })
     assert.equal(w1?.attempts, 1)
     // 越过租约（5 分钟）后 W2 重领，attempts 变成 2。
@@ -266,45 +277,49 @@ try {
     // 所以每一轮写两条 Source（用户一句、助手一句），共用一个 turn_id。
     for (let i = 1; i <= 7; i += 1) {
       db.run(
-        `INSERT INTO sources (source_id, persona_id, platform, channel, session_ref, origin, kind, text, captured_at, created_at, turn_id)
-         VALUES (?, 'main', 'dsh-session', 'desktop', 'sess-turn', 'user', 'message', ?, ?, ?, ?)`,
-        [`src_t${i}u`, `第 ${i} 轮说的话`, iso, iso, `turn-${i}`],
+        `INSERT INTO sources (source_id, persona_id, platform, channel, session_ref, origin, kind, text, metadata, captured_at, created_at, turn_id)
+         VALUES (?, 'main', 'desktop', 'desktop', 'sess-turn', 'user', 'message', ?, '{"dsh":{"timeSource":"event"}}', ?, ?, ?)`,
+        [`src_t${i}u`, `第 ${i} 轮说的话`, iso, iso, `turn@${i}`],
       )
       db.run(
-        `INSERT INTO sources (source_id, persona_id, platform, channel, session_ref, origin, kind, text, captured_at, created_at, turn_id)
-         VALUES (?, 'main', 'dsh-session', 'desktop', 'sess-turn', 'self', 'message', ?, ?, ?, ?)`,
-        [`src_t${i}a`, `第 ${i} 轮的回复`, iso, iso, `turn-${i}`],
+        `INSERT INTO sources (source_id, persona_id, platform, channel, session_ref, origin, kind, text, metadata, captured_at, created_at, turn_id)
+         VALUES (?, 'main', 'desktop', 'desktop', 'sess-turn', 'self', 'message', ?, '{"dsh":{"timeSource":"event"}}', ?, ?, ?)`,
+        [`src_t${i}a`, `第 ${i} 轮的回复`, iso, iso, `turn@${i}`],
       )
     }
-    const below = planDigestJob({ db, bindingId: 'bind_turn', sessionRef: 'sess-turn', now: NOW })
+    const below = planDigestJob({ db, bindingId: 'bind_turn', sessionRef: 'sess-turn', personaId: 'main', platform: 'desktop', now: NOW })
     assert.equal(below.status, 'below-threshold', '7 轮不该入队')
     assert.equal(below.pendingTurns, 7)
     assert.equal(below.job, null)
 
     db.run(
-      `INSERT INTO sources (source_id, persona_id, platform, channel, session_ref, origin, kind, text, captured_at, created_at, turn_id)
-       VALUES (?, 'main', 'dsh-session', 'desktop', 'sess-turn', 'user', 'message', ?, ?, ?, 'turn-8')`,
+      `INSERT INTO sources (source_id, persona_id, platform, channel, session_ref, origin, kind, text, metadata, captured_at, created_at, turn_id)
+       VALUES (?, 'main', 'desktop', 'desktop', 'sess-turn', 'user', 'message', ?, '{"dsh":{"timeSource":"event"}}', ?, ?, 'turn@8')`,
       ['src_t8u', '第 8 轮说的话', iso, iso],
     )
     // 只有用户那边、助手还没回：这一轮还不算完整，仍然不够 8 轮。
-    const halfDone = planDigestJob({ db, bindingId: 'bind_turn', sessionRef: 'sess-turn', now: NOW })
+    const halfDone = planDigestJob({ db, bindingId: 'bind_turn', sessionRef: 'sess-turn', personaId: 'main', platform: 'desktop', now: NOW })
     assert.equal(halfDone.status, 'below-threshold', '只有问没有答的轮不算有效轮')
     assert.equal(halfDone.pendingTurns, 7)
 
     db.run(
-      `INSERT INTO sources (source_id, persona_id, platform, channel, session_ref, origin, kind, text, captured_at, created_at, turn_id)
-       VALUES (?, 'main', 'dsh-session', 'desktop', 'sess-turn', 'self', 'message', ?, ?, ?, 'turn-8')`,
+      `INSERT INTO sources (source_id, persona_id, platform, channel, session_ref, origin, kind, text, metadata, captured_at, created_at, turn_id)
+       VALUES (?, 'main', 'desktop', 'desktop', 'sess-turn', 'self', 'message', ?, '{"dsh":{"timeSource":"event"}}', ?, ?, 'turn@8')`,
       ['src_t8a', '第 8 轮的回复', iso, iso],
     )
-    const ready = planDigestJob({ db, bindingId: 'bind_turn', sessionRef: 'sess-turn', now: NOW })
+    const ready = planDigestJob({ db, bindingId: 'bind_turn', sessionRef: 'sess-turn', personaId: 'main', platform: 'desktop', now: NOW })
     assert.equal(ready.status, 'ready')
     assert.equal(ready.pendingTurns, 8)
     assert.equal(ready.job?.fromSeq, 1, '新绑定的水位是 0，区间从第一轮开始')
     assert.equal(ready.job?.toSeq, 8)
 
-    const replay = planDigestJob({ db, bindingId: 'bind_turn', sessionRef: 'sess-turn', now: NOW })
+    const replay = planDigestJob({ db, bindingId: 'bind_turn', sessionRef: 'sess-turn', personaId: 'main', platform: 'desktop', now: NOW })
     // 第一个任务还挂着（pending），这时不该再开一个覆盖同一段素材的新任务。
-    assert.equal(replay.status, 'below-threshold', '首个任务没做完之前不再开新的')
+    assert.equal(
+      replay.status,
+      'blocked-by-uncommitted-range',
+      '首个任务没做完之前不再开新的（在途区间占着消费序号，规划如实报阻塞）',
+    )
     assert.equal(replay.job, null)
     const count = db.get<{ n: number }>(
       `SELECT COUNT(*) AS n FROM digest_jobs WHERE binding_id = 'bind_turn' AND to_seq = 8`,
@@ -315,15 +330,15 @@ try {
     // 这正是「数发言条数」会算错的地方，也是最容易漏掉的反例。
     db.run(
       `INSERT INTO sources (source_id, persona_id, platform, channel, session_ref, origin, kind, text, captured_at, created_at, turn_id)
-       VALUES (?, 'main', 'dsh-session', 'desktop', 'sess-turn', 'user', 'message', ?, ?, ?, 'turn-8')`,
+       VALUES (?, 'main', 'dsh-session', 'desktop', 'sess-turn', 'user', 'message', ?, ?, ?, 'turn@8')`,
       ['src_t8u2', '再补一句', iso, iso],
     )
     db.run(
       `INSERT INTO sources (source_id, persona_id, platform, channel, session_ref, origin, kind, text, captured_at, created_at, turn_id)
-       VALUES (?, 'main', 'dsh-session', 'desktop', 'sess-turn', 'self', 'tool', ?, ?, ?, 'turn-8')`,
+       VALUES (?, 'main', 'dsh-session', 'desktop', 'sess-turn', 'self', 'tool', ?, ?, ?, 'turn@8')`,
       ['src_t8t', '工具输出', iso, iso],
     )
-    const afterExtra = planDigestJob({ db, bindingId: 'bind_turn', sessionRef: 'sess-turn', now: NOW })
+    const afterExtra = planDigestJob({ db, bindingId: 'bind_turn', sessionRef: 'sess-turn', personaId: 'main', platform: 'desktop', now: NOW })
     const count2 = db.get<{ n: number }>(
       `SELECT COUNT(*) AS n FROM digest_jobs WHERE binding_id = 'bind_turn'`,
     )
@@ -337,6 +352,8 @@ try {
         db: reopened.db,
         bindingId: 'bind_turn',
         sessionRef: 'sess-turn',
+        personaId: 'main',
+        platform: 'desktop',
         now: NOW,
       })
       const count3 = reopened.db.get<{ n: number }>(
@@ -359,36 +376,58 @@ try {
     db.run(
       `INSERT INTO project_session_bindings (
          binding_id, project_id, persona_id, platform, session_ref, grant_generation,
-         committed_to_seq, bound_at
-       ) VALUES (?, ?, 'main', 'desktop', 'sess-gap', 'gen-1', 8, ?)`,
+         committed_to_seq, committed_consumption_seq, bound_at
+       ) VALUES (?, ?, 'main', 'desktop', 'sess-gap', 'gen-1', 0, 8, ?)`,
       ['bind_gap', 'proj_digest', iso],
     )
+    for (let i = 1; i <= 8; i += 1) {
+      db.run(
+        `INSERT INTO digest_turn_seq (binding_id, session_ref, turn_id, consumption_seq, assigned_at)
+         VALUES ('bind_gap', 'sess-gap', ?, ?, ?)`,
+        [`turn@${i}`, i, iso],
+      )
+    }
 
-    const complete = (fromSeq: number, toSeq: number): number => {
+    // 第 87/8 轮方案 B：水位换成消费序号之后，「先成功的后段」必须先在序号空间里
+    // 有一席之地——封存按轮号升序分配序号，所以 [9,16] 先封存拿 9..16、[17,24] 拿 17..24，
+    // 然后才允许乱序提交。这样 [17,24] 从 17 开始，接不上 8，水位仍然不动。
+    const enqueue = (fromSeq: number, toSeq: number): string => {
       const enq = enqueueDigestJob({ db, bindingId: 'bind_gap', fromSeq, toSeq, now: NOW })
       assert.equal(enq.status, 'created')
-      const jobId = enq.job?.jobId ?? ''
+      return enq.job?.jobId ?? ''
+    }
+    const lateJob = (() => {
+      const hole = enqueue(9, 16)
+      assignPendingConsumptionWindows(db)
+      const late = enqueue(17, 24)
+      assignPendingConsumptionWindows(db)
+      return { hole, late }
+    })()
+    const holeJob = lateJob.hole
+    const lateSegment = lateJob.late
+
+    const complete = (jobId: string): number => {
       const claimed = claimDigestJob({ db, jobId, now: NOW })
       assert.notEqual(claimed, null)
       completeDigestJob({
         db,
         jobId,
         attempts: claimed?.attempts ?? 0,
-        bodyJson: JSON.stringify({ summary: `${fromSeq}-${toSeq}` }),
+        bodyJson: JSON.stringify({ summary: jobId }),
         sourceIds: [],
         now: NOW,
       })
-      const row = db.get<{ committed_to_seq: number }>(
-        `SELECT committed_to_seq FROM project_session_bindings WHERE binding_id = ?`,
+      const row = db.get<{ committed_consumption_seq: number }>(
+        `SELECT committed_consumption_seq FROM project_session_bindings WHERE binding_id = ?`,
         ['bind_gap'],
       )
-      return Number(row?.committed_to_seq ?? 0)
+      return Number(row?.committed_consumption_seq ?? 0)
     }
 
     // [17,24] 先完成：跟当前水位 8 接不上，水位不许动。
-    assert.equal(complete(17, 24), 8, '后面那段先成功不能把水位推过去')
+    assert.equal(complete(lateSegment), 8, '后面那段先成功不能把水位推过去')
     // [9,16] 补上之后，两段连通，一次推到 24。
-    assert.equal(complete(9, 16), 24, '补上中间那段后应一次推到 24')
+    assert.equal(complete(holeJob), 24, '补上中间那段后应一次推到 24')
   })
 
   console.log(`\n[session-digest] ${passed} 通过 / ${failed} 失败`)

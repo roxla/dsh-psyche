@@ -1,4 +1,4 @@
-// 心灵数据库适配层（设计 §11.5 / §11.6）
+// 灵伴数据库适配层（设计 §11.5 / §11.6）
 //
 // 职责：把「两种 SQLite 驱动」收敛成同一个同步句柄面（prepare / exec / close），
 // 再在上面包一层统一的门面 Db（prepare 缓存、慢查询记账、事务、健康检查、错误翻译），
@@ -435,6 +435,11 @@ export class Db {
    * - busy_timeout：WAL 下写写仍然互斥，5s 是「够等到通常的短写完成，又不至于让人卡住」的折中。
    * - temp_store = MEMORY：排序/临时表走内存，本库的读都是小结果集，落盘反而更慢。
    * - synchronous = NORMAL：节点级默认；重要事务会临时提到 FULL（见 transaction）。
+   * - recursive_triggers = ON：SQLite 默认关闭，关着时 `INSERT OR REPLACE` 的
+   *   「删冲突行」这一步**不触发** BEFORE DELETE 触发器，于是
+   *   `INSERT OR REPLACE INTO project_session_bindings` 能绕过
+   *   `trg_bindings_no_delete_with_turn_seq`，把父绑定连同水位一起换掉（实测 v44 探针：
+   *   水位从 5 回到 0，映射行仍在）。打开它，删除侧触发器才对 REPLACE 生效。
    * 副作用：改连接状态；不写库数据。失败直接抛，由 openDatabase 计入 self-check。
    */
   applyBasePragmas(): void {
@@ -442,6 +447,17 @@ export class Db {
     this.exec('PRAGMA foreign_keys = ON')
     this.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`)
     this.exec('PRAGMA temp_store = MEMORY')
+    // 让 REPLACE 的隐式删除也走删除触发器（见方法注释；C2-2 R1 的绕过路径）
+    this.exec('PRAGMA recursive_triggers = ON')
+    // 只信回读：某些驱动/版本会静默忽略这条 PRAGMA，忽略就等于绕过路径还开着，
+    // 因此回读不是 1 就直接拒绝这条连接（第 84/8 轮裁定：设置失败时禁止继续写入）。
+    const recursiveTriggers = Number(this.pragma('recursive_triggers') ?? 0)
+    if (recursiveTriggers !== 1) {
+      throw new PsycheError(
+        CODE.internal,
+        `PRAGMA recursive_triggers 未生效（回读 ${recursiveTriggers}）：拒绝在没有该保护的连接上写入`,
+      )
+    }
     this.setSynchronous('NORMAL')
   }
 

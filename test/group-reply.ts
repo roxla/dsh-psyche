@@ -73,11 +73,11 @@ for(const [mode,outcome] of [['ok','sent'],['no-echo','sent'],['wrong-echo','sen
  const dir=mkdtempSync(join(tmpdir(),'psyche-group-send-')),{db}=await openDatabase({file:join(dir,'memory.sqlite3'),logger:{}})
  const core=new Core({db,config:{},logger:{},dataDir:dir}),authority=createGroupProofAuthority(),T=Date.parse('2026-11-14T04:00:00Z')
  let epoch=Number((await core.groupSchedule({kind:'start',ownerId:'owner',now:T})).epoch),now=T,mid=0
- const policy=roomPolicy({externalRoomId:'41001',names:['心灵'],reply:{enabled:true},silence:{timezone:'UTC'}})
+ const policy=roomPolicy({externalRoomId:'41001',names:['灵伴'],reply:{enabled:true},silence:{timezone:'UTC'}})
  const cmd=(kind,extra={})=>core.groupSchedule({kind,ownerId:'owner',epoch,now,...extra})
  const incoming=async(parts,extra={})=>core.ingestGroupMessage({externalRoomId:'41001',stableUserId:'31001',selfId:'39999',messageId:'m'+(++mid),parts,text:groupPartsText(parts),policy,captureMode:policy.captureMode,schedulingReady:true,at:new Date(now).toISOString(),...extra})
  const prepare=async(text)=>{
-  const r=await incoming([{type:'text',text:'心灵，新请求'}]);now+=2100
+  const r=await incoming([{type:'text',text:'灵伴，新请求'}]);now+=2100
   const sealed=await cmd('seal',{roomId:r.roomId,policy,accountKey:groupHash('39999'),transportId:'qq-onebot',provider:'fixed',model:'m'}),id=sealed.batchId
   await cmd('claim',{batchId:id,policy});await cmd('bind-turn',{batchId:id,turn:1,step:1})
   const b=core.readGroupBatch(id).batch,base={batchId:id,epoch,sessionId:b.session_id,messageId:b.message_id,turn:1,step:1,attemptId:'a-'+id,provider:'fixed',model:'m',requestHash:groupHash('input'),projectionHash:b.projection_hash,full:true}

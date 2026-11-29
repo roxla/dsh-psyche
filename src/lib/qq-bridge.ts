@@ -23,17 +23,26 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ChannelIdentityClaim } from 'dsh-psyche-contract'
-import type { ChatTarget, ChatTransport } from 'dsh-psyche-core'
+import type { ChatSendResult, ChatTarget, ChatTransport } from 'dsh-psyche-core'
 import { toIdentityClaim } from 'dsh-psyche-qq'
 import type { GroupMessageInput, QqReplyOutboxRow, QqReplyOutboxStore } from 'dsh-psyche-core'
 import { QqReplyWorker } from 'dsh-psyche-core'
+import type { QqReplyQuotaAcquire } from 'dsh-psyche-core'
 import { groupRoomPolicies, groupMessageForCapture, resolveGroupCaptureMode } from './qq-group-ingress.js'
 import type { GroupCaptureMode, RoomPolicy } from 'dsh-psyche-core'
 import { isPurePsycheToolMarkup } from './qq-reply-text.js'
 import { maskQqId } from './qq-admin.js'
 import { QqDiagnostics, type QqDiagnosticFilter, type QqDiagnosticPage } from './qq-diagnostics.js'
-import { ContactRateLimiter, decideQqContact, parseQqContactPolicies, type QqContactPolicyIndex } from './qq-contact-policy.js'
+import { ContactRateLimiter, contactLimitsInEffect, decideQqContact, mergeContactLimits, parseQqContactPolicies, type QqContactPolicyIndex } from './qq-contact-policy.js'
 import type { QqReplySchedules } from './qq-settings-overlay.js'
+import {
+  QqQuotaLedger,
+  qqReplyDeliveryKey,
+  resolveQqQuotaLimits,
+  type QqQuotaLimits,
+  type QqQuotaPeriod,
+  type QqQuotaTarget,
+} from './qq-quota.js'
 import { inReplyWindow, nextAllowedReplyAt } from './qq-reply-window.js'
 
 export interface QqBridgeConfig {
@@ -194,7 +203,23 @@ export interface QqBridgeDeps {
    * 保证「采集关闭 → Source 0」是桥接层能证明的行为，而不是靠 sink 内部兜底。
    */
   captureEnabled?: boolean
+  /**
+   * B-1（第 195 轮）：可注入的时钟（毫秒）。
+   *
+   * 出站判定有两条时钟来源：队列复核读这里，额度账本读 `QqQuotaLedger` 自己的 `now`。
+   * 生产里两者都指向真实时钟，没有问题；但验收「额度腾出时刻 → 找回复时段起点」时，
+   * 如果只有账本能注入时钟，就会出现「按 23:10 算额度、却按真实时间判窗外」的假结果
+   * （第 195 轮端到端用例就是这么差出三个小时的）。所以这里一并开放注入点。
+   */
+  now?: () => number
   onGroupConnectionGap?:()=>void
+  /**
+   * UI-4（v47）：对象级发言额度的预占账本。
+   *
+   * 缺省为 null（测试与一次性脚本用）——此时额度只按进程内 `ContactRateLimiter`
+   * 判，重启清零。生产必须注入，否则 QL3/QL5/QL6/QL7/QL8 都不成立。
+   */
+  quota?: QqQuotaLedger | null
   /**
    * 授权代次的持久化（迁移 36，策略侧）。
    *
@@ -215,6 +240,17 @@ export interface QqBridgeDeps {
     /** 读出「上次没走完的授权变更」；这些 peer 在确认前不得派遣。 */
     loadPending?(): Map<string, number>
   }
+  /**
+   * BL-07-C：权限被收回时上报（稳定号 → 是否私聊）。
+   * 宿主没有删除/归档会话的 API，插件只能记账供人工复查，不能声称已清理。
+   */
+  onAccessRevoked?(peers: ReadonlyArray<{ key: string; kind: 'private' | 'group' }>): void
+  /**
+   * BL-07-C（GPT 第 138 轮 2）：权限**实际恢复**时上报（从 false 变 true 的那个 peer）。
+   * 待复查记录要在这里结清——「下次补挂放行时结清」不等于「重新授权实际生效后结清」。
+   * 与 `onAccessRevoked` 对称；只在两阶段提交成功之后调用。
+   */
+  onAccessRestored?(peers: ReadonlyArray<{ key: string; kind: 'private' | 'group' }>): void
 }
 
 export type QqBridgeTarget =
@@ -239,6 +275,19 @@ const SESSION_PREFIX_GROUP = 'qq-group-'
  *    不再接受裸的 `not found` / `ENOENT` / `does not exist`（这些太容易误伤）。
  */
 const MISSING_SESSION_CODES = new Set(['session/not-found', 'SESSION_QUERY_SESSION_NOT_FOUND', 'session/not_found'])
+
+/**
+ * 能证明「这条消息根本没发出去」的失败码（GPT 第 190 轮第 2 条）。
+ * 只有命中这里的失败才可以归还额度；超时、断连、发送后抛错都属于「可能已发出」，
+ * 结算一律记 `unknown`——宁可少发，也不许退额重发。
+ */
+const PRE_SEND_FAILURE_CODES = new Set([
+  'transport-closed',
+  'not-connected',
+  'transport-unavailable',
+  'invalid-target',
+  'target-unresolved'
+])
 
 /** 从错误对象上取结构化 code；宿主错误可能是 `{code}` 或 `{details:{code}}`。 */
 function errorCodeOf(error: unknown): string | null {
@@ -298,6 +347,22 @@ const QQ_ADMISSION_ID = /^[1-9][0-9]{0,19}$/
  * 一秒一次足够让「还原文件」几乎立刻生效，又不会把磁盘打满。
  */
 const CONFIG_RECHECK_MS = 1_000
+
+/**
+ * 黑名单判定（QQ-UI-2e 的唯一实现）。
+ *
+ * 单独导出来是为了能被测试直接反证「黑名单先于白名单」这类顺序契约——
+ * 桥内部的 #isAllowed 是私有的，只靠端到端消息跑不出来顺序问题。
+ */
+export function isBlockedTarget(
+  blocked: { private: string[]; groups: string[] } | null | undefined,
+  kind: 'private' | 'group',
+  id: string,
+): boolean {
+  if (blocked === null || blocked === undefined) return false
+  const list = kind === 'private' ? blocked.private : blocked.groups
+  return Array.isArray(list) && list.includes(id)
+}
 
 export interface QqAllowList {
   ids: Set<string>
@@ -622,6 +687,10 @@ const RECONNECT_SLOW_CEILING_MS = 60_000
 export class QqBridge {
   readonly #config: QqBridgeConfig
   readonly #deps: QqBridgeDeps
+  /** UI-4：预占账本；null 时只有进程内限流（重启清零）。 */
+  readonly #quota: QqQuotaLedger | null
+  /** B-1：出站判定的时钟（生产是 `Date.now`，验收可注入推进）。 */
+  readonly #clock: () => number
   readonly #sessions = new Map<string, QqBridgeTarget>()
   /**
    * 旧会话被归档且恢复不了时，改用的新会话 id。
@@ -708,6 +777,12 @@ export class QqBridge {
    */
   #accessOverride: { owner: string; extra: string[]; groups?: string[] } | null = null
   /**
+   * 黑名单覆盖（QQ-UI-2e）。null = 没有覆盖，等价于「谁都没拉黑」。
+   * 与白名单分开存，判定时先看这里——冲突一律按拒绝处理。
+   */
+  #blockedOverride: { private: string[]; groups: string[] } | null = null
+  #revokedOverride: { private: string[]; groups: string[] } | null = null
+  /**
    * 第二批：目标级允许回复时段。
    *
    * 键是 `private:<QQ号>` / `group:<群号>`；没有键表示继承「随时可回复」。
@@ -746,6 +821,12 @@ export class QqBridge {
    * 无法判断手里这条旧回复到底还算不算合法。宁可停下来等人重新授权一次。
    */
   readonly #pendingPeers = new Set<string>()
+
+  /**
+   * 上一次授权代次落库是否失败（第 61/8 轮第 1 条）。
+   * 落库失败时不能让调用方以为配置已经全部生效：覆盖层应用器据此失败关闭。
+   */
+  #epochPersistFailed = false
   /** Q1：控制中心写入的默认模型覆盖；`null` 表示跟随宿主配置。 */
   #modelOverride: { provider: string; model: string; reasoningEffort?: string } | null = null
   readonly #rejectCooldownMs: number
@@ -788,8 +869,10 @@ export class QqBridge {
   readonly #maxQueuePerSession = 8
   /** P4-B-5-1：有界内存诊断事件；与业务消息库完全分离，重启清空。 */
   readonly #diagnostics = new QqDiagnostics()
-  /** P4-B-3：解析后的联系人策略；blocked 时私聊在准入后失败关闭。 */
-  readonly #contacts: QqContactPolicyIndex
+  /** P4-B-3：解析后的联系人策略；blocked 时私聊在准入后失败关闭。可被覆盖层热替换。 */
+  #contacts: QqContactPolicyIndex
+  /** B 批：群额度上限（键 `group:<群号>`），来自覆盖层 `contactLimits`。 */
+  #groupLimits: Record<string, number> = {}
   /** 联系人滚动 60 分钟额度；内存态，重启清零。 */
   readonly #contactLimiter = new ContactRateLimiter()
   #contactSuppressed = 0
@@ -798,6 +881,8 @@ export class QqBridge {
   constructor(config: QqBridgeConfig, deps: QqBridgeDeps) {
     this.#config = config
     this.#deps = deps
+    this.#quota = deps.quota ?? null
+    this.#clock = deps.now ?? (() => Date.now())
     this.#allow = parseQqAllowFrom(config.allowFrom)
     this.#contacts = parseQqContactPolicies(config.contacts)
     if (this.#contacts.kind === 'blocked') {
@@ -962,23 +1047,28 @@ export class QqBridge {
    * `enabled=true` 时助手回复只入队、由 Worker 独占发送；`false` 时保持原直发。
    * 只允许在 `start()` 前调用；运行中切换需要重载插件。
    */
-  attachReplyOutbox(store: QqReplyOutboxStore, options: { enabled: boolean }): void {
+  attachReplyOutbox(store: QqReplyOutboxStore, options: { enabled: boolean }): QqReplyWorker | null {
     this.#replyOutboxStore = store
     this.#replyOutboxEnabled = options.enabled === true
-    if (!this.#replyOutboxEnabled) return
+    if (!this.#replyOutboxEnabled) return null
     if (this.#transport === null) {
       this.#deps.logger.warn('[psyche][qq] replyOutbox 已开启但未挂载 Transport，助手回复将失败关闭')
-      return
+      return null
     }
     this.#replyOutboxWorker = new QqReplyWorker({
       store,
       transport: this.#transport,
       targetOf: (row) => ({ kind: 'private', platform: 'qq', stableUserId: row.stableUserId }),
       authorization: (row) => this.authorizeOutboxRow(row),
+      acquire: (row) => this.#outboxQuotaAcquire(row),
+      settle: (token, result) => { this.#outboxQuotaSettle(token, result) },
+      deferUntil: (row, reason) => this.#outboxQuotaDefer(store, row, reason),
       intervalMs: this.#replyOutboxIntervalMs,
+      now: () => new Date(this.#clock()).toISOString(),
       logger: this.#deps.logger,
     })
     if (!this.#stopped) this.#replyOutboxWorker.start()
+    return this.#replyOutboxWorker
   }
 
   /**
@@ -987,8 +1077,35 @@ export class QqBridge {
    * 第 20/21 轮：这是「要不要放行」的决策点，必须**强制**读一次盘——不能复用上一次的结论，
    * 否则文件刚被改坏的那一秒里，Worker 仍会按缓存的「可信」把消息发出去。
    */
-  authorizeOutboxRow(row: QqReplyOutboxRow): string | null {
-    if (row.transportId !== this.#transport?.id) return 'transport-mismatch'
+  /**
+   * 只读：某对象此刻是否允许（白名单 ∧ ¬黑名单 ∧ ¬待重新授权）。
+   *
+   * 给诊断页和测试用。**不要把这里改成复制一份判定**——判定只允许有 `#isAllowed` 一处，
+   * 否则「页面显示允许、实际拒发」就又会分叉。
+   */
+  isUserAllowed(userId: string): boolean {
+    return this.#isAllowed(userId)
+  }
+
+  /**
+   * 只读：某个群此刻是否仍在允许名单里（名单 ∧ ¬拉黑 ∧ ¬待重新授权）。
+   *
+   * 第 138 轮（BL-07-C 补挂前复核）：群会话的权限对象是**群**，不能只凭成员 QQ 号判。
+   * 这里用的就是入站采集那份群白名单（`#currentGroups`），它一个群都没配时返回空数组，
+   * 也就是「一个群都不允许」。群被移出名单 / 被拉黑 / 待重新授权时一律回答 false，
+   * 调用方按失败关闭处理，不要降级成「成员还在就放行」。
+   */
+  isGroupAllowed(groupId: string): boolean {
+    if (groupId === '') return false
+    if (!this.#currentGroups().includes(groupId)) return false
+    const blocked = this.#blockedOverride
+    if (blocked !== null && blocked.groups.includes(groupId)) return false
+    const revoked = this.#revokedOverride
+    if (revoked !== null && revoked.groups.includes(groupId)) return false
+    return true
+  }
+
+  authorizeOutboxRow(row: QqReplyOutboxRow): string | null {    if (row.transportId !== this.#transport?.id) return 'transport-mismatch'
     // 覆盖层不可信时一律暂停（不是失败关闭成 failed）——坏配置迟早会被还原，
     // 队列行要留着重发，见 claim 里对 config-corrupt 的延后处理。
     if (!this.#ensureConfigTrust(true)) return 'config-corrupt'
@@ -1014,9 +1131,69 @@ export class QqBridge {
   sendOutgoingText(
     target: { kind: 'private'; userId: string } | { kind: 'group'; groupId: string },
     text: string,
-    options: { strictAck?: boolean; isActive?:()=>boolean; replyToMessageId?: string | null; accessEpoch?: number } = {},
+    options: {
+      strictAck?: boolean
+      isActive?: () => boolean
+      replyToMessageId?: string | null
+      accessEpoch?: number
+      /** UI-4：上游稳定投递身份（同一逻辑消息重试用同一个，避免二次外发）。 */
+      deliveryId?: string
+    } = {},
   ): Promise<{ ok: boolean; messageId?: string; error?: string; quote?: 'applied' | 'omitted-unbound' | 'omitted-unsupported' }> {
-    return this.#sendText(target, text, options.strictAck === true, options.isActive, options.replyToMessageId, options.accessEpoch)
+    return this.#sendText(
+      target,
+      text,
+      options.strictAck === true,
+      options.isActive,
+      options.replyToMessageId,
+      options.accessEpoch,
+      false,
+      options.deliveryId,
+    )
+  }
+
+  /**
+   * 普通回复的发送入口（第 188 轮第 1 条）。
+   *
+   * 投递身份不靠调用方手写：由「登录账号 + 私聊对象稳定 ID + 已验证的入站 message_id +
+   * 用途 + 段号」组成。同一条入站消息的回复被重试时得到同一个键，账本据此只放一次外发。
+   * 拿不到入站 message_id 时**不外发**——宁可少发一条，也不给同一条回复造出第二个合法键。
+   */
+  async sendReplyText(
+    target: { kind: 'private'; userId: string } | { kind: 'group'; groupId: string },
+    text: string,
+    inReplyTo: string | null,
+    options: { accessEpoch?: number; isActive?: () => boolean; quoteMessageId?: string | null } = {},
+  ): Promise<{ ok: boolean; messageId?: string; error?: string; quote?: 'applied' | 'omitted-unbound' | 'omitted-unsupported' }> {
+    const quoted = String(inReplyTo ?? '').trim()
+    if (quoted === '') {
+      this.#diagnostics.record({
+        direction: 'out',
+        target,
+        result: 'failed',
+        errorCode: 'delivery-identity-missing',
+        textLength: text.length,
+      })
+      this.#deps.logger.warn('[psyche][qq] 普通回复缺少入站 message_id，已在发送前停止（无法绑定投递身份）')
+      return { ok: false, error: 'delivery-identity-missing' }
+    }
+    const deliveryId = qqReplyDeliveryKey({
+      accountId: this.#selfId === null || this.#selfId === '' ? 'self' : this.#selfId,
+      kind: target.kind,
+      peerId: target.kind === 'private' ? target.userId : target.groupId,
+      inReplyTo: quoted,
+      purpose: 'reply',
+    })
+    return this.#sendText(
+      target,
+      text,
+      false,
+      options.isActive,
+      options.quoteMessageId ?? inReplyTo,
+      options.accessEpoch,
+      false,
+      deliveryId,
+    )
   }
 
   /** Trusted Host use only; never included in adminSnapshot, logs or model tools. */
@@ -1486,7 +1663,189 @@ export class QqBridge {
     this.#deps.logger.info('[psyche][qq] 联系人策略抑制', { contactRef: maskQqId(userId), reason })
   }
 
+  /**
+   * 应用黑名单（QQ-UI-2e）。
+   *
+   * 只换内存里的名单，不写文件。传 null 表示没有黑名单。
+   * 这里不做「Owner 是否在名单里」的判断——那是应用/保存侧的职责；
+   * 桥只负责在最靠近发送的地方按最终名单判定。
+   */
+  applyBlocked(blocked: { private: string[]; groups: string[] } | null): void {
+    const next = blocked === null
+      ? null
+      : { private: [...blocked.private], groups: [...blocked.groups] }
+    this.#applyPermissionSnapshot(() => {
+      this.#blockedOverride = next
+    }, next, 'blocked')
+  }
+
+  /**
+   * 第 120/8 轮 BL-08：「已撤权、待显式重新授权」的集合。
+   *
+   * 解除黑名单只是把 `blocked` 里那条拿掉；这个集合是**另一份**状态，
+   * 只有管理员把对象重新写进白名单（覆盖层的 access 组）才会清它。
+   * 所以「宿主继承白名单里仍然有 A」并不会让 A 自动恢复。
+   */
+  applyRevoked(revoked: { private: string[]; groups: string[] } | null): void {
+    const next = revoked === null
+      ? null
+      : { private: [...revoked.private], groups: [...revoked.groups] }
+    this.#applyPermissionSnapshot(() => {
+      this.#revokedOverride = next
+    }, next, 'revoked')
+  }
+
+  /**
+   * BL-07-C：把权限变化上报给入口层记账/结清。
+   * - `restored=false`：撤权 → 记待复查（插件删不掉宿主会话，只能提示人工复查）。
+   * - `restored=true`：恢复 → 结清对应待复查记录（"实际生效后取消"，第 138 轮 2）。
+   * 回调失败只告警，不影响权限本身：权限已经生效，记账失败最多让清单多留一条。
+   */
+  #reportAccessChange(peers: Array<{ key: string; kind: 'private' | 'group' }>, restored: boolean): void {
+    if (peers.length === 0) return
+    const sink = restored ? this.#deps.onAccessRestored : this.#deps.onAccessRevoked
+    if (sink === undefined) return
+    try {
+      sink(peers)
+    } catch (error) {
+      this.#deps.logger.warn(restored ? '[psyche][qq] 待复查会话结清失败' : '[psyche][qq] 待复查会话记账失败', {
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  /** 换代 + 换内存的共同实现：两份名单（blocked / revoked）改任何一个都走这里。 */
+  #applyPermissionSnapshot(mutate: () => void, next: { private: string[] } | null, label: string): void {
+    // 第 119/8 轮 BL-05：权限变更必须走和改名单同一条换代路径——
+    // 否则「在途任务」仍持有旧代次，继续把拒绝期间的内容写库或发出。
+    // 注意：这里**不清** #epochPersistFailed。上一轮（可能是改名单）落库失败时，
+    // 那个标志代表「库里的代次还没对上」，名单应用成功并不等于它恢复了。
+    const before = this.#effectivePeers()
+    const planned = this.#planPermissionChange(mutate)
+    if (planned.size > 0 && this.#deps.accessEpochStore?.begin !== undefined) {
+      try {
+        this.#deps.accessEpochStore.begin(planned)
+      } catch (error) {
+        this.#deps.logger.error(`[psyche][qq] ${label} 变更未能先落盘，本次配置不生效`, {
+          message: error instanceof Error ? error.message : String(error),
+        })
+        throw error
+      }
+    }
+
+    // #planPermissionChange 只是「试算」：它换一次内存算完就还原了。
+    // 真正生效要在这里再落一次，否则会出现「代次算了、名单没换」的静默失效。
+    mutate()
+    const after = this.#effectivePeers()
+    const bumped = new Map<string, number>()
+    for (const key of new Set([...before.keys(), ...after.keys()])) {
+      if ((before.get(key) ?? false) === (after.get(key) ?? false)) continue
+      const nextEpoch = this.#accessEpochOf(key) + 1
+      this.#accessEpochs.set(key, nextEpoch)
+      bumped.set(key, nextEpoch)
+    }
+    if (bumped.size > 0 && this.#deps.accessEpochStore?.commit !== undefined) {
+      // 两阶段：begin 已把目标代次落成 pending，这里确认后才算真正生效。
+      try {
+        this.#deps.accessEpochStore.commit(bumped)
+      } catch (error) {
+        this.#epochPersistFailed = true
+        this.#deps.logger.error(`[psyche][qq] ${label} 换代未能确认落盘`, {
+          message: error instanceof Error ? error.message : String(error),
+        })
+      }
+    }
+
+    // BL-07-C：宿主没有 removeSession / archiveSession（第 135/8 轮已确认），
+    // 插件无法把会话从工作区摘掉，只能把「撤权后可能留下会话」的对象记账，
+    // 交给桌面端提示人工复查。只在权限真的被收回时报，不报授予。
+    // 第 138 轮 2：权限从 false 变 true 时报 `onAccessRestored`，用来**实际生效后**
+    // 结清待复查记录（不是等到下次补挂放行）。
+    const revokedPeers: Array<{ key: string; kind: 'private' | 'group' }> = []
+    const restoredPeers: Array<{ key: string; kind: 'private' | 'group' }> = []
+    for (const key of bumped.keys()) {
+      const kind: 'private' | 'group' = key.startsWith('group:') ? 'group' : 'private'
+      const now = after.get(key) ?? false
+      if (now === false) revokedPeers.push({ key, kind })
+      else if ((before.get(key) ?? false) === false) restoredPeers.push({ key, kind })
+    }
+    this.#reportAccessChange(revokedPeers, false)
+    this.#reportAccessChange(restoredPeers, true)
+
+    const owner = this.#currentOwner()
+    if (label === 'blocked' && next !== null && owner !== '' && next.private.includes(owner)) {
+      // BL-02：Owner 落在黑名单里说明配置坏了。不允许「静默按黑名单继续」——
+      // 那会把主人自己挡在门外；也不允许静默忽略，必须显式失败关闭。
+      this.markConfigUntrusted('黑名单包含当前主人 QQ 号，配置异常')
+      this.#deps.logger.warn('[psyche][qq] 黑名单包含当前主人，已按配置不可信暂停收发')
+    }
+    this.#deps.logger.info(`[psyche][qq] ${label} 已更新`, {
+      private: next === null ? 0 : next.private.length,
+      epochs: planned.size,
+    })
+  }
+
+  /** 先按 mutator 换一次内存再算差集，算完立刻还原——判代次不能靠两次手工快照。 */
+  #planPermissionChange(mutate: () => void): Map<string, number> {
+    const blocked = this.#blockedOverride
+    const revoked = this.#revokedOverride
+    const before = this.#effectivePeers()
+    mutate()
+    const after = this.#effectivePeers()
+    this.#blockedOverride = blocked
+    this.#revokedOverride = revoked
+    const planned = new Map<string, number>()
+    for (const key of new Set([...before.keys(), ...after.keys()])) {
+      if ((before.get(key) ?? false) === (after.get(key) ?? false)) continue
+      planned.set(key, this.#accessEpochOf(key) + 1)
+    }
+    return planned
+  }
+
+  /** 最终是否允许：白名单 ∧ ¬黑名单 ∧ ¬待重新授权。换代判定与准入判定共用这一份。 */
+  #effectivePeers(): Map<string, boolean> {
+    const allowed = this.#allowedPeers()
+    const blocked = this.#blockedOverride
+    const revoked = this.#revokedOverride
+    const blockedSet = new Set(blocked === null ? [] : blocked.private)
+    const revokedSet = new Set(revoked === null ? [] : revoked.private)
+    const out = new Map<string, boolean>()
+    for (const key of allowed.keys()) {
+      const id = key.slice('private:'.length)
+      out.set(key, !blockedSet.has(id) && !revokedSet.has(id))
+    }
+    // 被拉黑 / 待重新授权的对象即使**此刻不在**白名单里也要进集合：
+    // 否则「拉黑一个本来就没权限的人」不换代，等他哪天进了白名单，
+    // 旧代次的任务会以为权限从未变过。先记 false，进出都算一次变化。
+    for (const id of new Set([...blockedSet, ...revokedSet])) {
+      const key = `private:${id}`
+      if (!out.has(key)) out.set(key, false)
+    }
+    // 第 138 轮 2：群也是授权对象（补挂前要按群复核），必须进同一张表——
+    // 否则「群被移出名单 / 重新加回来」不换代、也不上报，待复查记录永远结不清。
+    const allowedGroups = new Set(this.#currentGroups())
+    const blockedGroups = new Set(blocked === null ? [] : blocked.groups)
+    const revokedGroups = new Set(revoked === null ? [] : revoked.groups)
+    for (const id of new Set([...allowedGroups, ...blockedGroups, ...revokedGroups])) {
+      out.set(`group:${id}`, allowedGroups.has(id) && !blockedGroups.has(id) && !revokedGroups.has(id))
+    }
+    return out
+  }
+
+  #effectiveBlocked(): { private: Set<string>; groups: Set<string> } {
+    const value = this.#blockedOverride
+    return {
+      private: new Set(value === null ? [] : value.private),
+      groups: new Set(value === null ? [] : value.groups),
+    }
+  }
+
   #isAllowed(userId: string): boolean {
+    // 黑名单先判：同一对象同时在两份名单里时按拒绝处理，不依赖保存时校验。
+    if (this.#effectiveBlocked().private.has(userId)) return false
+    // 第 120/8 轮 BL-08：解除黑名单只是把它从 blocked 里拿掉，撤销记录还在——
+    // 只要没被显式重新授权，即使宿主白名单里仍有它，也一律不放行。
+    if (this.#revokedOverride !== null && this.#revokedOverride.private.includes(userId)) return false
     const allow = this.#effectiveAllow()
     return allow.valid && allow.ids.has(userId)
   }
@@ -1500,6 +1859,9 @@ export class QqBridge {
    * @param access 覆盖值；传 null 表示撤销覆盖、回到宿主配置。
    */
   applyAccess(access: { owner: string; extra: string[]; groups?: string[] } | null): void {
+    // 每次应用从「没有遗留失败」开始：上一轮落库失败的影响只属于上一轮。
+    // 本轮若真的没落库，会在 #applyAccessAfterBegin 的 catch 里重新置位。
+    this.#epochPersistFailed = false
     // 迁移 37 第一阶段：先记「打算涨到几代」。失败就抛，本轮变更不生效。
     const planned = this.#planAccessChange(access)
     if (planned.size > 0 && this.#deps.accessEpochStore?.begin !== undefined) {
@@ -1521,6 +1883,41 @@ export class QqBridge {
    * 只换内存里的规则表，不写文件——文件由覆盖层自己按 revision 原子替换。
    * 传空对象表示所有对象都回到「继承」。
    */
+  /**
+   * 第 164/8 轮：每对象每小时上限。只覆盖既有 `policy.maxPerHour`，不新增判定分支：
+   * 没有条目的对象保留配置里的值，有条目就换成覆盖层里的数。
+   *
+   * 判定路径（`decideQqContact` → `ContactRateLimiter.reserve`）只读这份索引，
+   * 所以「保存后运行时真的按新值限流」与「管理接口回显」读的是同一处。
+   */
+  applyContactLimits(limits: Record<string, number>): void {
+    // B 批第 193 轮（A 方案）：`contactLimits` 的键既可以是 `private:<稳定号>`，也可以是
+    // `group:<群号>`。前者进联系人策略索引（私聊判定用它），后者单独存一份群上限——
+    // 群不是联系人，硬塞进 `#contacts.entries` 会让「联系人策略」与「群额度」混成一张表。
+    const privateLimits: Record<string, number> = {}
+    const groupLimits: Record<string, number> = {}
+    for (const [key, value] of Object.entries(limits)) {
+      if (!Number.isSafeInteger(value) || value < 0) continue
+      const [kind, id] = key.split(':')
+      if (id === undefined || id === '') continue
+      if (kind === 'private') privateLimits[key] = value
+      else if (kind === 'group') groupLimits[key] = value
+    }
+    this.#contacts = mergeContactLimits(this.#contacts, privateLimits)
+    this.#groupLimits = groupLimits
+    this.#deps.logger.info('[psyche][qq] 每对象小时上限已更新', { objects: Object.keys(limits).length })
+  }
+
+  /**
+   * 第 166 轮：把判定索引里**此刻生效**的上限交出去。
+   *
+   * 管理入口用它与覆盖层比对来决定 `applied`——只检查「方法存在」会把
+   * 「桥支持这个能力」误报成「这次修改已生效」。
+   */
+  contactLimitsInEffect(): Record<string, number> {
+    return { ...contactLimitsInEffect(this.#contacts), ...this.#groupLimits }
+  }
+
   applyReplySchedules(schedules: QqReplySchedules): void {
     this.#replySchedules = { ...schedules }
     this.#deps.logger.info('[psyche][qq] 允许回复时段已更新', {
@@ -1529,7 +1926,7 @@ export class QqBridge {
   }
 
   /** 第二批：某个对象此刻是否落在允许回复的时段里。没有规则即继承（放行）。 */
-  #inReplyWindowFor(target: { kind: 'private'; userId: string } | { kind: 'group'; groupId: string }, at: Date = new Date()): boolean {
+  #inReplyWindowFor(target: { kind: 'private'; userId: string } | { kind: 'group'; groupId: string }, at: Date = new Date(this.#clock())): boolean {
     const key = target.kind === 'private' ? `private:${target.userId}` : `group:${target.groupId}`
     return inReplyWindow(this.#replySchedules[key], at)
   }
@@ -1625,6 +2022,9 @@ export class QqBridge {
     // 宿主自己关掉自动采集时，时段外这条路径也不能偷偷写记忆：
     // 「采集关闭时不写 Source」是这批的冻结条件，不是靠 sink 内部兜底的。
     if (this.#deps.captureEnabled !== true) return false
+    // 第 120/8 轮 BL-04：拉黑要拦在「写库之前」。准入早退只挡住回复，
+    // 这条补采路径是独立入口——不在这里再判一次，拉黑期间的消息仍会进记忆。
+    if (!this.#isAllowed(userId)) return false
     const sink = this.#deps.ingestPrivateMessage
     if (sink === undefined || messageId === null || messageId === '') return false
     try {
@@ -1705,12 +2105,12 @@ export class QqBridge {
   }
 
   /** 迁移 37：算出这次变更会让哪些 peer 的「能不能发」翻转，以及它们该涨到几代。 */
-  #planAccessChange(access: { owner: string; extra: string[] } | null): Map<string, number> {
-    const before = this.#allowedPeers()
-    const probe = access === null ? null : { owner: access.owner, extra: [...access.extra] }
+  #planAccessChange(access: { owner: string; extra: string[]; groups?: string[] } | null): Map<string, number> {
+    const before = this.#effectivePeers()
+    const probe = access === null ? null : { owner: access.owner, extra: [...access.extra], groups: [...(access.groups ?? [])] }
     const savedOverride = this.#accessOverride
-    this.#accessOverride = probe
-    const after = this.#allowedPeers()
+    this.#accessOverride = probe as { owner: string; extra: string[]; groups?: string[] } | null
+    const after = this.#effectivePeers()
     this.#accessOverride = savedOverride
     const planned = new Map<string, number>()
     for (const key of new Set([...before.keys(), ...after.keys()])) {
@@ -1725,16 +2125,21 @@ export class QqBridge {
     access: { owner: string; extra: string[]; groups?: string[] } | null,
     planned: ReadonlyMap<string, number>,
   ): void {
-    const before = this.#allowedPeers()
+    const before = this.#effectivePeers()
     this.#accessOverride = access === null ? null : { owner: access.owner, extra: [...access.extra], groups: [...(access.groups ?? [])] } as { owner: string; extra: string[]; groups?: string[] }
-    const after = this.#allowedPeers()
+    const after = this.#effectivePeers()
     let bumped = 0
+    const revokedPeers: Array<{ key: string; kind: 'private' | 'group' }> = []
+    const restoredPeers: Array<{ key: string; kind: 'private' | 'group' }> = []
     for (const key of new Set([...before.keys(), ...after.keys()])) {
       if ((before.get(key) ?? false) === (after.get(key) ?? false)) continue
       this.#accessEpochs.set(key, this.#accessEpochOf(key) + 1)
       // 变更已走完完整流程，这个对象不再处于「未确认」状态。
       this.#pendingPeers.delete(key)
       bumped += 1
+      const kind: 'private' | 'group' = key.startsWith('group:') ? 'group' : 'private'
+      if ((after.get(key) ?? false) === false) revokedPeers.push({ key, kind })
+      else restoredPeers.push({ key, kind })
     }
     const effective = this.#effectiveAllow()
     this.#deps.logger.info('[psyche][qq] 私聊白名单已更新', {
@@ -1753,12 +2158,20 @@ export class QqBridge {
       try {
         if (store.commit !== undefined) store.commit(this.#accessEpochs)
         else store.save(this.#accessEpochs)
+        this.#epochPersistFailed = false
       } catch (error) {
         for (const key of planned.keys()) this.#pendingPeers.add(key)
         this.#deps.logger.warn('[psyche][qq] 授权代次落库失败，相关对象暂停派遣', {
           message: error instanceof Error ? error.message : String(error),
         })
+        this.#epochPersistFailed = true
       }
+    }
+    // 第 138 轮 2：实际生效（提交成功）之后才报「恢复」，用于结清待复查记录。
+    // 提交失败时 `#epochPersistFailed` 已置位，权限并未真正恢复，不能报。
+    if (!this.#epochPersistFailed) {
+      this.#reportAccessChange(revokedPeers, false)
+      this.#reportAccessChange(restoredPeers, true)
     }
   }
 
@@ -1774,6 +2187,11 @@ export class QqBridge {
    */
   get transportId(): string {
     return this.#transport?.id ?? ''
+  }
+
+  /** 上一次授权代次落库是否失败；下一次成功提交自动复位。 */
+  accessEpochPersistFailed(): boolean {
+    return this.#epochPersistFailed
   }
 
   accessEpochOf(target: { kind: 'private'; userId: string } | { kind: 'group'; groupId: string }): number {
@@ -1912,6 +2330,11 @@ export class QqBridge {
       // 它只决定「采集哪些消息」，不产生 reply 概念，所以这里放进来 ≠ 会回复。
       // 精细 policy（`config.groups` 里已配好的）优先，两套不叠加。
       const groupId = event.group_id === undefined ? '' : String(event.group_id)
+      // 黑名单群整群不进采集（第 118/8 轮：阻断采集，不是只不回复）。
+      if (this.#effectiveBlocked().groups.has(groupId)) {
+        this.#rejectOutOfScope('group', event.sub_type, groupId === '' ? undefined : { kind: 'group', groupId })
+        return
+      }
       const configured = groupRoomPolicies(this.#config.groups)
       const mode = resolveGroupCaptureMode(configured, groupId, this.#currentGroups(), this.#accessOverride !== null)
       const input = mode === null
@@ -1970,6 +2393,25 @@ export class QqBridge {
       claim.kind === 'private'
         ? { kind: 'private', userId: claim.stableUserId }
         : { kind: 'group', groupId: claim.externalRoomId }
+    // UI-4 A 批：模型调用前的额度预检。已满就不生成回复——省掉一次注定被
+    // 发送前护栏拦下的模型调用。只读：不写预占行，所以这里不会留下垃圾记录。
+    const precheckLimits = this.#quotaLimitsOf(target)
+    if (precheckLimits !== null) {
+      const hit = this.#quotaPeek(target, precheckLimits)
+      if (hit !== null) {
+        this.#contactSuppressed += 1
+        this.#logContactSuppressed(claim.stableUserId, `QUOTA_${hit.toUpperCase()}`)
+        this.#diagnostics.record({
+          direction: 'in',
+          target,
+          result: 'rate_limited',
+          errorCode: `quota-precheck-${hit}`,
+          textLength: text.length,
+          media: inbound.media,
+        })
+        return
+      }
+    }
     const sessionId = await this.#resolveSessionId(qqSessionIdFor(target))
     this.#sessions.set(sessionId, target)
     // 12a：在准入这一刻固定授权代次，供这条消息的回复在发送前比对。
@@ -2545,9 +2987,172 @@ export class QqBridge {
         })
         return
       }
-      void this.#sendText(target, text, false, undefined, admission.quoteMessageId, admission.accessEpoch)
+      void this.sendReplyText(target, text, admission.quoteMessageId, {
+        accessEpoch: admission.accessEpoch,
+      })
     })
     if (typeof off === 'function') this.#listeners.push(off)
+  }
+
+  /**
+   * UI-4：额度对象键 = 登录账号 + 私聊/群聊 + 对象稳定 ID。
+   *
+   * 群取群号（同群不同发言者共用一份额度），私聊取对端稳定号。
+   */
+  #quotaTargetOf(target: QqBridgeTarget): QqQuotaTarget {
+    const accountId = this.#selfId === null || this.#selfId === '' ? 'self' : this.#selfId
+    return target.kind === 'private'
+      ? { accountId, scope: 'private', objectId: target.userId }
+      : { accountId, scope: 'group', objectId: target.groupId }
+  }
+
+  /**
+   * 这个对象当前的额度上限（只看配置，不看账本是否可用）。
+   *
+   * 继承与独立配置都决定**有效阈值**：磁盘 `qq.contacts[].maxPerHour` 与覆盖层
+   * 的 `contactLimits` 在 `#contacts` 索引里已经合成同一份，所以两者都走持久账本
+   * （第 187 轮第 1 条边界：不接受「继承值只走进程内限流」）。
+   *
+   * B 批第 193 轮（A 方案）：群也走同一套账本，上限来自覆盖层 `group:<群号>`，
+   * 计量键是「登录账号 + group + 群号」——同群不同成员共用一份额度（QL2）。
+   * 分钟/每日两档仍在 C 批开放。
+   */
+  #quotaLimitsOf(target: QqBridgeTarget): QqQuotaLimits | null {
+    if (target.kind === 'group') {
+      const groupLimit = this.#groupLimits[`group:${target.groupId}`]
+      if (typeof groupLimit !== 'number') return null
+      return resolveQqQuotaLimits({ maxPerHour: groupLimit })
+    }
+    const maxPerHour = contactLimitsInEffect(this.#contacts)[`private:${target.userId}`]
+    if (typeof maxPerHour !== 'number') return null
+    return resolveQqQuotaLimits({ maxPerHour })
+  }
+
+  /**
+   * 第 189 轮：Outbox Worker 的额度闸门——与直发共用同一套 `reserve → dispatch`。
+   *
+   * 投递身份优先取队列行自带的入站 `quoteMessageId`（同一条入站消息重试得到同一个键），
+   * 队列行还没拿到入站身份时直接拒绝发送：排队的回复也不能绕过「必须能绑定投递身份」。
+   * 返回空 token 表示「这条对象没有额度约束」，Worker 照常发送、结算时忽略。
+   */
+  #outboxQuotaAcquire(row: QqReplyOutboxRow): QqReplyQuotaAcquire {
+    const ledger = this.#quota
+    const limits = this.#quotaLimitsOf({ kind: 'private', userId: row.stableUserId })
+    if (ledger === null || limits === null) return { ok: true, token: '' }
+    const inReplyTo = typeof row.quoteMessageId === 'string' ? row.quoteMessageId.trim() : ''
+    // B 批：提醒没有入站 message_id，但队列行上有稳定的提醒身份——
+    // 用它当投递键的「回复对象」，同一笔提醒重试拿到的仍是同一个键。
+    const reminderId = typeof row.reminderId === 'string' ? row.reminderId.trim() : ''
+    const identity = inReplyTo !== ''
+      ? { inReplyTo, purpose: 'reply' as const }
+      : reminderId !== ''
+        ? { inReplyTo: `reminder:${reminderId}`, purpose: 'reminder' as const }
+        : null
+    if (identity === null) return { ok: false, reason: 'delivery-identity-missing' }
+    const target: QqBridgeTarget = { kind: 'private', userId: row.stableUserId }
+    const deliveryKey = qqReplyDeliveryKey({
+      accountId: this.#selfId === null || this.#selfId === '' ? 'self' : this.#selfId,
+      kind: 'private',
+      peerId: row.stableUserId,
+      inReplyTo: identity.inReplyTo,
+      purpose: identity.purpose,
+      segment: 0,
+    })
+    const reserved = ledger.reserve({
+      target: this.#quotaTargetOf(target),
+      deliveryKey,
+      limits,
+    })
+    if (!reserved.ok) return { ok: false, reason: `quota-${reserved.period}` }
+    if (reserved.reused && reserved.state !== 'reserved') {
+      return { ok: false, reason: 'delivery-duplicate' }
+    }
+    // 幂等命中且原行仍是 reserved：这一轮的凭据已经被别的领取者拿走了。
+    // 重复 reserve 不能把别人的凭据递出来，否则同键重放会拿到第二张许可。
+    if (reserved.claimToken === null) return { ok: false, reason: 'delivery-duplicate' }
+    const dispatched = ledger.dispatch(reserved.reservationId, { limits, claimToken: reserved.claimToken })
+    if (!dispatched.granted) {
+      // 没拿到派发许可：把刚写下的预占还回去，别让它白占一个名额到 TTL 到期。
+      ledger.abandon(reserved.reservationId, `dispatch-${dispatched.reason}`, reserved.claimToken)
+      return {
+        ok: false,
+        reason: dispatched.reason === 'window-closed' ? 'window-closed' : 'quota-exceeded',
+      }
+    }
+    return { ok: true, token: reserved.reservationId }
+  }
+
+  /**
+   * B 批：提醒行因额度不足没拿到许可时，算一个「下次还能试」的时刻放回队列。
+   *
+   * 两件事必须合起来算，不能各写各的：
+   * - 额度：按**当前有效上限**算出每个受限周期最早腾出名额的时刻（上限被调小时要等多条退出）；
+   * - 回复时段：以**额度可用那一刻**为起点问 `nextPrivateSendAt`，不是从现在问。
+   *
+   * 为什么起点必须是额度时刻（第 193 轮）：允许时段 18:00–23:00、现在 22:50、额度 23:10 才腾出，
+   * 如果从「现在」求窗口会得到 22:50 所属窗口（< 23:10 被 max 吞掉），算出的时刻落在窗外；
+   * 从 23:10 求才会得到次日 18:00。取两者里**最晚**的那个写进 `retry_at`。
+   *
+   * 普通对话行不延后（`deferForQuota` 只碰提醒行），这里也只对 `quota-<period>` 生效：
+   * 同键重复、缺投递身份、回复时段关闭都不是「等一会儿就有名额」，不该排下次。
+   */
+  #outboxQuotaDefer(store: QqReplyOutboxStore, row: QqReplyOutboxRow, reason: string): string | null {
+    if (!/^quota-(minute|hour|day)$/.test(reason)) return null
+    const ledger = this.#quota
+    if (ledger === null) return null
+    const target: QqBridgeTarget = { kind: 'private', userId: row.stableUserId }
+    const limits = this.#quotaLimitsOf(target)
+    if (limits === null) return null
+    const quotaTarget = this.#quotaTargetOf(target)
+    const periods: ReadonlyArray<[QqQuotaPeriod, number | null]> = [
+      ['minute', limits.maxPerMinute],
+      ['hour', limits.maxPerHour],
+      ['day', limits.maxPerDay],
+    ]
+    let until = 0
+    for (const [period, limit] of periods) {
+      if (limit === null) continue
+      until = Math.max(until, ledger.nextAvailableAt(quotaTarget, period, limit))
+    }
+    const nextWindow = this.nextPrivateSendAt(row.stableUserId, new Date(until === 0 ? this.#clock() : until))
+    if (nextWindow instanceof Date) until = Math.max(until, nextWindow.getTime())
+    if (until === 0) return null
+    return store.deferForQuota(row.replyId, new Date(until).toISOString())
+  }
+
+  /** Outbox 发送结束后把结果结算回账本；没有 token（无额度约束）就什么也不做。 */
+  #outboxQuotaSettle(token: string, result: ChatSendResult): void {
+    if (token === '') return
+    const ledger = this.#quota
+    if (ledger === null) return
+    // 第 190 轮第 2 条：只有「能证明没发出去」的结果才归还额度。
+    // 发送之后无法确定的异常（超时、断连、抛错）一律归 unknown——宁可少发，不许退额重发。
+    const sentOk = result.outcome === 'accepted'
+    const provablyUnsent = result.outcome !== 'unknown'
+      && PRE_SEND_FAILURE_CODES.has(String(result.errorCode ?? ''))
+    const outcome = sentOk ? 'sent' : provablyUnsent ? 'released' : 'unknown'
+    ledger.settle(token, outcome, sentOk ? 'send-ok' : (result.errorCode ?? 'send-failed'))
+  }
+
+  /**
+   * 模型调用前的只读预检：已满就直接不生成回复。
+   *
+   * 只读——不写预占行，因此这一跳不会因为「预检过了但没发」留下垃圾记录。
+   */
+  #quotaPeek(target: QqBridgeTarget, limits: QqQuotaLimits): QqQuotaPeriod | null {
+    const ledger = this.#quota
+    if (ledger === null) return null
+    const quotaTarget = this.#quotaTargetOf(target)
+    const periods: ReadonlyArray<[QqQuotaPeriod, number | null]> = [
+      ['minute', limits.maxPerMinute],
+      ['hour', limits.maxPerHour],
+      ['day', limits.maxPerDay],
+    ]
+    for (const [period, limit] of periods) {
+      if (limit === null) continue
+      if (ledger.used(quotaTarget, period) >= limit) return period
+    }
+    return null
   }
 
   #recordOutbound(
@@ -2581,6 +3186,13 @@ export class QqBridge {
     replyToMessageId?: string | null,
     accessEpoch?: number,
     skipAccessGuard = false,
+    /**
+     * UI-4：可选的上游稳定投递身份（如 Outbox 行 id）。
+     *
+     * 给了就用它 + 段号做投递键，重试与重启都找回同一行；没给的话由账本持久化
+     * 递增一个本地投递号（跨重启单调），不会与旧行撞键。
+     */
+    deliveryId?: string,
   ): Promise<{ ok: boolean; messageId?: string; error?: string; quote?: 'applied' | 'omitted-unbound' | 'omitted-unsupported' }> {
     if (this.#stopped) {
       const result = { ok: false, error: 'bridge-stopped' }
@@ -2637,6 +3249,92 @@ export class QqBridge {
       this.#recordOutbound(target, text, result)
       return Promise.resolve(result)
     }
+    // UI-4 A 批：真正发送前的原子预占 + 派发许可。
+    // 顺序是「预占 → 提交 → 取许可」，两条语句各自一个事务；只有 `dispatch`
+    // 的条件更新提交成功（changes()=1）才算拿到这一次外发的许可。
+    const quotaLimits = this.#quotaLimitsOf(target)
+    let quotaReservation: string | null = null
+    if (quotaLimits !== null) {
+      const ledger = this.#quota
+      if (ledger === null) {
+        // 有额度约束却没账本：明确停下并给出原因，不静默退回进程内限流。
+        this.#diagnostics.record({
+          direction: 'out',
+          target,
+          result: 'failed',
+          errorCode: 'quota-unavailable',
+          textLength: text.length,
+        })
+        this.#deps.logger.warn('[psyche][qq] 额度账本不可用，受额度约束的发送已停止', { peer: peerKey })
+        this.#recordOutbound(target, text, { ok: false, error: 'quota-unavailable' })
+        return Promise.resolve({ ok: false, error: 'quota-unavailable' })
+      }
+      const quotaTarget = this.#quotaTargetOf(target)
+      // 投递键：账号 + 私聊/群聊 + 对象稳定 ID + 稳定逻辑投递号 + 段号（A 批固定 s0）。
+      const logicalId = deliveryId === undefined || deliveryId === '' ? ledger.nextDeliveryId() : deliveryId
+      const deliveryKey = `${quotaTarget.accountId}|${quotaTarget.scope}|${quotaTarget.objectId}|d${logicalId}|s0`
+      const reserved = ledger.reserve({ target: quotaTarget, deliveryKey, limits: quotaLimits, purpose: 'reply' })
+      if (!reserved.ok) {
+        this.#diagnostics.record({
+          direction: 'out',
+          target,
+          result: 'rate_limited',
+          errorCode: `quota-presend-${reserved.period}`,
+          textLength: text.length,
+        })
+        this.#deps.logger.info('[psyche][qq] 发送前额度已满，本条不发送', { period: reserved.period })
+        return Promise.resolve({ ok: false, error: 'quota-exceeded' })
+      }
+      // 同一投递键重入：只有仍处于 reserved 才可能继续派发；其余状态说明这条已经发过
+      // （sent/unknown）或已经放弃（released/expired），一律不再外发。
+      if (reserved.reused && reserved.state !== 'reserved') {
+        this.#diagnostics.record({
+          direction: 'out',
+          target,
+          result: 'deduplicated',
+          errorCode: 'delivery-duplicate',
+          textLength: text.length,
+        })
+        return Promise.resolve({ ok: false, error: 'delivery-duplicate' })
+      }
+      // 同键重入且原行仍是 reserved：凭据已在上一轮领走，这里拿不到，也不得外发。
+      if (reserved.claimToken === null) {
+        this.#diagnostics.record({
+          direction: 'out',
+          target,
+          result: 'deduplicated',
+          errorCode: 'delivery-duplicate',
+          textLength: text.length,
+        })
+        return Promise.resolve({ ok: false, error: 'delivery-duplicate' })
+      }
+      const granted = ledger.dispatch(reserved.reservationId, {
+        limits: quotaLimits,
+        claimToken: reserved.claimToken,
+        beforeDispatch: () => (!skipAccessGuard && !this.#inReplyWindowFor(target) ? 'window-closed' : 'ok'),
+      })
+      if (!granted.granted) {
+        // 没拿到许可：`dispatch` 已在它自己的事务里按前态处置（reserved → released）。
+        // 这里只记录，不再 settle——第 187 轮第 2 条：拿不到许可的调用者无权释放别人的预占。
+        const code =
+          granted.reason === 'quota-exceeded'
+            ? `quota-presend-${granted.period ?? 'hour'}`
+            : granted.reason === 'window-closed'
+              ? 'window-closed'
+              : `quota-${granted.reason}`
+        this.#diagnostics.record({
+          direction: 'out',
+          target,
+          result: granted.reason === 'quota-exceeded' ? 'rate_limited' : 'failed',
+          errorCode: code,
+          textLength: text.length,
+        })
+        const result = { ok: false as const, error: `quota-${granted.reason}` }
+        this.#recordOutbound(target, text, result)
+        return Promise.resolve(result)
+      }
+      quotaReservation = granted.reservationId
+    }
     let quote: 'applied' | 'omitted-unbound' | 'omitted-unsupported' | undefined
     let replyTo: string | null = null
     if (replyToMessageId !== undefined && replyToMessageId !== null && replyToMessageId !== '') {
@@ -2657,6 +3355,15 @@ export class QqBridge {
     return new Promise((resolve) => {
       const finish = (result: { ok: boolean; messageId?: string; error?: string; quote?: 'applied' | 'omitted-unbound' | 'omitted-unsupported' }): void => {
         this.#recordOutbound(target, text, result)
+        if (quotaReservation !== null) {
+          const timeout = result.error === 'timeout' || result.error === 'disconnected' || result.error === 'send-timeout'
+          const outcome = result.ok ? 'sent' : timeout ? 'unknown' : 'released'
+          this.#quota?.settle(
+            quotaReservation,
+            outcome,
+            outcome === 'sent' ? 'send-ok' : outcome === 'unknown' ? 'timeout' : 'send-failed',
+          )
+        }
         resolve(result)
       }
       const timeoutMs = this.#config.sendTimeoutMs ?? 10_000

@@ -203,8 +203,34 @@ const session = { id: 's1' }
   host.handle(session, userEvent(5, { text: '同一句' }))
   host.handle(session, userEvent(5, { text: '同一句' }))
   await sleep(20)
+  // 第 74/8 轮：去重不在 Host 层做（内存集合挡不住「首次写库失败 → 重试」），
+  // 两次都入队，幂等由 Core 的 capture_key 唯一约束保证（见 test/capture.ts）。
   eq('同 seq 两次投递都进队列（幂等交给 Core）', calls.length, 2)
   eq('两次捕获键相同', calls.map((call) => call.captureKey), ['5', '5'])
+  host.stop()
+}
+
+// 第 74/8 轮行为锁：首次写库失败后，同一条事件重投必须还能进去（Host 不缓存已见 seq）。
+{
+  const calls = []
+  let first = true
+  const host = new CaptureHost({
+    sink: {
+      capture: async (input) => {
+        calls.push(input)
+        if (first) {
+          first = false
+          throw new Error('磁盘暂时不可写')
+        }
+      },
+    },
+    scope: { enabled: true },
+  })
+  host.handle(session, userEvent(7, { text: '会失败一次' }))
+  await sleep(30)
+  host.handle(session, userEvent(7, { text: '会失败一次' }))
+  await sleep(30)
+  eq('写库失败后重投仍会再次入队', calls.length, 2)
   host.stop()
 }
 
@@ -338,21 +364,181 @@ const session = { id: 's1' }
   host.handle(session, { type: 'turn/start', seq: 10, data: { turn: 7 } })
   host.handle(session, userEvent(11))
   await sleep(20)
-  eq('turn/start 之后，用户消息带上轮次身份', calls[0]?.turnId, 'turn-7')
+  // C2-2：轮次身份改用该轮 turn/start 的宿主 seq（`turn@<seq>`），不再用会话内的 turn 号。
+  eq('turn/start 之后，用户消息带上稳定轮次身份', calls[0]?.turnId, 'turn@10')
+  eq('轮次来源标成 event', calls[0]?.metadata?.dsh?.turnSource, 'event')
 
   // assistant/message 自带 data.turn，优先用它，不受缓存影响。
+  host.handle(session, { type: 'turn/start', seq: 20, data: { turn: 8 } })
   host.handle(session, {
     type: 'assistant/message',
-    seq: 12,
+    seq: 21,
     data: { turn: 8, message: { id: 'm-8', source: { kind: 'model' }, content: [{ type: 'text', text: '第八轮的回复' }] } },
   })
   await sleep(20)
-  eq('助手消息用自己的 turn，而不是缓存的', calls[1]?.turnId, 'turn-8')
+  eq('助手消息用自己的 turn 找到对应 seq', calls[1]?.turnId, 'turn@20')
 
   // 没有新的 turn/start 时，用户消息沿用当前轮——一轮里补一句是同一轮。
-  host.handle(session, userEvent(13))
+  host.handle(session, userEvent(22))
   await sleep(20)
-  eq('同一轮里补的话仍属当前轮', calls[2]?.turnId, 'turn-7')
+  eq('同一轮里补的话仍属当前轮', calls[2]?.turnId, 'turn@20')
+
+  // 错过 turn/start（例如插件重启）时不得猜身份：保留 Source、标 unproven、turnId 为空。
+  host.handle({ id: 's-never-started' }, userEvent(30))
+  await sleep(20)
+  eq('错过 turn/start 时不写轮次身份', calls[3]?.turnId, null)
+  eq('错过 turn/start 时标 unproven', calls[3]?.metadata?.dsh?.turnSource, 'unproven')
+  host.stop()
+}
+
+// 第 69/8 轮探针结论：宿主 `SessionEvent.time` 是 Unix 毫秒数字，采集侧必须用它，
+// 不能只认字符串——早期这里只认字符串，库里存的一直是「落库时间」。
+{
+  const calls: unknown[] = []
+  const host = new CaptureHost({
+    sink: { capture: async (input) => void calls.push(input) },
+    scope: { enabled: true },
+  })
+  const session = { id: 'sess-event-time' }
+  const eventMs = Date.UTC(2026, 10, 26, 5, 30, 0)
+  host.handle(session, {
+    type: 'user/message',
+    seq: 21,
+    time: eventMs,
+    data: {
+      id: 'm-time-1',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '这条的时间应当来自事件本身' }],
+    },
+  })
+  await sleep(20)
+  const first = calls[0] as { at?: string; metadata?: { dsh?: { timeSource?: string } } } | undefined
+  eq('采集时间来自事件时间，不是落库时间', first?.at, new Date(eventMs).toISOString())
+  eq('metadata 标明时间来源是事件', first?.metadata?.dsh?.timeSource, 'event')
+  host.stop()
+}
+
+// 第 72/8 轮第 3 条：Capture 生产路径的时间回归锁。
+// ① 带时区字符串必须转成 UTC 的 Z 形式并标记 event；② 缺失/非法事件时间仍要保存 Source，
+// 但只能标 capture（不参与摘要计数、不触发规划）；④ 重复命中不重复产出一条 Source。
+{
+  const calls: unknown[] = []
+  const host = new CaptureHost({
+    sink: { capture: async (input) => void calls.push(input) },
+    scope: { enabled: true },
+  })
+  const session = { id: 'sess-tz-offset' }
+  host.handle(session, {
+    type: 'user/message',
+    seq: 31,
+    time: '2026-11-26T13:30:00+08:00',
+    data: {
+      id: 'm-tz',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '带时区事件' }],
+    },
+  })
+  await sleep(20)
+  const tz = calls[0] as { at?: string; metadata?: { dsh?: { timeSource?: string } } } | undefined
+  eq('带时区字符串经采集转成 UTC', tz?.at, '2026-11-26T05:30:00.000Z')
+  eq('带时区字符串仍标记事件时间', tz?.metadata?.dsh?.timeSource, 'event')
+  host.stop()
+}
+
+{
+  const calls: unknown[] = []
+  const host = new CaptureHost({
+    sink: { capture: async (input) => void calls.push(input) },
+    scope: { enabled: true },
+  })
+  const session = { id: 'sess-no-time' }
+  host.handle(session, {
+    type: 'user/message',
+    seq: 41,
+    data: {
+      id: 'm-no-time',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '没有事件时间' }],
+    },
+  })
+  host.handle(session, {
+    type: 'user/message',
+    seq: 42,
+    time: 'not-a-date',
+    data: {
+      id: 'm-bad-time',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '非法事件时间' }],
+    },
+  })
+  await sleep(20)
+  eq('缺失事件时间仍保存 Source', calls.length, 2)
+  const missing = calls[0] as { metadata?: { dsh?: { timeSource?: string } } } | undefined
+  const illegal = calls[1] as { metadata?: { dsh?: { timeSource?: string } } } | undefined
+  eq('缺失事件时间标成补采时间', missing?.metadata?.dsh?.timeSource, 'capture')
+  eq('非法事件时间不能冒充事件时间', illegal?.metadata?.dsh?.timeSource, 'capture')
+  host.stop()
+}
+
+{
+  const calls: unknown[] = []
+  const host = new CaptureHost({
+    sink: { capture: async (input) => void calls.push(input) },
+    scope: { enabled: true },
+  })
+  const session = { id: 'sess-dup-capture' }
+  // 第 74/8 轮：Host 不再自己吞重复事件（内存集合挡不住「首次写库失败」）。
+  // 两次都交给 Core，由 capture_key 唯一约束保证「只落一条、先到者定调」——
+  // 落库后的时间与可信度不被改写这条锁在 test/capture.ts 的「补采后事件重放」里。
+  host.handle(session, {
+    type: 'user/message',
+    seq: 51,
+    data: {
+      id: 'm-dup',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '重复命中' }],
+    },
+  })
+  host.handle(session, {
+    type: 'user/message',
+    seq: 51,
+    time: Date.UTC(2026, 10, 26, 6, 0, 0),
+    data: {
+      id: 'm-dup',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '重复命中' }],
+    },
+  })
+  await sleep(20)
+  eq('重复命中两次都交给 Core（先到者定调）', calls.length, 2)
+  const only = calls[0] as { metadata?: { dsh?: { timeSource?: string } } } | undefined
+  const later = calls[1] as { metadata?: { dsh?: { timeSource?: string } } } | undefined
+  eq('先到的补采标 capture', only?.metadata?.dsh?.timeSource, 'capture')
+  eq('后到的虽是 event，但 Core 会按重放返回原行', later?.metadata?.dsh?.timeSource, 'event')
+  host.stop()
+}
+
+{
+  const calls: unknown[] = []
+  const host = new CaptureHost({
+    sink: { capture: async (input) => void calls.push(input) },
+    scope: { enabled: true },
+  })
+  // 有限但超出 Date 可表示范围（±8.64e15 ms）的数字：不能抛错，也不能当成事件时间。
+  host.handle({ id: 'sess-overflow' }, {
+    type: 'user/message',
+    seq: 61,
+    time: 9e15,
+    data: {
+      id: 'm-overflow',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '超范围时间' }],
+    },
+  })
+  await sleep(20)
+  eq('超出 Date 范围的数字时间仍保存 Source', calls.length, 1)
+  const overflow = calls[0] as { metadata?: { dsh?: { timeSource?: string } } } | undefined
+  eq('超出 Date 范围的数字时间回退成补采时间', overflow?.metadata?.dsh?.timeSource, 'capture')
   host.stop()
 }
 

@@ -1,4 +1,4 @@
-// 心灵 · 浏览器半侧：概览页（状态卡、初始化横幅、备份恢复、状态详情）
+// 灵伴 · 浏览器半侧：概览页（状态卡、初始化横幅、备份恢复、状态详情）
 
 
 // ── 面板通用件 ────────────────────────────────────────────────
@@ -1034,7 +1034,7 @@ function StatusDetails(props: { data: PanelData; stamp: number }): any {
           h(
             'div',
             { style: { color: MUTED, fontSize: 12, marginTop: 6, lineHeight: 1.5 } },
-            '采集只产生 Source，不会自动形成结论；注入仍受 Scope、披露与预算约束；最终安全检查是注入链路的 fail-closed 边界，不能通过普通配置关闭。开关在「插件 → 心灵」设置页修改，重启后生效——本面板只读，不提供第二套配置入口。',
+            '采集只产生 Source，不会自动形成结论；注入仍受 Scope、披露与预算约束；最终安全检查是注入链路的 fail-closed 边界，不能通过普通配置关闭。开关在「插件 → 灵伴」设置页修改，重启后生效——本面板只读，不提供第二套配置入口。',
           ),
           behavior.legacy.length > 0
             ? h('div', { style: { color: '#e5c07b', fontSize: 12, marginTop: 6 } }, behavior.legacy.join('；'))

@@ -1,4 +1,4 @@
-// 心灵的工具定义（设计 §9.1）：五个写、五个只读，v14 又补了 psyche_context，现共十一个。
+// 灵伴的工具定义（设计 §9.1）：五个写、五个只读，v14 又补了 psyche_context，现共十一个。
 //
 // 职责：把 Core 的方法包装成宿主认识的 ToolDefinition——parameter/description 写给模型看，
 //   render 把结构化结果翻成人话文本，execute 只做转发。这里不做业务判断。
@@ -322,7 +322,7 @@ function failed(value: unknown): ContentBlock[] | null {
         : JSON.stringify(error ?? null)
   // detail 只在存在时拼：undefined 会被 JSON.stringify 成 "undefined" 之外的怪串（null），干脆省掉。
   const detail = record.detail === undefined ? '' : `\n${JSON.stringify(record.detail)}`
-  return [{ type: 'text', text: `心灵没有完成（${code}）：${message}${detail}` }]
+  return [{ type: 'text', text: `灵伴没有完成（${code}）：${message}${detail}` }]
 }
 
 // 宿主里 defineTool 是运行时注入的；在宿主外（单测、类型检查）解析不到这个包，
@@ -347,7 +347,7 @@ function defineTool<T>(definition: ToolDefinition<T>): ToolDefinition<T> {
 }
 
 /**
- * 构造心灵全部 11 个工具定义。
+ * 构造灵伴全部 11 个工具定义。
  * 参数 core：Core 的桥接对象（index.ts 传「先 await ready」的版本）。
  * 参数 options.recallScope：从宿主工具执行上下文里取**可信** Recall Scope（R3）。
  *   只允许读 RuntimeInputStore 的会话绑定；模型传参一律进不到这里。
@@ -374,7 +374,7 @@ export function buildTools(
   tools.remember = defineTool<RememberResult>({
     name: 'psyche_remember',
     description:
-      '把一件值得长期保留的事写进心灵的记忆。先落一条 Event（互动记录），再按门下规则决定要不要升成 Artifact（结论）。' +
+      '把一件值得长期保留的事写进灵伴的记忆。先落一条 Event（互动记录），再按门下规则决定要不要升成 Artifact（结论）。' +
       '用户说了明确事实 → eventType=conversation、kind=fact；用户表达偏好/立场 → kind=belief 或 stance（别当事实）；' +
       '约定与承诺 → eventType=commitment；一致意见 → eventType=agreement。' +
       '门槛不够时会返回 promotion.ok=false，这是正常的：同一件事再有独立来源时再调一次即可。' +
@@ -611,7 +611,7 @@ export function buildTools(
   tools.propose = defineTool<ProposeResult>({
     name: 'psyche_propose',
     description:
-      '提一个改动心灵自身设定的建议（人格语气、习惯、偏好这类 life 参数）。提案只是排队，等人批准才生效——你不能自己改。' +
+      '提一个改动灵伴自身设定的建议（人格语气、习惯、偏好这类 life 参数）。提案只是排队，等人批准才生效——你不能自己改。' +
       '关系参数（好感/信任）和安全参数属于别人才能动的分区，提了也会被拒；不要尝试。',
     parameters: {
       partition: { type: 'string', enum: PARTITION_LIST, description: '参数分区，只有 life 可提' },
@@ -644,7 +644,7 @@ export function buildTools(
   tools.stances = defineTool<StancesResult>({
     name: 'psyche_stances',
     description:
-      '看心灵现在对某些事持什么立场（stance）以及别的活着的结论。默认只看 stance；要别的类型就传 kind。' +
+      '看灵伴现在对某些事持什么立场（stance）以及别的活着的结论。默认只看 stance；要别的类型就传 kind。' +
       '用户问「你怎么看…」「我们之前定的…」时用它，不要凭印象编。',
     parameters: {
       kind: { type: 'string', enum: KIND_LIST, description: '结论类型，默认 stance' },
@@ -675,7 +675,7 @@ export function buildTools(
   tools.state = defineTool<StateResult>({
     name: 'psyche_state',
     description:
-      '看心灵自己的状态：人格配置、当前自我认知、成长阶段，以及库里的规模（事件/结论/操作/待批提案/QQ 待处理）。' +
+      '看灵伴自己的状态：人格配置、当前自我认知、成长阶段，以及库里的规模（事件/结论/操作/待批提案/QQ 待处理）。' +
       '开场想确认「我在什么阶段」或者排查「怎么没记住」时用。',
     parameters: {},
     output: {
@@ -750,7 +750,7 @@ export function buildTools(
   tools.relationship = defineTool<RelationshipResult>({
     name: 'psyche_relationship',
     description:
-      '看心灵和某个人的关系：亲近档位、信任结论、最近的信号与情绪维度。' +
+      '看灵伴和某个人的关系：亲近档位、信任结论、最近的信号与情绪维度。' +
       '好感只以档位表达（不报具体分数、不对外念分数）；要自然地说「我们挺熟的」，不要报数字。',
     parameters: {
       contactId: { type: 'string', description: 'Contact id（ct_ 开头）' },
@@ -867,10 +867,27 @@ export function buildTools(
         return [{ type: 'text', text: `${blocks.join('\n\n') || '没有内容。'}${tail}` }]
       },
     },
-    execute: wrap((args) => {
-      const input = asArgs<{ ids?: string; budget?: number }>(args)
-      return core.fetch(input.ids, input.budget)
-    }),
+    execute: async (args: unknown, exec?: unknown) => {
+      // 第 203 轮：Scope 与 recall 同源（宿主 RuntimeInput 注入，模型参数进不到这里）。
+      // 声明了 Scope 就只吐当前受众能看的那几条，越界的 id 一律按 missing 处理。
+      // 第 204 轮：**没有可信 Scope 就不读**——宿主没给联系人/群绑定（或工具在无会话上下文里被调），
+      // 以前会退化成「不设准入」，等于把整库原话交给模型。现在直接拒绝，并说清缺什么。
+      try {
+        const input = asArgs<{ ids?: string; budget?: number }>(args)
+        const scope = options.recallScope?.(exec) ?? null
+        if (scope === null) {
+          // 不 throw：工具输出统一走 { ok:false, code, error }，render 里的 failed() 会把它渲染成一句人话。
+          return {
+            ok: false,
+            code: 'E_SCOPE_MISSING',
+            error: '没有可信的会话受众（宿主未提供联系人/群绑定），已拒绝读取原文',
+          } as unknown as FetchResult
+        }
+        return jsonSafe(await core.fetch(input.ids, input.budget, scope)) as unknown as FetchResult
+      } catch (error) {
+        return { ...toErrorPayload(error) } as unknown as FetchResult
+      }
+    },
   })
 
   // G5 提醒登记：用户明确让他「到点提醒我」时用。
@@ -981,7 +998,7 @@ export function buildTools(
     description:
       '裁决一条「结果不确定」的提醒：消息到底发出去没有，只有这一次人工确认能定。' +
       'received = 确认已经发出；not-received = 确认没有发出。两种裁决都不会重发，也不改变原定时间。' +
-      '只有主人能裁决；普通联系人的提醒不能由心灵自己裁决，也不该替用户猜。',
+      '只有主人能裁决；普通联系人的提醒不能由灵伴自己裁决，也不该替用户猜。',
     parameters: {
       reminder_id: { type: 'string', description: 'psyche_list_reminders 里显示「结果不确定（待裁决）」的 reminderId' },
       verdict: {
@@ -1075,7 +1092,7 @@ export function buildTools(
   tools.growthCandidates = defineTool<GrowthCandidatesResult>({
     name: 'psyche_growth_candidates',
     description:
-      '看看心灵这段时间从经历里总结出的成长候选——还没被确认的。' +
+      '看看灵伴这段时间从经历里总结出的成长候选——还没被确认的。' +
       '每条带 candidateId 和 hash；确认或拒绝时要原样带回来，内容变了会被拒。' +
       '只在用户主动问「你最近对我有什么新的理解」或需要澄清时用，不要自己念给用户听。',
     parameters: {
@@ -1106,7 +1123,7 @@ export function buildTools(
   tools.growthDecide = defineTool<GrowthDecideResult>({
     name: 'psyche_growth_decide',
     description:
-      '对一条成长候选做出决定：confirm（确认它成立，之后会影响心灵对自己的描述）/ reject（不成立）/ withdraw（撤回之前确认过的）。' +
+      '对一条成长候选做出决定：confirm（确认它成立，之后会影响灵伴对自己的描述）/ reject（不成立）/ withdraw（撤回之前确认过的）。' +
       '必须带上 hash——那是用户看到的版本，内容变了就要重新看一遍再决定。' +
       '确认是不可逆的，除非用户明确说要收下，否则不要自己确认。',
     parameters: {
@@ -1120,9 +1137,9 @@ export function buildTools(
         const fail = failed(value)
         if (fail) return fail
         if (value.idempotent) return [{ type: 'text', text: '这条决定之前已经记下了，没有重复写入。' }]
-        if (value.decision === 'confirm') return [{ type: 'text', text: '已确认。之后心灵对自己会多这一条。' }]
+        if (value.decision === 'confirm') return [{ type: 'text', text: '已确认。之后灵伴对自己会多这一条。' }]
         if (value.decision === 'reject') return [{ type: 'text', text: '已拒绝，不会再提这条。' }]
-        return [{ type: 'text', text: '已撤回，这条不再影响心灵对自己的描述。' }]
+        return [{ type: 'text', text: '已撤回，这条不再影响灵伴对自己的描述。' }]
       },
     },
     execute: async (args: unknown) => {

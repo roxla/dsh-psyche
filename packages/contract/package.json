@@ -3,7 +3,7 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
-  "description": "心灵套装唯一公共契约：类型、事件名、服务接口、错误码。零运行时依赖。",
+  "description": "灵伴套装唯一公共契约：类型、事件名、服务接口、错误码。零运行时依赖。",
   "license": "MIT",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

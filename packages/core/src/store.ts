@@ -1,4 +1,4 @@
-// 心灵核心存储逻辑（设计 §5 / §9 / §11.3 / §11.4）
+// 灵伴核心存储逻辑（设计 §5 / §9 / §11.3 / §11.4）
 //
 // 职责边界：
 // - 本文件只管「怎么写进 SQLite 才符合设计」，不碰 DSH 的工具/服务形态。
@@ -37,7 +37,7 @@ import {
 import { recentApprovedAdjustments } from './proposals.js'
 import { assessQuality, type QualityAssessment } from './quality/index.js'
 import { decideAdmission, type AdmissionResult } from './admission/index.js'
-import { upsertFtsRow } from './fts.js'
+import { isArtifactVisibleInScope, upsertFtsRow, type FtsScope } from './fts.js'
 import {
   clampAffinity,
   clampDailyDelta,
@@ -346,6 +346,11 @@ interface SourceRefsInput {
 export interface CaptureInput extends SourceRefsInput {
   /** 采集时间（ISO 串）；缺省 nowIso()，也是活动窗口切分的比较基准。 */
   at?: string
+  /**
+   * 这条采集属于哪个人格（P0-C / C1）。摘要规划的归属判定只认它，
+   * 不允许下游拿「当前人格」或按 session 前缀推测顶替。
+   */
+  personaId?: string
   session_ref?: string
   /** 已解析的 room 主键；没有就按 externalRoomId 现建，#ensureRoom 对空值返 null。 */
   roomId?: string | null
@@ -604,6 +609,8 @@ export interface SourceRow extends Row {
   text: string | null
   captured_at: string
   platform: string
+  /** 渠道域（desktop/web/system/private/group）；fts 的可见性规则按它分域，类型此前漏了。 */
+  channel: string
   room_id: string | null
   sender_contact_id: string | null
   capture_key: string | null
@@ -1128,7 +1135,7 @@ export interface FetchPayload {
 }
 
 /**
- * 心灵的存储核心：所有落库/查询都从这里走，工具层只调这些 public 方法，不直接碰 db。
+ * 灵伴的存储核心：所有落库/查询都从这里走，工具层只调这些 public 方法，不直接碰 db。
  * 约定：public 写方法一律经 #write（事务 + opId 幂等 + 失败记账）；读方法经 #read 或 #rows/#row；
  * 带 # 的私有方法都假定调用方已在事务里，自己不开事务（除了 #write 专门另开一笔记失败）。
  */
@@ -4819,11 +4826,97 @@ export class Core {
   }
 
   /**
+   * 把可信 Scope 折算成「允许哪些来源域」。规则与 `fts.visibilityConditions` 保持一致：
+   * 允许域由运行表面决定，而不是「有没有身份」。返回 null 表示调用方没有声明 Scope
+   * （诊断/评测/单测），此时不施加准入。
+   */
+  #scopeRule(
+    scope: FtsScope | undefined,
+  ): { personal: boolean; contact: string | null; room: string | null } | null {
+    if (scope === undefined) return null
+    const contact = typeof scope.contactId === 'string' ? scope.contactId.trim() : ''
+    const room = typeof scope.roomId === 'string' ? scope.roomId.trim() : ''
+    let personal = false
+    let allowContact = false
+    let allowRoom = false
+    if (scope.surface === 'personal') {
+      personal = true
+      allowContact = true
+    } else if (scope.surface === 'private') {
+      allowContact = true
+    } else if (scope.surface === 'group') {
+      allowRoom = true
+    } else {
+      allowContact = contact.length > 0
+      allowRoom = room.length > 0
+    }
+    return {
+      personal,
+      contact: allowContact && contact.length > 0 ? contact : null,
+      room: allowRoom && room.length > 0 ? room : null,
+    }
+  }
+
+  /** Source 的渠道域是否落在当前可信 Scope 内（越界一律不可见，不确认存在性）。 */
+  #sourceVisibleInScope(
+    source: { channel: string | null; sender_contact_id: string | null; room_id: string | null },
+    scope: FtsScope | undefined,
+  ): boolean {
+    const rule = this.#scopeRule(scope)
+    if (rule === null) return true
+    const channel = typeof source.channel === 'string' ? source.channel : ''
+    if (channel === 'desktop' || channel === 'web' || channel === 'system') return rule.personal
+    if (channel === 'private') return rule.contact !== null && source.sender_contact_id === rule.contact
+    if (channel === 'group') return rule.room !== null && source.room_id === rule.room
+    return false
+  }
+
+  /** Artifact 版本是否可见：直接复用 fts 的同一实现，避免两套规则漂移。 */
+  #artifactVisibleInScope(
+    artifactId: string,
+    revision: number,
+    scope: FtsScope | undefined,
+  ): boolean {
+    if (scope === undefined) return true
+    return isArtifactVisibleInScope(this.db, artifactId, revision, scope)
+  }
+
+  /**
+   * Event 自身没有渠道字段，只能靠它关联的来源判断：
+   * 有来源时要求**全部**来源可见；没来源时按事件自带的 room_id / 个人域兜底。
+   */
+  #eventVisibleInScope(eventId: string, scope: FtsScope | undefined): boolean {
+    const rule = this.#scopeRule(scope)
+    if (rule === null) return true
+    const sources = this.db.all<{ channel: string | null; sender_contact_id: string | null; room_id: string | null }>(
+      `SELECT s.channel, s.sender_contact_id, s.room_id
+         FROM event_sources es JOIN sources s ON s.source_id = es.source_id
+        WHERE es.event_id = ?`,
+      [eventId],
+    )
+    if (sources.length > 0) {
+      return sources.every((row) => this.#sourceVisibleInScope(row, scope))
+    }
+    const event = this.#row<{ room_id: string | null }>(`SELECT room_id FROM events WHERE event_id = ?`, [eventId])
+    if (event && typeof event.room_id === 'string' && event.room_id.length > 0) {
+      return rule.room !== null && event.room_id === rule.room
+    }
+    return rule.personal
+  }
+
+  /**
    * 按 id 取原文（Source / Event / Artifact 最新版），在预算内尽量多取。**只读**，走 #read。
    * 找不到的 id 不抛错，而是以 `type:'missing'` 占位——批量取里个别 id 失效不该让整批失败。
+   *
+   * 第 203 轮（隐私）：传入 `scope` 时按可信来源域逐条复核（与 recall 用同一套规则），
+   * 越界的 id 一律降级成 `missing` —— 既不吐正文，也不确认「这个 id 存在」。
    * @throws E_VALIDATION（ids 为空）
    */
-  async fetch(ids?: string | string[], budget?: number): Promise<ReadResult<FetchPayload>> {
+  async fetch(
+    ids?: string | string[],
+    budget?: number,
+    scope?: FtsScope,
+  ): Promise<ReadResult<FetchPayload>> {
     // ids 两种形状都收：模型工具传逗号串，内部调用直接传数组
     const list = parseList(ids)
     return this.#read('psyche_fetch', { ids: list, budget }, () => {
@@ -4843,15 +4936,17 @@ export class Core {
         const source = this.#row<SourceRow>(`SELECT * FROM sources WHERE source_id = ?`, [id])
         let item: Exclude<FetchItem, { type: 'missing' }> | null = null
         if (source) {
-          item = {
-            id,
-            type: 'source',
-            origin: source.origin,
-            kind: source.kind,
-            at: source.captured_at,
-            text: source.text || '',
-            platform: source.platform,
-          }
+          item = this.#sourceVisibleInScope(source, scope)
+            ? {
+                id,
+                type: 'source',
+                origin: source.origin,
+                kind: source.kind,
+                at: source.captured_at,
+                text: source.text || '',
+                platform: source.platform,
+              }
+            : null
         } else if (id.includes('@')) {
           // D1-4 第 4 条：art_xxx@2 精确取历史版本（head 只能取最新版，旧版本必须可回读）。
           // 用 lastIndexOf 而不是 split：id 本身不含 @，但传错格式时也要给出明确的 missing 而不是猜。
@@ -4872,15 +4967,17 @@ export class Core {
             [rawId, Number.isFinite(revisionNo) ? revisionNo : -1],
           )
           if (row) {
-            item = {
-              id,
-              type: 'artifact',
-              kind: row.kind,
-              revision: row.revision,
-              state: row.state,
-              at: row.updated_at,
-              text: row.statement,
-            }
+            item = this.#artifactVisibleInScope(rawId, row.revision, scope)
+              ? {
+                  id,
+                  type: 'artifact',
+                  kind: row.kind,
+                  revision: row.revision,
+                  state: row.state,
+                  at: row.updated_at,
+                  text: row.statement,
+                }
+              : null
           }
         } else {
           // 不是 source 就按事件查：事件正文是「当时说了什么」，比结论更接近原话
@@ -4891,14 +4988,16 @@ export class Core {
             text: string
           }>(`SELECT * FROM events WHERE event_id = ?`, [id])
           if (event) {
-            item = {
-              id,
-              type: 'event',
-              kind: event.kind,
-              eventType: event.type,
-              at: event.at,
-              text: event.text,
-            }
+            item = this.#eventVisibleInScope(id, scope)
+              ? {
+                  id,
+                  type: 'event',
+                  kind: event.kind,
+                  eventType: event.type,
+                  at: event.at,
+                  text: event.text,
+                }
+              : null
           } else {
             // 最后按 artifact head 查：取的是结论**最新版**原文，历史版本要用 revise 的 lineage 追
             const artifact = this.#row<{
@@ -4916,15 +5015,17 @@ export class Core {
               [id],
             )
             if (artifact) {
-              item = {
-                id,
-                type: 'artifact',
-                kind: artifact.kind,
-                revision: artifact.revision,
-                state: artifact.state,
-                at: artifact.updated_at,
-                text: artifact.statement,
-              }
+              item = this.#artifactVisibleInScope(id, artifact.revision, scope)
+                ? {
+                    id,
+                    type: 'artifact',
+                    kind: artifact.kind,
+                    revision: artifact.revision,
+                    state: artifact.state,
+                    at: artifact.updated_at,
+                    text: artifact.statement,
+                  }
+                : null
             }
           }
         }

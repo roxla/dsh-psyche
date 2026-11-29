@@ -75,7 +75,7 @@ async function main() {
   ok('登记提醒', made.status === 'created', made.status)
 
   // ① 扫描并把提醒塞进队列（代次从「桥接」取，这里用一个最小替身）
-  const delivery = createReminderDelivery({
+  const delivery = createReminderDelivery({ isAllowed: () => true,
     db, personaId: 'main', ownerId: 'main',
     bridge: () => ({ transportId: 'probe-transport', accessEpochOf: () => 3 }),
     enqueue: (input) => enqueueReminderReply(input as never),

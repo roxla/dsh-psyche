@@ -103,7 +103,7 @@ export function buildInjectionRoutes(deps: InjectionRouteDeps): HttpRoute[] {
         await deps.ready
         const db = deps.db()
         if (db === null) {
-          deps.send(response, 503, { ok: false, error: deps.unavailable() ?? '心灵还没准备好' })
+          deps.send(response, 503, { ok: false, error: deps.unavailable() ?? '灵伴还没准备好' })
           return
         }
         const params = queryOf(request)

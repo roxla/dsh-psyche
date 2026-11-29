@@ -1,4 +1,4 @@
-// 心灵 · 浏览器半侧：入口（装配）
+// 灵伴 · 浏览器半侧：入口（装配）
 //
 // 本文件在 tsconfig.client.json 的 files 里排最后：装载时把 React/h 装进共享作用域，
 // 再交出 { name, inject, apply }。其余片段都是它前面的普通声明。
@@ -30,7 +30,7 @@ if (!loader) {
           console.warn('[psyche] 宿主没有 slots 服务，跳过侧栏注册')
           return
         }
-        const label = () => '心灵'
+        const label = () => '灵伴'
         /**
          * 「记住这条」：挂在每条已定稿 assistant 消息的操作行。
          *

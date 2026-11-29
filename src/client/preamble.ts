@@ -1,4 +1,4 @@
-// 心灵 · 浏览器半侧：前置声明（宿主契约、常量、全局句柄）
+// 灵伴 · 浏览器半侧：前置声明（宿主契约、常量、全局句柄）
 //
 // 运行环境：脚本式 bundle、不是 ESM。宿主 web app 用 window.__ModuleLoader__.load 装载，
 // factory 收到一个 require（react 由宿主提供），所以全文没有 import/export、也不写 JSX：
@@ -27,7 +27,7 @@ interface LoaderWindow {
 // 侧栏图标与主面板页面共用同一个 id：宿主据此把「点图标」和「开哪页」对上。
 const MODULE_ID = 'dsh-psyche'
 const PANEL_ID = 'psyche'
-// 侧栏排序值：宿主自带面板占 0 起的一段，32 让心灵排在它们后面但不掉队尾。
+// 侧栏排序值：宿主自带面板占 0 起的一段，32 让灵伴排在它们后面但不掉队尾。
 const PANEL_ORDER = 32
 // 轮询间隔。都是只读快照，20 秒足够；再快只会白刷数据库。
 const POLL_MS = 20000

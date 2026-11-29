@@ -48,7 +48,7 @@ function outboxCount(): number {
 
 // ① 桥接不存在 → 什么都不写
 {
-  const delivery = createReminderDelivery({
+  const delivery = createReminderDelivery({ isAllowed: () => true,
     db, personaId: 'main', ownerId: 'owner',
     bridge: () => null,
     enqueue: (input) => enqueueReminderReply(input as never),
@@ -60,7 +60,7 @@ function outboxCount(): number {
 
 // ② 桥接存在但没连上（transportId 为空）→ 也不写
 {
-  const delivery = createReminderDelivery({
+  const delivery = createReminderDelivery({ isAllowed: () => true,
     db, personaId: 'main', ownerId: 'owner',
     bridge: () => ({ transportId: '', accessEpochOf: () => 1 }),
     enqueue: (input) => enqueueReminderReply(input as never),
@@ -68,12 +68,16 @@ function outboxCount(): number {
   })
   eq('没连上时一条都不入队', await delivery.tick(), 0)
   eq('outbox 仍是 0', outboxCount(), 0)
+  // BL-06（第 138 轮）：桥接不可用时是「失败关闭且不消耗」——不掉行、不标失败，
+  // 连上之后的下一轮还能照常投递。若这里把提醒判死，等于断线就吞掉提醒。
+  eq('桥接不可用时不把提醒判死', db.get<{ status: string }>('SELECT status FROM reminders WHERE request_id = ?', ['req-d2-1'])?.status, 'pending')
+  eq('桥接不可用时也不入队（没有任何 queued 记录）', delivery.lastReport().queued, [])
 }
 
 // ③ 正常路径：入队一条，且代次来自稳定号
 {
   const seen: string[] = []
-  const delivery = createReminderDelivery({
+  const delivery = createReminderDelivery({ isAllowed: () => true,
     db, personaId: 'main', ownerId: 'owner',
     bridge: () => ({
       transportId: 'probe-transport',
@@ -93,7 +97,7 @@ function outboxCount(): number {
 
 // ④ 再扫一次不重复
 {
-  const delivery = createReminderDelivery({
+  const delivery = createReminderDelivery({ isAllowed: () => true,
     db, personaId: 'main', ownerId: 'owner',
     bridge: () => ({ transportId: 'probe-transport', accessEpochOf: () => 5 }),
     enqueue: (input) => enqueueReminderReply(input as never),
@@ -110,7 +114,7 @@ function outboxCount(): number {
     text: '桌面提醒', sessionRef: 'desk-1', now,
   })
   ok('历史桌面提醒已落库', deskId.length > 0, deskId)
-  const delivery = createReminderDelivery({
+  const delivery = createReminderDelivery({ isAllowed: () => true,
     db, personaId: 'main', ownerId: 'owner',
     bridge: () => ({ transportId: 'probe-transport', accessEpochOf: () => 5 }),
     enqueue: (input) => enqueueReminderReply(input as never),
@@ -129,7 +133,7 @@ function outboxCount(): number {
   })
   const id = made2.reminder?.reminder_id ?? ''
   cancelReminder({ db, personaId: 'main', receiver: { channel: 'qq', contactId: 'ct_owner' }, reminderId: id, now })
-  const delivery = createReminderDelivery({
+  const delivery = createReminderDelivery({ isAllowed: () => true,
     db, personaId: 'main', ownerId: 'owner',
     bridge: () => ({ transportId: 'probe-transport', accessEpochOf: () => 5 }),
     enqueue: (input) => enqueueReminderReply(input as never),
@@ -139,6 +143,72 @@ function outboxCount(): number {
   eq('outbox 仍是一条', outboxCount(), 1)
 }
 
+// ⑦ BL-06：拉黑/撤权期间到期的提醒不得入队（只靠行里的旧代次拦不住新登记的提醒）
+{
+  const made3 = createReminder({
+    db, personaId: 'main', receiver: { channel: 'qq', contactId: 'ct_owner' },
+    dueAt: AT, timezone: 'Asia/Shanghai', text: '拉黑期间的提醒', requestId: 'req-d2-4', now,
+  })
+  ok('拉黑期间的提醒已登记', made3.status === 'created', made3.status)
+  let allowedCalls = 0
+  const delivery = createReminderDelivery({
+    db, personaId: 'main', ownerId: 'owner',
+    bridge: () => ({ transportId: 'probe-transport', accessEpochOf: () => 5 }),
+    enqueue: (input) => enqueueReminderReply(input as never),
+    // 运行时判定为「不允许」，且入队口必须真的调用它一次
+    isAllowed: () => { allowedCalls += 1; return false },
+    now: () => now,
+  })
+  eq('不允许时一条都不入队', await delivery.tick(), 0)
+  ok('入队口确实做过权限判定', allowedCalls > 0, allowedCalls)
+  eq('outbox 没有多行', outboxCount(), 1)
+}
+
+// ⑧ BL-06 fail-closed：完全没有提供权限判定时，不得默认放行。
+//    判定口径（handoff 第 3 条）不能只是「tick 返回 0」——桥接、代次、提醒状态任何一处出问题
+//    都会让 tick 返回 0。所以先在同一份夹具上跑一次「判定为允许」的正对照，再拿掉回调跑一次；
+//    两次唯一的差别就是这个回调，顺序也就不能颠倒（正对照会把那一条提醒发掉）。
+{
+  const positive = createReminder({
+    db, personaId: 'main', receiver: { channel: 'qq', contactId: 'ct_owner' },
+    dueAt: AT, timezone: 'Asia/Shanghai', text: '正对照：判定允许', requestId: 'req-d2-5', now,
+  })
+  ok('正对照的提醒已登记', positive.status === 'created', positive.status)
+  const beforePositive = outboxCount()
+  const allowedDelivery = createReminderDelivery({ isAllowed: () => true,
+    db, personaId: 'main', ownerId: 'owner',
+    bridge: () => ({ transportId: 'probe-transport', accessEpochOf: () => 5 }),
+    enqueue: (input) => enqueueReminderReply(input as never),
+    now: () => now,
+  })
+  eq('正对照：判定允许时能入队一条（夹具本身是可投递的）', await allowedDelivery.tick(), 1)
+  eq('正对照：outbox 多一行', outboxCount(), beforePositive + 1)
+
+  const made4 = createReminder({
+    db, personaId: 'main', receiver: { channel: 'qq', contactId: 'ct_owner' },
+    dueAt: AT, timezone: 'Asia/Shanghai', text: '没有权限判定的提醒', requestId: 'req-d2-6', now,
+  })
+  ok('无权限判定的提醒已登记', made4.status === 'created', made4.status)
+  const beforeMissing = outboxCount()
+  const delivery = createReminderDelivery({
+    db, personaId: 'main', ownerId: 'owner',
+    bridge: () => ({ transportId: 'probe-transport', accessEpochOf: () => 5 }),
+    enqueue: (input) => enqueueReminderReply(input as never),
+    now: () => now,
+  })
+  eq('缺判定时一条都不入队', await delivery.tick(), 0)
+  eq('outbox 没有多行', outboxCount(), beforeMissing)
+  const refused = delivery.lastReport().skipped
+    .filter((item) => item.reminderId === (made4.reminder?.reminder_id ?? ''))
+  eq('拒绝原因就是「已撤权」：缺回调 = 无法证明允许，不是别的条件碰巧拦住',
+    refused.map((item) => item.reason), ['access-revoked'])
+  const killed = db.get<{ status: string; delivery_result: string | null }>(
+    'SELECT status, delivery_result FROM reminders WHERE reminder_id = ?',
+    [made4.reminder?.reminder_id ?? ''],
+  )
+  eq('被拒的提醒落成「确定没发出去」，不是继续停在待发',
+    [killed?.status, killed?.delivery_result], ['failed', 'failed'])
+}
 db.close()
 console.log(`[reminder-delivery-wiring] ${passed} 通过 ${failed} 失败`)
 if (failed > 0) process.exitCode = 1

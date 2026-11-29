@@ -1,4 +1,4 @@
-// 心灵 · 浏览器半侧：类型接线图
+// 灵伴 · 浏览器半侧：类型接线图
 //
 // 只描述我们用到的字段：服务端多给无所谓，少给由各处的 `?? fallback` 兜住，不做运行时校验。
 
@@ -34,7 +34,7 @@ interface GateView {
   need: string
   have: string
 }
-/** 心灵提给自己的设定改动：只排队等人批，面板不提供批准入口。 */
+/** 灵伴提给自己的设定改动：只排队等人批，面板不提供批准入口。 */
 interface ProposalView {
   proposalId: string
   partition: string
@@ -234,7 +234,7 @@ interface QqAdminView {
     contactSuppressed: number
   }
   activity: { lastHeartbeatAt: string | null; lastMessageAt: string | null; lastSentAt: string | null }
-  logs: { seq: number; at: string; level: 'info' | 'warn' | 'error'; message: string }[]
+  logs: { seq: number; at: string; level: 'info' | 'warn' | 'error'; message: string; reason?: string; object?: string }[]
   /**
    * 只读「待投递提醒」（第 12 轮评审）。
    *

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // ─────────────────────────────────────────────────────────────────────────────
-// 心灵完整性审计命令行（P2 Health / Integrity 阶段 0）。
+// 灵伴完整性审计命令行（P2 Health / Integrity 阶段 0）。
 //
 // 回答一个问题：**库里的业务数据是否完整、引用是否可靠？**
 // 与 psyche-health 的分工：health 查「能不能跑」，这里查「数据自洽不自洽」。
@@ -25,7 +25,7 @@ const ROOT = resolve(HERE, '..')
 const CORE_DIST = join(ROOT, 'packages', 'core', 'dist')
 
 function usage() {
-  console.log(`心灵完整性审计（只读，不修复）
+  console.log(`灵伴完整性审计（只读，不修复）
 
 用法：
   node tools/psyche-integrity.mjs --data <数据目录> [--file <库文件>] [--json] [--quiet]
@@ -69,7 +69,7 @@ function parseArgs(argv) {
 
 function printHuman(report) {
   const lines = []
-  lines.push('心灵完整性审计（只读）')
+  lines.push('灵伴完整性审计（只读）')
   lines.push(`  状态        ${report.status}`)
   lines.push(`  schema 版本 ${report.schemaVersion ?? '(未知)'} / 期望 ${report.expectedSchemaVersion}`)
   lines.push(`  检查        ${report.summary.checked} 项：通过 ${report.summary.passed}、失败 ${report.summary.failed}、警告 ${report.summary.warnings}`)

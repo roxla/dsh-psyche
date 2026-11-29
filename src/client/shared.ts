@@ -1,4 +1,4 @@
-// 心灵 · 浏览器半侧：共享工具（样式、UI 原语、格式化、取数钩子）
+// 灵伴 · 浏览器半侧：共享工具（样式、UI 原语、格式化、取数钩子）
 //
 // 页签组件共同依赖的底座：PANEL_CSS 一次注入、ui*/card/row/pill 等原语、fmt* 格式化、
 // usePanel（20 秒轮询面板快照）与 useEndpoint（按 tick 重取只读路由）。
@@ -31,6 +31,18 @@ const PANEL_CSS = `
     overflow:hidden; color:var(--lb-text); background:var(--lb-bg); font-size:14px; line-height:1.6;
     container-type:inline-size; container-name:psyche;
   }
+  /* UI-1A 配色兜底：宿主不给 token 时，深色主题用深蓝科技风，浅色主题用上面的浅色兜底。
+     兜底只在这一层（--lb-* 变量）定义，卡片/表格不允许各自写死颜色。 */
+  @media (prefers-color-scheme: dark) {
+    .lb-panel {
+      --lb-bg:var(--dsw-alias-bg-base,#0b1220); --lb-panel:var(--dsw-alias-bg-layer-1,#111b2e);
+      --lb-raised:var(--dsw-alias-bg-layer-2,#16233a); --lb-text:var(--dsw-alias-label-primary,#e6edf7);
+      --lb-muted:var(--dsw-alias-label-secondary,#93a4bd); --lb-line:var(--dsw-alias-border-l1,#22304a);
+      --lb-line-strong:var(--dsw-alias-border-l2,#3a4c6b); --lb-accent:var(--dsw-alias-brand-primary,#4c8dff);
+      --lb-ok:var(--dsw-alias-state-success-primary,#3fb27f); --lb-warn:var(--dsw-alias-state-warn-primary,#d9a44a);
+      --lb-error:var(--dsw-alias-state-error-primary,#ff6b6b);
+    }
+  }
   .lb-panel,.lb-panel * { box-sizing:border-box }
   .lb-panel button,.lb-panel select { font:inherit }
   .lb-panel :focus-visible { outline:2px solid var(--lb-accent); outline-offset:3px }
@@ -51,6 +63,17 @@ const PANEL_CSS = `
   .lb-qq-band-flow { flex:0 0 auto; display:flex; align-items:center; gap:6px; padding:18px 20px; border-left:1px solid var(--lb-line) }
   .lb-qq-band-action { flex:0 0 auto; display:flex; align-items:center; padding:18px 20px; border-left:1px solid var(--lb-line) }
   .lb-qq-pair { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; align-items:stretch }
+  /* ── QQ-UI-3f：125% / 150% 缩放下三列折两列、再折单列。一律按容器宽度折，不做 JS 测量；
+     缩放会等比例缩小容器宽度，所以同一条容器查询在 125% / 150% 下自然命中更窄的那一档。 */
+  .lb-obj-head { display:grid; grid-template-columns:1.3fr 0.8fr 1.5fr 1fr 1fr 0.6fr; gap:8px; align-items:baseline; font-size:11px; color:var(--lb-muted) }
+  .lb-obj-row { display:grid; grid-template-columns:1.3fr 0.8fr 1.5fr 1fr 1fr 0.6fr; gap:8px; align-items:baseline; font-size:12px; padding:5px 2px; border-bottom:1px dashed color-mix(in srgb,var(--lb-line) 70%,transparent) }
+  .lb-obj-row:last-of-type { border-bottom:0 }
+  .lb-obj-row[data-selected=true] { background:var(--lb-accent-soft) }
+  /* 单列时每个值前面带上列名，否则六列折成一行行数字就看不出哪个是哪个。 */
+  .lb-obj-cell-label { display:none; color:var(--lb-muted); margin-right:6px }
+  @container psyche (max-width:1199px) {
+    .lb-metrics { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  }
   .lb-qq-stats { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); border:1px solid var(--lb-line); border-radius:10px; background:var(--lb-panel); overflow:hidden }
   .lb-qq-stat { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:14px 18px; border-left:1px solid var(--lb-line); min-width:0 }
   .lb-qq-stat:first-child { border-left:0 }
@@ -96,6 +119,32 @@ const PANEL_CSS = `
   .lb-section { padding:20px; border:1px solid var(--lb-line); border-radius:10px; background:var(--lb-panel); overflow-wrap:anywhere; }
   .lb-section-head { display:flex; align-items:center; flex-wrap:wrap; justify-content:space-between; gap:8px; margin-bottom:16px; }
   .lb-section h2,.lb-section h3 { margin:0; font-size:15px; font-weight:600 }
+  /* ── UI-1A：统一卡片。此前 shared 的 card() 与设置页的 consoleCard() 各写一套内联样式，
+     同一页里两张卡片的圆角、内距、标题字号会差一档；这里收成一组类，两处都渲染成同一形状。
+     颜色仍全部走 --lb-*（宿主 token 优先），深色/浅色由宿主决定，styles 不写死色值。 */
+  .lb-card { display:flex; flex-direction:column; gap:10px; min-width:0; padding:16px 18px; border:1px solid var(--lb-line); border-radius:10px; background:var(--lb-panel); overflow-wrap:anywhere; }
+  .lb-card-full { grid-column:1 / -1 }
+  .lb-card-head { display:flex; align-items:baseline; justify-content:space-between; gap:12px; min-height:22px; }
+  .lb-card-title { position:relative; margin:0; padding-left:9px; font-size:14px; font-weight:600; line-height:1.4 }
+  .lb-card-title::before { content:''; position:absolute; left:0; top:2px; bottom:2px; width:2px; border-radius:1px; background:var(--lb-accent); }
+  .lb-card-kicker { font-size:10px; letter-spacing:.16em; color:var(--lb-muted); }
+  .lb-card-extra { flex:none; display:flex; align-items:center; gap:8px }
+  .lb-card-body { display:flex; flex-direction:column; gap:10px; min-width:0; font-size:13px }
+  /* 表格：两张页面各写过一遍表头/行样式，这里统一成一张表样子（等宽数字 + 细线）。 */
+  .lb-table { width:100%; border-collapse:collapse; font-size:12px }
+  .lb-table th { text-align:left; font-weight:500; color:var(--lb-muted); padding:0 10px 8px 0; border-bottom:1px solid var(--lb-line); white-space:nowrap }
+  .lb-table td { padding:8px 10px 8px 0; border-bottom:1px dashed color-mix(in srgb,var(--lb-line) 70%,transparent); vertical-align:top; overflow-wrap:anywhere }
+  .lb-table tr:last-child td { border-bottom:0 }
+  .lb-table .lb-num { font-variant-numeric:tabular-nums }
+  .lb-pill { display:inline-flex; align-items:center; font-size:11px; padding:2px 9px; border-radius:999px; border:1px solid var(--lb-line); color:var(--lb-muted); white-space:nowrap }
+  /* QQ-UI-1B：7×24 整点骨架。格子是 button，键盘与鼠标走同一套 onClick（VIS-06）。 */
+  .lb-sched-grid { display:inline-flex; flex-direction:column; gap:2px }
+  .lb-sched-row { display:flex; gap:2px; align-items:center }
+  .lb-sched-day { flex:0 0 34px; font-size:11px; color:var(--lb-muted) }
+  .lb-sched-tick { flex:0 0 14px; font-size:9px; color:var(--lb-muted); text-align:center }
+  .lb-sched-cell { flex:0 0 14px; width:14px; height:16px; padding:0; border:1px solid var(--lb-line); border-radius:3px; background:transparent; cursor:pointer }
+  .lb-sched-cell:hover:not(:disabled) { border-color:var(--lb-accent) }
+  .lb-sched-cell[aria-pressed=true] { background:var(--lb-accent); border-color:var(--lb-accent) }
   .lb-metrics { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:16px; }
   .lb-metric { background:var(--lb-panel); padding:20px; border:1px solid var(--lb-line); border-radius:10px; min-width:0; }
   .lb-metric strong { display:block; margin:8px 0 4px; font-size:28px; line-height:1.2; font-weight:600; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
@@ -127,6 +176,10 @@ const PANEL_CSS = `
   .lb-detail-grid h3 > span:first-child { display:none }
   @container psyche (max-width:899px) {
     .lb-grid,.lb-metrics { grid-template-columns:minmax(0,1fr) }
+    /* 3f：六列对象表在单列宽度下折成一行一条，列名靠 .lb-obj-cell-label 带出来。 */
+    .lb-obj-head { display:none }
+    .lb-obj-row { grid-template-columns:minmax(0,1fr); gap:2px; padding:8px 2px }
+    .lb-obj-cell-label { display:inline }
     .lb-row { flex-direction:column; gap:12px }
     .lb-row-value { flex:auto; width:100%; text-align:left }
     .lb-header { padding:16px; gap:10px }
@@ -164,36 +217,20 @@ const BAD = 'var(--lb-error, var(--dsw-alias-state-error-primary))'
 
 /**
  * 通用卡片：标题行（左标题 / 右 extra 插槽）+ 正文，纯展示、无副作用。
+ * UI-1A：形状交由 `.lb-card*` 类决定，与设置页的 consoleCard 渲染成同一张卡。
  * @param title 标题；@param body 正文节点；@param extra 右侧插槽，常放 pill
  */
 function card(title: string, body: any, extra?: any): any {
   return h(
     'section',
-    {
-      style: {
-        border: LINE,
-        borderRadius: 10,
-        padding: '14px 16px',
-        marginBottom: 0,
-        background: 'transparent',
-        minWidth: 0,
-      },
-    },
+    { className: 'lb-card', 'data-dsh-part': 'card' },
     h(
       'div',
-      {
-        style: {
-          display: 'flex',
-          alignItems: 'baseline',
-          justifyContent: 'space-between',
-          marginBottom: 8,
-          gap: 12,
-        },
-      },
-      h('h3', { style: { margin: 0, fontSize: 14, fontWeight: 600 } }, title),
-      extra ?? null,
+      { className: 'lb-card-head' },
+      h('h3', { className: 'lb-card-title' }, title),
+      extra ? h('div', { className: 'lb-card-extra' }, extra) : null,
     ),
-    body,
+    h('div', { className: 'lb-card-body' }, body),
   )
 }
 
@@ -229,19 +266,17 @@ function row(label: string, value: any, hint?: string): any {
 
 /**
  * 小胶囊徽章。颜色由调用方给（OK / BAD / MUTED 或主题色），纯展示。
+ * UI-1A：外形走 `.lb-pill`，只把调用方的颜色作为边框/文字色传进去。
  * @param text 徽章文字；@param color 边框与文字同色
  */
 function pill(text: string, color: string): any {
   return h(
     'span',
     {
+      className: 'lb-pill',
       style: {
-        fontSize: 11,
-        padding: '2px 8px',
-        borderRadius: 999,
-        border: `1px solid ${color}`,
+        borderColor: color,
         color,
-        whiteSpace: 'nowrap',
       },
     },
     text,
@@ -708,6 +743,38 @@ interface OpsView {
 }
 
 /**
+ * 组装回执视图（`GET /api/psyche/assemblies`）。
+ * 只含标识与计数：块名、字符数、是否入装配、原因，没有任何可能承载原文的字段。
+ */
+interface AssemblyInspectItemView {
+  assemblyId: string
+  at: string
+  channel: string
+  delegated: boolean
+  delegatedBy: string
+  sessionId: string | null
+  turnId: string | null
+  blocks: { name: string; chars: number; kept: boolean; reason: string }[]
+  keptCount: number
+  totalChars: number
+  usedChars: number
+  usedTokens: number
+  warnings: string[]
+  recall: { count: number; sessionRef: string | null; skipped: string | null }
+  project: { checkpointId: string | null; revision: number | null }
+}
+
+interface AssemblyInspectView {
+  ok: boolean
+  available: boolean
+  size: number
+  limit: number
+  sessionId: string | null
+  blockNames: string[]
+  items: AssemblyInspectItemView[]
+}
+
+/**
  * 迁移包列表（`GET /api/psyche/archives`）。
  * `verified` 为 null 表示服务端还没验过；false 说明这个包打不开或被改过，不能拿去恢复。
  */
@@ -789,6 +856,7 @@ function miniBar(value: number, max: number, color: string): any {
 
 /**
  * 极简表格：headers 一行、rows 若干行。不做排序、不做虚拟滚动——行数由调用方先截好。
+ * UI-1A：样式走 `.lb-table`，与设置页 consoleTable 同一张表。
  * @param headers 表头文案；@param rows 每格是节点或文本
  */
 function table(headers: string[], rows: any[][]): any {
@@ -798,30 +866,14 @@ function table(headers: string[], rows: any[][]): any {
     { style: { overflowX: 'auto' } },
     h(
       'table',
-      { style: { width: '100%', borderCollapse: 'collapse', fontSize: 12 } },
+      { className: 'lb-table' },
       h(
         'thead',
         null,
         h(
           'tr',
           null,
-          headers.map((label) =>
-            h(
-              'th',
-              {
-                key: label,
-                style: {
-                  textAlign: 'left',
-                  padding: '6px 8px',
-                  color: MUTED,
-                  fontWeight: 500,
-                  borderBottom: LINE,
-                  whiteSpace: 'nowrap',
-                },
-              },
-              label,
-            ),
-          ),
+          headers.map((label) => h('th', { key: label }, label)),
         ),
       ),
       h(
@@ -831,20 +883,7 @@ function table(headers: string[], rows: any[][]): any {
           h(
             'tr',
             { key: `${index}` },
-            cells.map((cell, column) =>
-              h(
-                'td',
-                {
-                  key: `${column}`,
-                  style: {
-                    padding: '6px 8px',
-                    borderBottom: '1px solid rgba(127,127,127,0.12)',
-                    whiteSpace: 'nowrap',
-                  },
-                },
-                cell,
-              ),
-            ),
+            cells.map((cell, column) => h('td', { key: `${column}` }, cell)),
           ),
         ),
       ),

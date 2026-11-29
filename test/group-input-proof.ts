@@ -7,7 +7,7 @@ let passed=0,failed=0
 const eq=(name,a,b)=>{if(JSON.stringify(a)===JSON.stringify(b)){passed++;console.log(' ok '+name)}else{failed++;console.error(' FAIL '+name,{a,b})}}
 const rejects=async(name,fn)=>{let no=false;try{await fn()}catch{no=true}eq(name,no,true)}
 const T=Date.parse('2026-11-14T04:00:00Z')
-const p=roomPolicy({externalRoomId:'41001',silence:{timezone:'UTC'},names:['心灵'],reply:{enabled:true}})
+const p=roomPolicy({externalRoomId:'41001',silence:{timezone:'UTC'},names:['灵伴'],reply:{enabled:true}})
 const authority=createGroupProofAuthority()
 async function env(policy=p){
  const dir=mkdtempSync(join(tmpdir(),'psyche-group-proof-')),{db}=await openDatabase({file:join(dir,'memory.sqlite3'),logger:{}})
@@ -33,7 +33,7 @@ async function request(e,s,overrides={},finish='stop'){
 const complete=(e,s,last,extra={})=>e.cmd('complete',{batchId:s.batch.batch_id,proof:authority.issue({...last,kind:'turn',finish:'completed',flush:true,endSeq:8,persistenceHash:groupHash('durable-events'),...extra})})
 {
  const e=await env()
- const one=await e.ingest('普通群聊：不保留'),two=await e.ingest('心灵，第二条'),three=await e.ingest('第三条普通'),four=await e.ingest('心灵，第四条')
+ const one=await e.ingest('普通群聊：不保留'),two=await e.ingest('灵伴，第二条'),three=await e.ingest('第三条普通'),four=await e.ingest('灵伴，第四条')
  const id=await e.seal(one.roomId),s=await e.claim(id)
  eq('mixed seq只投影2/4',s.members.map(m=>m.room_seq),[2,4])
  eq('不伪造省略正文',[s.projection.includes('不保留'),s.projection.includes('第三条普通')],[false,false])
@@ -74,17 +74,17 @@ const complete=(e,s,last,extra={})=>e.cmd('complete',{batchId:s.batch.batch_id,p
 }
 {
  const short=roomPolicy({...p,policyHash:undefined,merge:{...p.merge,maxMessages:1}}),e=await env(short)
- const one=await e.ingest('一'),two=await e.ingest('心灵，缺口2'),three=await e.ingest('三')
+ const one=await e.ingest('一'),two=await e.ingest('灵伴，缺口2'),three=await e.ingest('三')
  const a=await e.seal(one.roomId),sa=await e.claim(a)
  await request(e,sa,{},'max-tokens')
  await e.cmd('finish',{batchId:a,reason:'max_tokens'})
- const four=await e.ingest('心灵，先处理4'),b=await e.seal(one.roomId),sb=await e.claim(b)
+ const four=await e.ingest('灵伴，先处理4'),b=await e.seal(one.roomId),sb=await e.claim(b)
  eq('失败成员不抢占新触发预算',sb.members.map(m=>m.room_seq),[4])
  const rb=await request(e,sb);await complete(e,sb,rb.last);await e.cmd('finish',{batchId:b})
  eq('4成功但水位停1',e.core.readGroupIntake(one.roomId).state.read_through_seq,1)
  eq('实际4的独立证明存在',e.db.get("SELECT COUNT(*) AS n FROM room_seq_confirmations WHERE room_seq=4 AND disposition='model_processed'").n,1)
  const long=roomPolicy({...p,policyHash:undefined,merge:{...p.merge,maxMessages:2}})
- await e.ingest('心灵，新触发带入旧缺口',{policy:long})
+ await e.ingest('灵伴，新触发带入旧缺口',{policy:long})
  const c=await e.seal(one.roomId,long),sc=await e.claim(c,long)
  eq('新触发可带旧缺口且不重选已确认4',sc.members.map(m=>m.room_seq),[2,5])
  const rc=await request(e,sc);await complete(e,sc,rc.last);await e.cmd('finish',{batchId:c})
@@ -92,7 +92,7 @@ const complete=(e,s,last,extra={})=>e.cmd('complete',{batchId:s.batch.batch_id,p
  e.db.close()
 }
 {
- const e=await env(),inbound=await e.ingest('心灵，有证据'),id=await e.seal(inbound.roomId),s=await e.claim(id)
+ const e=await env(),inbound=await e.ingest('灵伴，有证据'),id=await e.seal(inbound.roomId),s=await e.claim(id)
  e.db.run('INSERT INTO quarantined_sources(source_id,reason,quarantined_at) VALUES(?,?,?)',[inbound.sourceId,'test',new Date(T).toISOString()])
  await rejects('隔离Source不冒充omitted/processed',()=>request(e,s))
  eq('隔离证据水位不推进',e.core.readGroupIntake(inbound.roomId).state.read_through_seq,0)
@@ -101,7 +101,7 @@ const complete=(e,s,last,extra={})=>e.cmd('complete',{batchId:s.batch.batch_id,p
 {
  const policy=roomPolicy({...p,policyHash:undefined,captureMode:'all_visible_messages'}),e=await env(policy)
  let roomId
- for(let i=0;i<21;i++)roomId=(await e.ingest('心灵，第'+i+'条')).roomId
+ for(let i=0;i<21;i++)roomId=(await e.ingest('灵伴，第'+i+'条')).roomId
  const id=await e.seal(roomId),s=e.core.readGroupBatch(id)
  eq('单批最多20整条消息',s.members.length,20)
  eq('snapshotLastSeq不冒充实际展示',s.batch.snapshot_last_seq,21)
@@ -110,13 +110,13 @@ const complete=(e,s,last,extra={})=>e.cmd('complete',{batchId:s.batch.batch_id,p
  e.db.close()
 }
 {
- const e=await env(),text='心灵，'+'😀'.repeat(3000),r=await e.ingest(text),id=await e.seal(r.roomId),s=e.core.readGroupBatch(id)
+ const e=await env(),text='灵伴，'+'😀'.repeat(3000),r=await e.ingest(text),id=await e.seal(r.roomId),s=e.core.readGroupBatch(id)
  eq('码点预算不按UTF16误截emoji',[s.projection.length>4000,[...s.projection].length<=4000],[true,true])
  eq('emoji原文完整一致',s.members[0].text,text)
  e.db.close()
 }
 {
- const e=await env(),r=await e.ingest('心灵，'+'x'.repeat(5000));await e.seal(r.roomId)
+ const e=await env(),r=await e.ingest('灵伴，'+'x'.repeat(5000));await e.seal(r.roomId)
  eq('单条超预算不启动空快照',e.core.readGroupSchedule().queued.length,0)
  eq('超长触发明确处置',e.db.get('SELECT reason FROM room_triggers').reason,'oversize')
  eq('超长仍保留Source不误确认',[e.db.get('SELECT COUNT(*) AS n FROM sources').n,e.core.readGroupIntake(r.roomId).state.read_through_seq],[1,0])
@@ -124,7 +124,7 @@ const complete=(e,s,last,extra={})=>e.cmd('complete',{batchId:s.batch.batch_id,p
 }
 {
  const policy=roomPolicy({...p,policyHash:undefined,captureMode:'all_visible_messages'}),e=await env(policy)
- const old=await e.ingest('x'.repeat(3990));await e.ingest('心灵，必须放入的新触发')
+ const old=await e.ingest('x'.repeat(3990));await e.ingest('灵伴，必须放入的新触发')
  const id=await e.seal(old.roomId),s=await e.claim(id)
  eq('为触发预留包装预算，旧大上下文未展示',s.members.map(m=>m.room_seq),[2])
  const q=await request(e,s);await complete(e,s,q.last)
@@ -132,7 +132,7 @@ const complete=(e,s,last,extra={})=>e.cmd('complete',{batchId:s.batch.batch_id,p
  e.db.close()
 }
 {
- const e=await env(),r=await e.ingest('心灵，完成已刷盘但未确认'),id=await e.seal(r.roomId),s=await e.claim(id)
+ const e=await env(),r=await e.ingest('灵伴，完成已刷盘但未确认'),id=await e.seal(r.roomId),s=await e.claim(id)
  const q=await request(e,s)
  const {epoch}=await e.core.groupSchedule({kind:'start',ownerId:'recovered-owner',now:e.now()+1})
  const proof=authority.issue({...q.last,kind:'turn',finish:'completed',flush:true,endSeq:10,persistenceHash:groupHash('persisted-completed-turn')})

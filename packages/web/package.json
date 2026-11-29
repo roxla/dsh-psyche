@@ -3,7 +3,7 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
-  "description": "心灵浏览能力：只读地看网页/视频，把结果作为 Source 交给 Core。P1-1 骨架。",
+  "description": "灵伴浏览能力：只读地看网页/视频，把结果作为 Source 交给 Core。P1-1 骨架。",
   "license": "MIT",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

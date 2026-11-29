@@ -85,7 +85,25 @@ async function main(): Promise<void> {
   eq('新加进来的联系人自己从 1 开始', bridge.accessEpochOf({ kind: 'private', userId: '10003' }), 1)
 
   bridge.applyAccess(null)
-  eq('恢复宿主配置也按真实差异换代次（B 仍在名单里，不动）', bridge.accessEpochOf(b), 2)
+  eq(
+    '恢复宿主配置也按真实差异换代次（B 仍在名单里，不动）',
+    bridge.accessEpochOf(b),
+    2,
+  )
+
+  // 第 59/8 轮第 4 条：只改模型或回复时段，不能推进授权代次——否则一次纯展示
+  // 配置的保存会把所有在途回复判成「已被取代」，等于凭空丢消息。
+  bridge.applyModelSelection({ provider: 'probe', model: 'probe-2' })
+  eq('只换模型不动 B 的代次', bridge.accessEpochOf(b), 2)
+
+  bridge.applyReplySchedules({
+    'private:10002': {
+      mode: 'windows',
+      timeZone: 'Asia/Shanghai',
+      windows: [{ days: [1, 2, 3, 4, 5], start: '09:00', end: '18:00' }],
+    },
+  })
+  eq('只改回复时段不动 B 的代次', bridge.accessEpochOf(b), 2)
 
   console.log(`\n[qq-access-epoch] ${passed} 通过 / ${failed} 失败`)
   if (failed > 0) process.exitCode = 1

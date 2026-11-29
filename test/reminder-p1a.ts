@@ -563,8 +563,35 @@ console.log('[A13] v39 → v42 迁移')
   drill.db.exec('ALTER TABLE reminders DROP COLUMN delivery_result')
   drill.db.exec('ALTER TABLE reminders DROP COLUMN next_attempt_at')
   drill.db.exec('DROP TABLE IF EXISTS qq_reply_verdicts')
+  // v43：摘要封存相关的两张表、两个触发器与四列，也要一起回退，否则重放迁移会撞「已存在」。
+  drill.db.exec('DROP TRIGGER IF EXISTS trg_digest_job_inputs_no_update')
+  drill.db.exec('DROP TRIGGER IF EXISTS trg_digest_job_inputs_no_delete')
+  // 第 81/8 轮新增的两条触发器也都引用 digest_job_inputs，必须在删表之前拆掉，
+  // 否则删 digest_job_inputs 时触发器里的表引用会变成悬空表。
+  drill.db.exec('DROP TRIGGER IF EXISTS trg_digest_job_inputs_no_append')
+  drill.db.exec('DROP TRIGGER IF EXISTS trg_digest_jobs_no_delete_with_inputs')
+  // v44 的五条保护触发器：三条挂在 digest_turn_seq（随表一起消失），两条挂在绑定表上，
+  // 其中一条引用 committed_consumption_seq——不先拆掉，下面的 DROP COLUMN 会被拒绝，
+  // 重放迁移也会撞「触发器已存在」。
+  drill.db.exec('DROP TRIGGER IF EXISTS trg_bindings_no_delete_with_turn_seq')
+  drill.db.exec('DROP TRIGGER IF EXISTS trg_bindings_consumption_seq_monotonic')
+  // v46 的历史水位冻结两条触发器挂在 committed_to_seq 上，v46 的迁移还要 ADD COLUMN
+  // handoff_seq——触发器不拆会撞「已存在」，列不删会撞「duplicate column name」。
+  drill.db.exec('DROP TRIGGER IF EXISTS trg_bindings_committed_to_seq_frozen')
+  drill.db.exec('DROP TRIGGER IF EXISTS trg_bindings_committed_to_seq_no_replace')
+  drill.db.exec('DROP TABLE IF EXISTS digest_job_inputs')
+  drill.db.exec('DROP TABLE IF EXISTS digest_turn_seq')
+  drill.db.exec('ALTER TABLE digest_jobs DROP COLUMN from_consumption_seq')
+  drill.db.exec('ALTER TABLE digest_jobs DROP COLUMN to_consumption_seq')
+  drill.db.exec('ALTER TABLE digest_jobs DROP COLUMN input_count')
+  drill.db.exec('ALTER TABLE digest_jobs DROP COLUMN input_digest')
+  drill.db.exec('ALTER TABLE project_session_bindings DROP COLUMN committed_consumption_seq')
+  drill.db.exec('ALTER TABLE project_session_bindings DROP COLUMN handoff_seq')
   drill.db.exec('PRAGMA user_version = 39')
-  drill.db.run('DELETE FROM schema_migrations WHERE version IN (40, 41, 42)')
+  // v47：额度账本两张表也要一起回退，否则重放迁移会撞「已存在」或唯一约束。
+  drill.db.exec('DROP TABLE IF EXISTS qq_quota_reservations')
+  drill.db.exec('DROP TABLE IF EXISTS qq_quota_meta')
+  drill.db.run('DELETE FROM schema_migrations WHERE version IN (40, 41, 42, 43, 44, 45, 46, 47, 48)')
   eq('A13 倒回 v39', drill.db.userVersion(), 39)
   eq('A13 v39 里没有 reminder_id 列',
     drill.db.all<{ name: string }>('PRAGMA table_info(qq_reply_outbox)').some((c) => c.name === 'reminder_id'), false)
@@ -590,8 +617,8 @@ console.log('[A13] v39 → v42 迁移')
   const nullId = historicalNull.reminder?.reminder_id ?? ''
 
   const applied = migrate(drill.db, quiet)
-  eq('A13 只补了待补的三条迁移', applied.map((m) => m.version), [40, 41, 42])
-  eq('A13 版本升到 42', drill.db.userVersion(), 42)
+  eq('A13 只补了待补的九条迁移', applied.map((m) => m.version), [40, 41, 42, 43, 44, 45, 46, 47, 48])
+  eq('A13 版本升到 47', drill.db.userVersion(), 48)
   eq('A13 迁移记录里写着 v40',
     drill.db.get<{ name: string }>('SELECT name FROM schema_migrations WHERE version = 40')?.name,
     'reply-reminder-link')
@@ -601,6 +628,18 @@ console.log('[A13] v39 → v42 迁移')
   eq('A13 迁移记录里写着 v42',
     drill.db.get<{ name: string }>('SELECT name FROM schema_migrations WHERE version = 42')?.name,
     'reply-verdicts')
+  eq('A13 迁移记录里写着 v43',
+    drill.db.get<{ name: string }>('SELECT name FROM schema_migrations WHERE version = 43')?.name,
+    'digest-turn-seal')
+  eq('A13 迁移记录里写着 v44',
+    drill.db.get<{ name: string }>('SELECT name FROM schema_migrations WHERE version = 44')?.name,
+    'digest-seq-guards')
+  eq('A13 迁移记录里写着 v45',
+    drill.db.get<{ name: string }>('SELECT name FROM schema_migrations WHERE version = 45')?.name,
+    'digest-inputs-no-delete')
+  eq('A13 迁移记录里写着 v46',
+    drill.db.get<{ name: string }>('SELECT name FROM schema_migrations WHERE version = 46')?.name,
+    'bindings-handoff-seq')
   eq('A13 裁决证据表建出来了',
     drill.db.get<{ name: string }>(
       `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'qq_reply_verdicts'`)?.name,

@@ -566,6 +566,41 @@ export class QqReplyOutboxStore {
   }
 
   /**
+   * B 批：提醒因额度不足延后到 `until`，而不是判死。
+   *
+   * 只碰提醒行（`reminder_id IS NOT NULL`）且只在 `pending` / `dispatching` 两个前态：
+   * - 普通对话回复仍按原口径收敛（超限即永久失败、额度恢复后不补发）；
+   * - 提醒保留原队列行与提醒身份，额度窗口腾出名额后由 `refreshDeferredReplies`
+   *   或下一轮 `claim` 重新领取；
+   * - `expires_at` 一并推后，否则提醒 TTL（10 分钟）会先把行判到期。
+   *
+   * 返回实际写入的 `retry_at`；不满足条件时返回 `null`（调用方据此决定要不要判死）。
+   */
+  deferForQuota(replyId: string, until: string, nowInput?: string): string | null {
+    const now = time(nowInput ?? this.now(), 'now')
+    const at = time(until, 'until')
+    if (at <= now) return null
+    return this.db.transaction(() => {
+      const row = this.get(replyId)
+      if (row === undefined || row.reminderId === null) return null
+      if (row.status !== 'pending' && row.status !== 'dispatching') return null
+      const result = this.db.run(
+        `UPDATE qq_reply_outbox
+            SET status = 'pending',
+                retry_at = MAX(COALESCE(retry_at, 0), ?),
+                expires_at = MAX(expires_at, ?),
+                dispatch_started_at = NULL,
+                last_error_code = 'quota-wait',
+                updated_at = ?
+          WHERE reply_id = ? AND status IN ('pending','dispatching')`,
+        [at, expiresFor(at), now, replyId],
+      ) as { changes?: number } | number | null
+      const changed = typeof result === 'number' ? result : Number(result?.changes ?? 0)
+      return changed > 0 ? at : null
+    })
+  }
+
+  /**
    * 逐条领取：同 Contact 单飞，unknown 阻塞同 Contact 后续；发送前复核失败的行直接取消。
    */
   claim(input: QqReplyClaimInput): QqReplyOutboxRow[] {

@@ -1,4 +1,4 @@
-// 心灵 · 浏览器半侧：设置页（字段表单、插件设置跳转、控制台式布局）
+// 灵伴 · 浏览器半侧：设置页（字段表单、插件设置跳转、控制台式布局）
 
 
 
@@ -17,7 +17,7 @@ function truncate(text: string, max: number): string {
 // 边界（v14 §32.3）：
 //   面板只管「拨了就生效」的热开关（panel.sea / prompt.section），
 //   需要重启才读到的 Config（驱动、数据目录、活动窗口、慢查询阈值）
-//   一律留在宿主「设置 → 插件 → 心灵」——一处权威，面板不重复编辑。
+//   一律留在宿主「设置 → 插件 → 灵伴」——一处权威，面板不重复编辑。
 // 字段 key → prefs 里的字段名：只登记「拨了就生效」的两项，加别的这里也不会生效。
 const INTERACTIVE_SWITCHES: Record<string, string> = {
   'panel.sea': 'sea',
@@ -28,7 +28,7 @@ const INTERACTIVE_SWITCHES: Record<string, string> = {
 let hostContext: any = null
 
 /**
- * 尝试跳宿主「设置 → 插件 → 心灵」。
+ * 尝试跳宿主「设置 → 插件 → 灵伴」。
  * @returns true = 宿主提供了 pluginNavigation 且已跳转；false = 只能退回文字指引
  * 副作用：调用宿主导航服务；宿主没这个服务时静默失败，不弹错误、不影响页面。
  */
@@ -151,51 +151,24 @@ function consolePage(props: {
   )
 }
 
-/** 深色玻璃卡：标题行带发光星标，与设置页同一套观感。 */
+/** 深色玻璃卡：标题行带发光星标，与设置页同一套观感。
+ *  UI-1A：形状改由 `.lb-card*` 类统一（和 shared 的 card() 同一张卡），这里只保留星标。 */
 function consoleCard(title: string, body: any, extra?: any, full?: boolean): any {
   return h(
     'section',
-    {
-      style: {
-        border: SET_LINE,
-        borderRadius: 10,
-        padding: '20px',
-        background: SET_CARD,
-        backgroundImage: SET_CARD_GLOW,
-        boxShadow: 'none',
-        minWidth: 0,
-        gridColumn: full === true ? '1 / -1' : undefined,
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 8,
-      },
-    },
+    { className: 'lb-card' + (full === true ? ' lb-card-full' : ''), 'data-dsh-part': 'card' },
     h(
       'div',
-      { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 } },
+      { className: 'lb-card-head' },
       h(
         'h3',
-        {
-          style: {
-            margin: 0,
-            fontSize: 15,
-            fontWeight: 600,
-            color: SET_TITLE,
-            display: 'flex',
-            alignItems: 'center',
-            gap: 6,
-          },
-        },
-        h(
-          'span',
-          { style: { color: SET_CYAN, fontSize: 11, textShadow: '0 0 10px rgba(79,209,224,0.5)' } },
-          '✦',
-        ),
+        { className: 'lb-card-title' },
+        h('span', { style: { color: SET_CYAN, marginRight: 6 } }, '✦'),
         title,
       ),
-      extra ?? null,
+      extra ? h('div', { className: 'lb-card-extra' }, extra) : null,
     ),
-    body,
+    h('div', { className: 'lb-card-body' }, body),
   )
 }
 
@@ -255,37 +228,21 @@ function consoleTile(label: string, value: any, hint?: string): any {
   )
 }
 
-/** 深色表格：只给单元格加下边框，避免整张表在深色底上像一块白板。 */
+/** 深色表格：UI-1A 起走 `.lb-table`（与其它页同一张表的样子）。 */
 function consoleTable(headers: string[], rows: any[][]): any {
   return h(
     'div',
     { style: { overflowX: 'auto' } },
     h(
       'table',
-      { style: { width: '100%', borderCollapse: 'collapse', fontSize: 12 } },
+      { className: 'lb-table' },
       h(
         'thead',
         null,
         h(
           'tr',
           null,
-          ...headers.map((head) =>
-            h(
-              'th',
-              {
-                key: head,
-                style: {
-                  textAlign: 'left',
-                  padding: '6px 8px',
-                  color: SET_FAINT,
-                  fontWeight: 500,
-                  borderBottom: SET_LINE_SOFT,
-                  whiteSpace: 'nowrap',
-                },
-              },
-              head,
-            ),
-          ),
+          ...headers.map((head) => h('th', { key: head }, head)),
         ),
       ),
       h(
@@ -295,21 +252,7 @@ function consoleTable(headers: string[], rows: any[][]): any {
           h(
             'tr',
             { key: `${rowIndex}` },
-            ...cells.map((cell, cellIndex) =>
-              h(
-                'td',
-                {
-                  key: `${cellIndex}`,
-                  style: {
-                    padding: '6px 8px',
-                    borderBottom: SET_LINE_SOFT,
-                    color: SET_TEXT,
-                    verticalAlign: 'top',
-                  },
-                },
-                cell,
-              ),
-            ),
+            ...cells.map((cell, cellIndex) => h('td', { key: `${cellIndex}` }, cell)),
           ),
         ),
       ),
@@ -404,9 +347,9 @@ function SettingsTab(props: {
       h('p', { className: 'lb-help' }, '这些字段只读展示，不会在这里直接修改；需要改动请进宿主插件设置。'),
       fieldRows(advanced, '未验证'))))
   const hostSection = uiSection('宿主配置', h('div', null,
-    h('p', { className: 'lb-help', style: { marginTop: 0 } }, '采集、注入、情绪、QQ 与存储参数在宿主「插件 → 心灵」中修改；保存与重启生效提示由宿主提供。'),
+    h('p', { className: 'lb-help', style: { marginTop: 0 } }, '采集、注入、情绪、QQ 与存储参数在宿主「插件 → 灵伴」中修改；保存与重启生效提示由宿主提供。'),
     uiButton('打开 DSH Plugins 页', () => {
-      if (!openPluginSettings()) setNavError('请从宿主侧栏打开「插件」，选择「心灵」查看设置。')
+      if (!openPluginSettings()) setNavError('请从宿主侧栏打开「插件」，选择「灵伴」查看设置。')
     }),
     navError ? h('p', { className: 'lb-help', role: 'status' }, navError) : null), uiBadge('配置摘要只读'))
   return h('div', { className: 'lb-stack', 'data-dsh-part': 'settings-page' },

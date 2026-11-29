@@ -119,7 +119,7 @@ try {
   seedSource(db, 'src_p_1', 'sess-A')
   const savedA = seedProject(db, {
     projectId: 'proj-p',
-    canonicalName: '心灵',
+    canonicalName: '灵伴',
     workspaceKey: 'ws-p',
     sessionRef: 'sess-A',
     bindingId: 'bind-A',
@@ -167,7 +167,7 @@ try {
   seedSource(db, 'src_q_1', 'sess-C')
   const savedC = seedProject(db, {
     projectId: 'proj-q',
-    canonicalName: '心灵',
+    canonicalName: '灵伴',
     workspaceKey: 'ws-q',
     sessionRef: 'sess-C',
     bindingId: 'bind-C',

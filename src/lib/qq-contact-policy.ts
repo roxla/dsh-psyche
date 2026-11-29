@@ -169,7 +169,85 @@ export function parseQqContactPolicies(raw: unknown): QqContactPolicyIndex {
   return { kind: 'ok', entries, denied }
 }
 
+/**
+ * 把「每对象小时上限」覆盖并进策略索引（第 164/8 轮）。
+ *
+ * 桥与测试都调这一个函数，避免「页面的值」和「判定的值」各算一套。
+ * 只换 `maxPerHour`：`enabled` / `silence` 原样保留，`denied` 不动（被拒的对象
+ * 不能因为设了个上限就恢复）。
+ */
+export function mergeContactLimits(
+  index: QqContactPolicyIndex,
+  limits: Record<string, number>,
+): QqContactPolicyIndex {
+  if (index.kind !== 'ok') return index
+  const entries = new Map(index.entries)
+  for (const [key, value] of Object.entries(limits)) {
+    const [kind, id] = key.split(':')
+    if (kind !== 'private' || id === undefined || id === '') continue
+    const current = entries.get(id)
+    entries.set(id, {
+      platform: 'qq',
+      stableUserId: id,
+      enabled: current?.enabled ?? true,
+      ...(current?.silence === undefined ? {} : { silence: current.silence }),
+      maxPerHour: value,
+    })
+  }
+  return { kind: 'ok', entries, denied: index.denied }
+}
+
 /** 当前时刻在指定 IANA 时区的分钟数；DST 由 Intl 按实际本地时间计算。 */
+/**
+ * 第 166 轮：把「判定索引里此刻真正生效的上限」取出来。
+ *
+ * 用途是**核对**而不是展示：管理入口保存后要能回答「桥接实际用于判定的那份索引里，
+ * 这个对象的上限是不是新值」。所以这里直接读索引，不复用 `mergeContactLimits`
+ * 重算一遍——重算只能证明算法对，证明不了桥应用过。
+ */
+export function contactLimitsInEffect(index: QqContactPolicyIndex): Record<string, number> {
+  if (index.kind !== 'ok') return {}
+  const out: Record<string, number> = {}
+  for (const [id, policy] of index.entries) {
+    if (typeof policy.maxPerHour === 'number') out[`private:${id}`] = policy.maxPerHour
+  }
+  return out
+}
+
+/** 两份上限表是否逐键相等。用于「已保存 ≠ 运行时已生效」的判定。 */
+export function sameContactLimits(a: Record<string, number>, b: Record<string, number>): boolean {
+  const keys = new Set<string>([...Object.keys(a), ...Object.keys(b)])
+  for (const key of keys) {
+    if (a[key] !== b[key]) return false
+  }
+  return true
+}
+
+/**
+ * 第 167 轮：按**预期有效值**核对桥里的实际值。
+ *
+ * 为什么不能整表比 `snapshot.contactLimits`：覆盖层只存独立值，桥索引里还有继承自宿主的
+ * 上限（B=5 是继承来的，覆盖层里根本没有 B），整表比会把它误报成「未核验」。
+ *
+ * 为什么同时看 `actual` 的额外键：A 从独立 10 恢复继承后，覆盖层里没有 A 了，
+ * 只比覆盖层现存的键就会漏掉「桥里还留着 10」——那正是点「恢复继承」后最该报的错。
+ *
+ * `expected(key) = overlay[key] ?? host[key]`；任一侧缺读回就由调用方判「未核验」，
+ * 不当成空表（空覆盖 vs 缺读回相等是错的）。
+ */
+export function sameEffectiveContactLimits(
+  overlay: Record<string, number>,
+  host: Record<string, number>,
+  actual: Record<string, number>,
+): boolean {
+  const expected: Record<string, number> = { ...host, ...overlay }
+  const keys = new Set<string>([...Object.keys(expected), ...Object.keys(actual)])
+  for (const key of keys) {
+    if (expected[key] !== actual[key]) return false
+  }
+  return true
+}
+
 export function localMinuteOfDay(now: number, timezone: string): number {
   const parts = new Intl.DateTimeFormat('en-US', {
     timeZone: timezone,

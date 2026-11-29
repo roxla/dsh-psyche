@@ -21,7 +21,7 @@ function check(label: string, fn: () => void): void {
 }
 
 const discipline = '隐私与范围纪律：未知即拒绝。'
-const persona = '我是心灵，一个有长期记忆的助手。'
+const persona = '我是灵伴，一个有长期记忆的助手。'
 const growth = '当前处于信任阶段。'
 const mood = '语气平稳。'
 const relationship = '与当前联系人关系普通。'

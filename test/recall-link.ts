@@ -94,7 +94,7 @@ function userMessage(text: string): PreStepMessage[] {
 
 // ── C2L-01：v14 迁移与列 ───────────────────────────────────────────────
 const version = db.get('PRAGMA user_version')
-eq('user_version=42', Number(version?.user_version), 42)
+eq('user_version=48', Number(version?.user_version), 48)
 const columns = db.all('PRAGMA table_info(recall_runs)').map((row) => String(row.name))
 ok('recall_runs 有 session_ref', columns.includes('session_ref'))
 ok('recall_runs 有 turn', columns.includes('turn'))

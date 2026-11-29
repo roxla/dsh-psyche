@@ -1,4 +1,4 @@
-﻿import {mkdtempSync} from 'node:fs'
+import {mkdtempSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {DatabaseSync} from 'node:sqlite'
@@ -17,17 +17,17 @@ for(const driverPreference of ['node:sqlite','better-sqlite3']) {
  const old=legacy()
  const before=old.db.prepare('SELECT * FROM persona_config').all();old.db.close()
  const {db}=await openDatabase({file:old.file,logger:{},driverPreference})
- eq('v22升级v42',db.userVersion(),42)
- eq('81业务表',db.tableCount(),81)
- eq('44触发器',db.get("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='trigger'").n,44)
+ eq('v22升级v48',db.userVersion(),48)
+ eq('85业务表',db.tableCount(), 85)
+ eq('55触发器',db.get("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='trigger'").n,55)
  eq('旧事实不修改',db.all('SELECT * FROM persona_config'),before)
  eq('已有v22迁移仍只一条',db.get('SELECT COUNT(*) AS n FROM schema_migrations WHERE version=22').n,1)
  eq('新调度表无正文列',db.all("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'room_%'").filter(r=>!['room_members','room_message_seq','room_participation_state'].includes(r.name)).every(r=>db.all('PRAGMA table_info('+r.name+')').every(c=>!['text','body','payload_text','message_text'].includes(c.name))),true)
  await rejects('owner不能删除',()=>db.run('DELETE FROM room_schedule_owner'))
  const core=new Core({db,config:{},logger:{},dataDir:old.dir})
  const ownerId='schema-fixture',{epoch}=await core.groupSchedule({kind:'start',ownerId,now:N})
- const policy=roomPolicy({externalRoomId:'41001',names:['心灵'],reply:{enabled:true},silence:{timezone:'UTC'}})
- const row=await core.ingestGroupMessage({externalRoomId:'41001',stableUserId:'31001',selfId:'39999',messageId:'m',text:'心灵，升级后正常采集',parts:[{type:'text',text:'心灵，升级后正常采集'}],captureMode:policy.captureMode,policy,schedulingReady:true,at:T})
+ const policy=roomPolicy({externalRoomId:'41001',names:['灵伴'],reply:{enabled:true},silence:{timezone:'UTC'}})
+ const row=await core.ingestGroupMessage({externalRoomId:'41001',stableUserId:'31001',selfId:'39999',messageId:'m',text:'灵伴，升级后正常采集',parts:[{type:'text',text:'灵伴，升级后正常采集'}],captureMode:policy.captureMode,policy,schedulingReady:true,at:T})
  const result=await core.groupSchedule({kind:'seal',ownerId,epoch,now:N+2000,roomId:row.roomId,policy,provider:'fixed',model:'m',accountKey:groupHash('39999'),transportId:'qq-onebot'})
  eq('升级后可封存批次',result.status,'queued')
  await rejects('批次输入摘要不可更改',()=>db.run("UPDATE room_batches SET projection_hash='changed'"))

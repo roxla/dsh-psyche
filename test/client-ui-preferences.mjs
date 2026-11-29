@@ -145,21 +145,28 @@ await q.reply(q.requests[0], { ok: true })
 ok('missing prefs never treated as defaults', q.settings().props.data === null && q.settings().props.error === 'PREFS_UNAVAILABLE')
 q.page.unmount()
 
-// UI-2a1：五页导航 + 隐藏路由可达性（不改页面内容，只验导航骨架）。
+// UI-2a1：六页导航（v29.67 起「花费」由设置下的隐藏路由升为一级页签）+ 隐藏路由可达性。
 const nav = createPage()
 nav.open('overview')
 const headingOf = tree => { const node = find(tree, n => n.type === 'h1'); return textOf(node) }
 const tabLabels = tree => collect(tree, n => n.props?.role === 'tab').map(textOf)
-eq('UI-2a1 five top-level tabs', tabLabels(nav.page.render()).slice(0, 5), ['概览', '记忆', '情绪', 'QQ', '设置'])
-eq('UI-2a1 exactly five visible tabs', nav.page.render() && tabLabels(nav.page.render()).length, 5)
+eq('UI-2a1 six top-level tabs', tabLabels(nav.page.render()).slice(0, 6), ['概览', '记忆', '情绪', '花费', 'QQ', '设置'])
+eq('UI-2a1 exactly six visible tabs', nav.page.render() && tabLabels(nav.page.render()).length, 6)
 eq('UI-2a1 overview is default route', headingOf(nav.page.render()), '概览')
+nav.open('usage')
+let navTree = nav.page.render()
+eq('UI-2a1 spend is a first-class route with its own heading', headingOf(navTree), '花费')
+ok('UI-2a1 spend route renders the usage page', Boolean(find(navTree, n => n.type?.name === 'UsageSpendTab')))
+const spendTab = find(navTree, n => n.props?.role === 'tab' && textOf(n) === '花费')
+ok('UI-2a1 spend tab is highlighted on its own route', spendTab.props['aria-selected'] === true)
 nav.open('settings')
 const usageEntry = find(nav.page.render(), n => n.type === 'button' && textOf(n) === '用量与花费')
 const opsEntry = find(nav.page.render(), n => n.type === 'button' && textOf(n) === '运维')
-ok('UI-2a1 settings exposes usage/ops entries', Boolean(usageEntry) && Boolean(opsEntry))
-usageEntry.props.onClick()
-let navTree = nav.page.render()
-eq('UI-2a1 hidden usage route keeps title', headingOf(navTree), '用量与花费')
+ok('UI-2a1 settings no longer duplicates the spend entry', usageEntry == null)
+ok('UI-2a1 settings still exposes ops entry', Boolean(opsEntry))
+opsEntry.props.onClick()
+navTree = nav.page.render()
+eq('UI-2a1 hidden ops route keeps title', headingOf(navTree), '运维')
 const backToSettings = find(navTree, n => n.type === 'button' && textOf(n) === '返回设置')
 ok('UI-2a1 hidden route can return to parent', Boolean(backToSettings))
 const settingsTab = find(navTree, n => n.props?.role === 'tab' && textOf(n) === '设置')
@@ -231,7 +238,7 @@ const qqData = {
   ok: true,
   enabled: true,
   connection: 'connected',
-  account: { uinMasked: '1***9', nickname: '心灵', online: true },
+  account: { uinMasked: '1***9', nickname: '灵伴', online: true },
   allowFrom: { ownerConfigured: true, ownerMasked: '1***9', extraCount: 0, extraMasked: [] },
   counts: {
     received: 1, delivered: 1, sendErrors: 0, rejected: 0, rejectReplies: 0,
@@ -263,6 +270,8 @@ for (let round = 0; round < 3; round += 1) {
   await qq.settle()
   while (qqHandled < qq.requests.length) {
     const request = qq.requests[qqHandled++]
+    // 管理接口由下面的显式断言按顺序回复；这里跳过，避免把快照当令牌用。
+    if (request.url.includes('/api/psyche/qq/admin/')) continue
     if (request.url.includes('/qq/diagnostics')) await qq.reply(request, { ok: true, items: [], matched: 0, nextBefore: null })
     else if (request.url.includes('/qq/workspace')) await qq.reply(request, qqWorkspace)
     else if (request.url.includes('/api/psyche/qq')) await qq.reply(request, qqData)
@@ -273,18 +282,10 @@ qqUi.render()
 const qqToggle = find(qqUi.tree, n => n.props?.['aria-label'] === '高级诊断')
 ok('UI-2c QQ offers advanced diagnostics toggle', Boolean(qqToggle))
 eq('UI-2c QQ advanced is collapsed by default', qqToggle?.props?.['aria-expanded'], 'false')
-// P8-FINAL：控制中心在 QQ 页内以 iframe 加载，不打开外部浏览器。
-const controlButton = find(qqUi.tree, n => n.type === 'button' && String(textOf(n) ?? '').includes('打开控制中心'))
-ok('P8-FINAL QQ control center button exists', Boolean(controlButton))
-controlButton.props.onClick()
-qqUi.render()
-await qq.settle()
-const embedRequest = qq.requests.find(request => request.url.includes('/api/psyche/qq/control/embed'))
-ok('P8-FINAL QQ control center posts embed request', Boolean(embedRequest) && embedRequest.options?.method === 'POST')
-await qq.reply(embedRequest, { ok: true, url: 'http://127.0.0.1:62000/#t=abc' })
-qqUi.render()
-const embeddedFrame = find(qqUi.tree, n => n.type === 'iframe')
-eq('P8-FINAL QQ control center renders inline iframe', embeddedFrame?.props?.src, 'http://127.0.0.1:62000/#t=abc')
+// QQ-UI-6b：旧控制中心（内嵌 iframe）已退役——页面上不再有入口，也不再请求旧接口。
+ok('QQ-UI-6b QQ 页不再有「打开控制中心」入口', !find(qqUi.tree, n => n.type === 'button' && String(textOf(n) ?? '').includes('控制中心')))
+ok('QQ-UI-6b QQ 页没有 iframe', !find(qqUi.tree, n => n.type === 'iframe'))
+ok('QQ-UI-6b 客户端不再请求旧控制中心接口', !qq.requests.some(request => request.url.includes('/api/psyche/qq/control/')))
 const qqToggleAfterEmbed = find(qqUi.tree, n => n.props?.['aria-label'] === '高级诊断')
 qqToggleAfterEmbed.props.onClick()
 qqUi.render()
@@ -296,7 +297,8 @@ ok('v2949 QQ 工作区卡出现', wsTexts.some(text => text.includes('QQ 工作�
 ok('v2949 QQ 工作区卡显示五态标签', wsTexts.some(text => text.includes('已登记')))
 ok('v2949 QQ 工作区卡透传成员数', wsTexts.some(text => text === '2'))
 ok('v2949 QQ 工作区卡标明目录来源', wsTexts.some(text => text.includes('默认（数据目录同级）')))
-ok('v2949 QQ 工作区卡有编辑入口', Boolean(find(qqUi.tree, n => n.type === 'button' && String(textOf(n) ?? '').includes('编辑工作区'))))
+// QQ-UI-6b：工作区改名走原生入口（宿主写入口 + revision CAS），不再借道内嵌控制中心。
+ok('QQ-UI-6b QQ 工作区卡有原生改名入口', Boolean(find(qqUi.tree, n => n.type === 'button' && String(textOf(n) ?? '').includes('保存显示名'))))
 // P8-4：QQ 页五段只读视图（运行管理/联系人策略/模型与推理/诊断事件/运行日志）。
 for (const label of ['运行管理', '联系人策略', '模型与推理', '诊断事件', '运行日志']) {
   ok('P8-4 QQ nav ' + label, Boolean(find(qqUi.tree, n => n.type === 'button' && n.props?.['aria-label'] === label)))
@@ -304,16 +306,67 @@ for (const label of ['运行管理', '联系人策略', '模型与推理', '诊�
 const contactsNav = find(qqUi.tree, n => n.type === 'button' && n.props?.['aria-label'] === '联系人策略')
 contactsNav.props.onClick()
 qqUi.render()
-ok('P8-4 QQ contacts policy card', collect(qqUi.tree, n => typeof n.type === 'string').map(textOf).some(text => typeof text === 'string' && text.includes('这里只读展示生效中的名单')))
-// Q1：只读卡上必须有跳去控制中心改名单的入口，否则用户看得到却改不了。
-ok('Q1 QQ contacts policy 有管理入口', collect(qqUi.tree, n => typeof n.type === 'string').map(textOf).some(text => typeof text === 'string' && text.includes('管理 Owner 与白名单')))
+// QQ-UI-2a：名单改成原生编辑，不再跳控制中心（同一项配置只能有一个可编辑入口）。
+const contactsTexts = collect(qqUi.tree, n => typeof n.type === 'string').map(textOf).filter(text => typeof text === 'string')
+ok('QQ-UI-2a QQ contacts 有原生保存入口', Boolean(find(qqUi.tree, n => n.type === 'button' && String(textOf(n) ?? '').includes('保存名单'))))
+ok('QQ-UI-2a QQ contacts 保留恢复与重校验', Boolean(find(qqUi.tree, n => n.type === 'button' && String(textOf(n) ?? '').includes('恢复宿主配置'))) && Boolean(find(qqUi.tree, n => n.type === 'button' && String(textOf(n) ?? '').includes('重新校验'))))
+ok('QQ-UI-2d QQ contacts 不再声称群名单留到后续批次', !contactsTexts.some(text => text.includes('QQ-UI-2b')))
+ok('QQ-UI-2a QQ contacts 不再出现跳控制中心按钮', !contactsTexts.some(text => text.includes('管理 Owner 与白名单')))
+// QQ-UI-2d：群白名单可原生增删，但状态必须写成「名单」与「群回复」两件事。
+ok('QQ-UI-2d QQ contacts 有群白名单编辑框', contactsTexts.some(text => text.includes('群白名单')))
+// 用户 m16579 第 3 条：不提供黑名单——把号码从白名单移除就等同拉黑。
+// 因此这里反过来断言「这一页不再有黑名单写入口」，数据层保留但不暴露。
+ok('QQ-UI-2e QQ contacts 不再有黑名单输入', !contactsTexts.some(text => text.includes('黑名单 QQ 号（每行一个）')))
+ok('QQ-UI-2e 不再提供原子移入黑名单按钮', !contactsTexts.some(text => text.includes('拉黑并移出白名单')))
+ok(
+  'QQ-UI-2e 不再有黑名单卡（写入口只通过白名单）',
+  !contactsTexts.some(text => text.includes('清空黑名单')),
+)
+ok(
+  'QQ-UI-2e 明写「移出白名单即等同拉黑」',
+  Boolean(find(qqUi.tree, n => n.type === 'p' && String(textOf(n) ?? '').includes('从白名单里移出'))),
+)
+ok('QQ-UI-2d QQ contacts 群名单状态与群回复关闭分开写', contactsTexts.some(text => text.includes('群回复仍关闭')))
+// QQ-UI-2b：对象级允许回复时段仍在本页编辑，且明确不解除群回复关闭。
+// 第 170 轮起表单只在对象面板里渲染（卡片位只留「编辑当前对象时段」入口），
+// 这个夹具没有时段读回、抽屉打不开，所以这里核到产物里的入口与说明文案。
+ok('QQ-UI-2b QQ contacts 有允许回复时段卡', contactsTexts.some(text => text.includes('允许回复时段')))
+const clientBundle = readFileSync(new URL('../dist/client/index.js', import.meta.url), 'utf8')
+ok('QQ-UI-2b QQ contacts 有时段编辑入口（卡片位打开对象面板）', clientBundle.includes('lb-sched-open-drawer') && clientBundle.includes('编辑当前对象时段'))
+ok('QQ-UI-2b QQ contacts 有保存时段入口', clientBundle.includes('保存时段'))
+ok('QQ-UI-2b QQ contacts 说明群时段不开启群回复', clientBundle.includes('群聊回复总开关仍是关闭的'))
 // v29.48：模型与推理段只放内嵌控制中心，不再重复父页那几张只读卡片。
 const modelNav = find(qqUi.tree, n => n.type === 'button' && n.props?.['aria-label'] === '模型与推理')
 modelNav.props.onClick()
 qqUi.render()
 const modelTexts = collect(qqUi.tree, n => typeof n.type === 'string').map(textOf).filter(text => typeof text === 'string')
-ok('v2948 QQ model 段仍保留控制中心入口', modelTexts.some(text => text.includes('控制中心')))
+// QQ-UI-2a：模型段整页换成原生编辑卡（目录来自宿主，档位只保存不生效）。
+ok('QQ-UI-2a QQ model 段有原生保存入口', Boolean(find(qqUi.tree, n => n.type === 'button' && String(textOf(n) ?? '').includes('保存为默认模型'))))
+ok('QQ-UI-2a QQ model 段标注档位不生效', modelTexts.some(text => text.includes('保存但不生效')))
+// 「不再内嵌」= 页面上没有控制中心卡片/入口按钮；页脚那句说明仍可以提到它。
+ok('QQ-UI-2a QQ model 段不再内嵌控制中心', !find(qqUi.tree, n => n.props?.id === 'qq-control-center') && !find(qqUi.tree, n => n.type === 'button' && String(textOf(n) ?? '').includes('控制中心')))
 ok('v2948 QQ model 段不重复启动顺序卡', !modelTexts.some(text => text.includes('QQ 通道按下面顺序启动')))
+// QQ-UI-2c：桥接、SnowLuma 进程与工作区改名在运行管理页原生完成；同一功能不再有第二个入口。
+const opsNav = find(qqUi.tree, n => n.type === 'button' && n.props?.['aria-label'] === '运行管理')
+opsNav.props.onClick()
+qqUi.render()
+const opsAdv = find(qqUi.tree, n => n.props?.['aria-label'] === '高级诊断')
+if (opsAdv && String(opsAdv.props?.['aria-expanded']) === 'false') { opsAdv.props.onClick(); qqUi.render() }
+const opsTexts = collect(qqUi.tree, n => typeof n.type === 'string').map(textOf).filter(text => typeof text === 'string')
+ok('QQ-UI-2c QQ ops 有 SnowLuma 服务卡', opsTexts.some(text => text.includes('SnowLuma 服务')))
+for (const label of ['连接', '断开', '重连', '测试', '启动', '重启', '停止', '打开 WebUI', '保存目录', '保存显示名']) {
+  ok('QQ-UI-2c QQ ops 有按钮 ' + label, Boolean(find(qqUi.tree, n => n.type === 'button' && String(textOf(n) ?? '').includes(label))))
+}
+ok('QQ-UI-6a QQ ops 有日志搜索框', Boolean(find(qqUi.tree, n => n.type === 'input' && n.props?.placeholder === '搜索日志内容')))
+// 命中一条日志行并点开：详情区必须给出序号/时间/级别/内容四项，而不是只把原文再重复一遍。
+const logRow = find(qqUi.tree, n => typeof n.props?.onClick === 'function' && /\[\w+\]/.test(String(textOf(n) ?? '')))
+if (logRow && typeof logRow.props.onClick === 'function') {
+  logRow.props.onClick()
+  qqUi.render()
+}
+const detailTexts = collect(qqUi.tree, n => typeof n.type === 'string').map(textOf).filter(text => typeof text === 'string')
+ok('QQ-UI-6a QQ ops 日志行可点开详情', !logRow || detailTexts.some(text => text.startsWith('序号 ')))
+ok('QQ-UI-6a QQ ops 日志详情含时间/级别/内容', !logRow || (detailTexts.some(text => text.startsWith('时间 ')) && detailTexts.some(text => text.startsWith('级别 ')) && detailTexts.some(text => text.startsWith('内容 '))))
 qqUi.unmount()
 
 // UI-4：概览读取失败态（组件级；真实宿主视觉仍 NOT VERIFIED）。

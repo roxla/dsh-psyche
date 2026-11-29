@@ -5,7 +5,7 @@
  *   1. 文件层：每个文件（含 assets 里的多类型素材）sha256 与源一致；
  *   2. 数据库层：结构校验通过、表计数与清单对账；
  *   3. 应用层：恢复后插件能正常打开这个库、读到人格与阶段；
- *   4. 行为层：恢复后的数据真的能被心灵用起来（recall / context / growth 都读得到）。
+ *   4. 行为层：恢复后的数据真的能被灵伴用起来（recall / context / growth 都读得到）。
  *
  * 第 4 层是关键：恢复成功 ≠ 恢复后的记忆能被用。
  *
@@ -78,8 +78,8 @@ async function main(): Promise<void> {
   })
   check('源数据里长出了一条结论', Boolean(remembered.artifactId), remembered)
 
-  writeFileSync(join(home, 'identity.md'), '# 心灵\n\n她住在深海里，是一只鲸。\n', 'utf8')
-  writeFileSync(join(home, 'persona.json'), JSON.stringify({ name: '心灵', tone: 'quiet' }, null, 2), 'utf8')
+  writeFileSync(join(home, 'identity.md'), '# 灵伴\n\n她住在深海里，是一只鲸。\n', 'utf8')
+  writeFileSync(join(home, 'persona.json'), JSON.stringify({ name: '灵伴', tone: 'quiet' }, null, 2), 'utf8')
   writeFileSync(join(home, 'config.json'), JSON.stringify({ affinity: { neutral: 50 } }, null, 2), 'utf8')
   writeFileSync(join(home, 'panel-prefs.json'), JSON.stringify({ sea: true, promptSection: null }), 'utf8')
   writeFileSync(join(home, 'assets', 'images', 'sample.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]))

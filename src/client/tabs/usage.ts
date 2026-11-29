@@ -1,9 +1,9 @@
-// 心灵 · 浏览器半侧：用量与花费页
+// 灵伴 · 浏览器半侧：花费页
 
 
-// ── 用量与花费页 ──────────────────────────────────────────────
+// ── 花费页（v29.67 起为一级页签） ─────────────────────────────
 /**
- * 用量与花费页（2026-11 需求：合并原「用量」「花费」两页）。
+ * 花费页（2026-11 需求：合并原「用量」「花费」两页；v29.67 从「设置」下的隐藏路由升为一级页签）。
  *
  * 两页原本共用一个接口，只是回答的问题不同——用量答「这一轮花了多少」，
  * 花费答「钱花在哪些小时、哪些会话」。合并后页头切区间与刻度，同屏给：
@@ -30,14 +30,14 @@ function UsageSpendTab(props: { stamp: number }): any {
     return h(
       'div',
       { style: { gridColumn: '1 / -1' } },
-      card('用量与花费', h('div', { style: { color: BAD, fontSize: 13 } }, `读取失败：${error}`)),
+      card('花费', h('div', { style: { color: BAD, fontSize: 13 } }, `读取失败：${error}`)),
     )
   }
   if (!data) {
     return h(
       'div',
       { style: { gridColumn: '1 / -1' } },
-      card('用量与花费', h('div', { style: { color: MUTED, fontSize: 13 } }, '正在统计…')),
+      card('花费', h('div', { style: { color: MUTED, fontSize: 13 } }, '正在统计…')),
     )
   }
 
@@ -75,12 +75,12 @@ function UsageSpendTab(props: { stamp: number }): any {
     ),
   )
 
-  // 一行运行摘要：只讲心灵自己的调用。会话数在这里没有意义（账本固定一个会话），
+  // 一行运行摘要：只讲灵伴自己的调用。会话数在这里没有意义（账本固定一个会话），
   // 所以换成「插件自身」这个口径说明，避免又被读成整机消耗。
   const overview = h(
     'div',
     { style: { display: 'flex', flexWrap: 'wrap', gap: 14, color: MUTED, fontSize: 12 } },
-    h('span', null, `心灵自己的调用 ${totals.calls} 次 · ${totals.turns} 轮 / ${totals.steps} 步`),
+    h('span', null, `灵伴自己的调用 ${totals.calls} 次 · ${totals.turns} 轮 / ${totals.steps} 步`),
     h('span', null, `平均每轮 ${moneyText(totals.avgCostPerTurn, symbol)}`),
     h('span', null, hours > 0 ? `窗口 ${hours} 小时` : '全部'),
     h('span', { style: { color: FAINT } }, '不含对话本身的消耗'),
@@ -91,7 +91,7 @@ function UsageSpendTab(props: { stamp: number }): any {
   const emptyState =
     totals.calls === 0
       ? card(
-          '还没有心灵自己的消耗',
+          '还没有灵伴自己的消耗',
           h(
             'div',
             { style: { color: MUTED, fontSize: 13, lineHeight: 1.7 } },
@@ -109,12 +109,12 @@ function UsageSpendTab(props: { stamp: number }): any {
     'div',
     { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 10 } },
     metricTile(
-      '心灵花费',
+      '灵伴花费',
       moneyText(totals.cost.total, symbol),
       `高峰 ${moneyText(totals.cost.peak, symbol)} · 空闲 ${moneyText(totals.cost.off, symbol)}`,
     ),
     metricTile(
-      '心灵 token',
+      '灵伴 token',
       tokensText(totals.tokens),
       `命中 ${tokensText(totals.buckets.cacheHit)} · 未命中 ${tokensText(totals.buckets.cacheMiss)}`,
     ),

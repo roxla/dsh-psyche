@@ -3,6 +3,7 @@ import {GroupScheduler} from './group-scheduler.js'
 import {GroupHostTurns} from './group-host-turn.js'
 import {isGroupInputBoundary} from './group-input-boundary.js'
 import {createGroupReplyConnection} from './group-qq-reply.js'
+import type {QqSessionIdentity} from './qq-session-origin.js'
 import type {QqBridge} from './qq-bridge.js'
 
 export interface QqGroupRuntimeOptions {
@@ -13,6 +14,10 @@ export interface QqGroupRuntimeOptions {
   forget(sessionId:string):void
   warn(code:string):void
   active?():boolean
+  /** BL-04: register group session origin before creation; false => refuse to create.
+   *  BL-07-C: the member's stable id is part of the registration (revocation re-check).
+   *  BL-07-C/139: kind + group id must come from the creator (rooms.external_room_id). */
+  rememberSession?:(sessionId:string,identity:QqSessionIdentity)=>boolean
 }
 /** Absent/foreign proof Producer means capture-only, before any Agent is created. */
 export async function startQqGroupRuntime(options:QqGroupRuntimeOptions):Promise<GroupScheduler|null> {
@@ -28,7 +33,7 @@ export async function startQqGroupRuntime(options:QqGroupRuntimeOptions):Promise
   let scheduler:GroupScheduler
   const turns=new GroupHostTurns(core,{agents,on:host.on.bind(host),sessions:sessionsApi,persistence},boundary,{
     announce(snapshot){sessions.add(snapshot.batch.session_id);options.announce(snapshot)},
-    bound:options.bound,cwd:options.cwd,warn:options.warn,
+    bound:options.bound,cwd:options.cwd,warn:options.warn,rememberSession:options.rememberSession,
     recoveryPolicy(snapshot){
       const p=policies().get(JSON.parse(snapshot.batch.policy_json).externalRoomId)
       return p?.reply.enabled&&p.policyHash===snapshot.batch.policy_hash&&core.db.get('SELECT 1 FROM rooms WHERE room_id=? AND active=1',[snapshot.batch.room_id])?p:null

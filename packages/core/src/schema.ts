@@ -1,4 +1,4 @@
-// 心灵记忆库结构：三十一张表 + FTS5 辅助索引（设计 §11.2 / §11.7）。
+// 灵伴记忆库结构：三十一张表 + FTS5 辅助索引（设计 §11.2 / §11.7）。
 // 迁移只按 PRAGMA user_version 判定，两种驱动共用同一套 migration（§11.6）。
 // 每张表/每个索引的注释标了它对应设计文档里的哪一段，方便对照复核。
 //
@@ -17,7 +17,7 @@
 // 测试与诊断脚本读 EXPECTED_TABLE_COUNT 做表数量自检。
 
 /** 当前插件支持的最高 schema 版本；与最后一条 MIGRATIONS 的 version 必须同步。 */
-export const SCHEMA_VERSION = 42
+export const SCHEMA_VERSION = 48
 
 /**
  * v1 建库脚本：33 张表里属于 P1 的 31 张 + 索引 + 只追加触发器 + FTS5 空壳。
@@ -2138,7 +2138,7 @@ CREATE UNIQUE INDEX ux_digest_jobs_request
 
 // G5 提醒登记：用户说「十分钟后提醒我喝水」这种**用户明确要办的事**。
 //
-// 为什么不复用 intentions：那张表是「心灵自己的意愿」，语义与这里相反。
+// 为什么不复用 intentions：那张表是「灵伴自己的意愿」，语义与这里相反。
 // 它有 type / reason_code / reevaluate_at 与**必填的 expires_at**，没有 kind
 // 与 due_at；状态限于 internal / deferred / abandoned / expired；attention_id
 // 与 score 也必填；semantic_key 的唯一约束只覆盖前两种状态。
@@ -2248,6 +2248,223 @@ CREATE TABLE qq_reply_verdicts (
  decided_at TEXT NOT NULL
 );
 CREATE INDEX idx_qq_reply_verdicts_reminder ON qq_reply_verdicts(reminder_id);
+`
+
+const V43_DIGEST_TURN_SEAL = `
+-- C2-2（第 79/8 → 80/8 轮）：把「稳定轮次身份」「封存素材」「摘要消费序号」落成可约束的结构，
+-- 而不是靠查询时的动态结果。
+--
+-- 为什么需要 digest_turn_seq：摘要区间若仍用「查询结果里的第 N 轮」表达，迟到的轮次会把 N 的含义
+-- 改掉。这里把「宿主轮次 ↔ 摘要消费序号」一次性定下来，已分配的序号不重排、不复用、不因补采整体偏移。
+CREATE TABLE digest_turn_seq (
+  binding_id       TEXT NOT NULL,
+  session_ref      TEXT NOT NULL,
+  turn_id          TEXT NOT NULL,
+  consumption_seq  INTEGER NOT NULL CHECK (consumption_seq >= 1),
+  assigned_at      TEXT NOT NULL,
+  PRIMARY KEY (binding_id, session_ref, turn_id),
+  UNIQUE (binding_id, consumption_seq)
+);
+CREATE INDEX idx_digest_turn_seq_turn ON digest_turn_seq(binding_id, session_ref);
+
+-- 水位既有「宿主事件序号」的旧列（保留只读、历史值一律 provenance-unverifiable），
+-- 也需要「消费序号」这一条独立水位：两者语义不同，不能互相推导。
+ALTER TABLE project_session_bindings
+  ADD COLUMN committed_consumption_seq INTEGER NOT NULL DEFAULT 0
+  CHECK (committed_consumption_seq >= 0);
+
+-- 任务的区间与封存信息。四个新列对旧任务是 NULL：旧任务不领取、不完成、不推进新水位。
+ALTER TABLE digest_jobs ADD COLUMN from_consumption_seq INTEGER;
+ALTER TABLE digest_jobs ADD COLUMN to_consumption_seq INTEGER;
+ALTER TABLE digest_jobs ADD COLUMN input_count INTEGER;
+ALTER TABLE digest_jobs ADD COLUMN input_digest TEXT;
+
+-- 封存素材：规划事务内一次性写入，之后只读。
+-- 逐行 content_hash 只能发现「某一行被改」，发现不了「整行被删」——所以任务行还要存
+-- input_count 与按 ordinal 排序的 input_digest（集合级校验），读取时先校集合、再校逐行。
+CREATE TABLE digest_job_inputs (
+  job_id       TEXT NOT NULL REFERENCES digest_jobs(job_id) ON DELETE CASCADE,
+  source_id    TEXT NOT NULL,
+  ordinal      INTEGER NOT NULL CHECK (ordinal >= 1),
+  turn_id      TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  PRIMARY KEY (job_id, source_id),
+  UNIQUE (job_id, ordinal)
+);
+
+CREATE TRIGGER trg_digest_job_inputs_no_update BEFORE UPDATE ON digest_job_inputs
+BEGIN SELECT RAISE(ABORT, 'digest_job_inputs 封存后不可修改'); END;
+
+-- 删除只留一条路径：任务被取消后清理。其余情况（失败重试、租约回收、正常完成）都不许删素材，
+-- 否则「封存」就退化成「随时可以重来选材」。（第 81/8 轮裁定：不允许「删任务行顺带删封存」。）
+CREATE TRIGGER trg_digest_job_inputs_no_delete BEFORE DELETE ON digest_job_inputs
+WHEN (SELECT status FROM digest_jobs WHERE job_id = OLD.job_id) IS NOT 'cancelled'
+BEGIN SELECT RAISE(ABORT, 'digest_job_inputs 只允许随任务取消清理'); END;
+
+-- 父任务删除保护（第 81/8 轮裁定）：删任务行会经 ON DELETE CASCADE 连带删掉封存素材，
+-- 等于照样绕过上面的保护。所以只要还有封存素材，任务行就不可删除——「取消」不等于
+-- 「该消费区间不再需要修复」，任务行要留给后续复查。
+CREATE TRIGGER trg_digest_jobs_no_delete_with_inputs BEFORE DELETE ON digest_jobs
+WHEN EXISTS (SELECT 1 FROM digest_job_inputs WHERE job_id = OLD.job_id)
+BEGIN SELECT RAISE(ABORT, 'digest_jobs 仍有封存素材，不可删除（请先取消并保留任务行）'); END;
+
+-- 封存后不允许追加（第 81/8 轮 T27）：封存完成的标志是 digest_jobs.input_count 已写入，
+-- 此后任何 INSERT 都会让「素材集合」不再等于封存时的那一份，必须拒绝。
+CREATE TRIGGER trg_digest_job_inputs_no_append BEFORE INSERT ON digest_job_inputs
+WHEN EXISTS (SELECT 1 FROM digest_jobs WHERE job_id = NEW.job_id AND input_count IS NOT NULL)
+BEGIN SELECT RAISE(ABORT, 'digest_job_inputs 封存后不允许追加素材'); END;
+`
+
+const V44_DIGEST_SEQ_GUARDS = `
+-- C2-2（第 82/8 轮裁定）：把「消费序号映射」与「消费水位」的不可变性写进库里。
+--
+-- 为什么 v43 还不够：v43 只给了 digest_turn_seq 主键与 UNIQUE，映射行本身仍可被 UPDATE
+-- 改写、被 DELETE 抹掉、被跳号插入。而读侧的水位只按「连续消费序号前缀」推进——
+-- 一旦出现没有映射的空洞，水位就永远停在空洞前面，那段会话再也摘要不了，且无法自愈。
+-- 所以这里补结构性约束，防的是程序 bug（SQLite 没有 REVOKE，防不住能改库文件的人）。
+
+CREATE TRIGGER trg_digest_turn_seq_no_update BEFORE UPDATE ON digest_turn_seq
+BEGIN SELECT RAISE(ABORT, 'digest_turn_seq 已分配的消费序号不可改写'); END;
+
+-- 删除边界取「父绑定已不存在」：只有绑定行被受控清理之后才允许删映射，避免留下孤儿。
+-- 注意「已解绑」不等于「可删除」——unbound_at 非空的历史绑定仍受保护。
+CREATE TRIGGER trg_digest_turn_seq_no_delete BEFORE DELETE ON digest_turn_seq
+WHEN EXISTS (SELECT 1 FROM project_session_bindings WHERE binding_id = OLD.binding_id)
+BEGIN SELECT RAISE(ABORT, 'digest_turn_seq 只允许在父绑定被受控清理后删除'); END;
+
+-- 严格连续追加：新序号必须正好等于「同绑定当前最大序号 + 1」。
+-- 只判 > MAX 不够：从 8 跳到 10 会留下一个没有对应轮次的永久空洞。
+-- 第二个条件挡「同一个 turn_id 再写一次」：REPLACE 走的是「删除冲突行 + 插入」，
+-- 递归触发器默认关闭时删除侧不会报错，只能靠插入侧把这条写回路径堵死。
+CREATE TRIGGER trg_digest_turn_seq_strict_append BEFORE INSERT ON digest_turn_seq
+WHEN NEW.consumption_seq <> COALESCE(
+       (SELECT MAX(consumption_seq) FROM digest_turn_seq WHERE binding_id = NEW.binding_id), 0) + 1
+  OR EXISTS (SELECT 1 FROM digest_turn_seq
+              WHERE binding_id = NEW.binding_id AND turn_id = NEW.turn_id)
+BEGIN SELECT RAISE(ABORT, 'digest_turn_seq 只能按 +1 连续追加，不允许跳号、回填或改写已有轮次'); END;
+
+-- 父绑定删除保护：删掉绑定行会让上面 no_delete 的生效条件失效，等于用「先删绑定再删映射」
+-- 绕过不可变性。所以只要还有映射，绑定行就不可删除；受控清理必须走明确授权的事务
+-- （当前尚未实现该路径，故这里一律拒绝：宁可清理不了，也不要静默丢序号）。
+CREATE TRIGGER trg_bindings_no_delete_with_turn_seq BEFORE DELETE ON project_session_bindings
+WHEN EXISTS (SELECT 1 FROM digest_turn_seq WHERE binding_id = OLD.binding_id)
+BEGIN SELECT RAISE(ABORT, 'project_session_bindings 仍有消费序号映射，不可删除（需受控清理授权）'); END;
+
+-- 消费水位只增不减：正常解绑只改绑定状态，不需要降低水位；受控清理也不应靠重置水位实现。
+-- 这条只是防御性约束，替代不了 completeDigestJob 的连续成功前缀校验——
+-- 错误地「向前跳跃」同样会破坏水位，那一段由代码侧的前缀扫描保证。
+CREATE TRIGGER trg_bindings_consumption_seq_monotonic
+BEFORE UPDATE OF committed_consumption_seq ON project_session_bindings
+WHEN NEW.committed_consumption_seq < OLD.committed_consumption_seq
+BEGIN SELECT RAISE(ABORT, 'committed_consumption_seq 只增不减'); END;
+`
+
+// V48（第 197 轮裁定）：给预占行加「领取凭据」。
+//
+// 为什么需要它：执行者代次只能区分「哪一代进程」，不能区分同一代次里的两次领取。
+// 生产中同一个 worker 进程「延后 → 重领」时 executor_epoch 不变，新旧领取者共享
+// reservation_id 与 executor_epoch；写入条件里没有凭据时，旧领取者仍可能派发或放弃
+// 别人那一轮预占。claim_token 在每次预占（含提醒受限重新预占）时重新生成，派发、
+// 放弃以及派发复核失败后的释放都必须带上它。
+//
+// 迁移语义：列可空，v47 的历史行保持 NULL——NULL 不授予任何派发或放弃权限，旧 reserved
+// 行按既有 TTL 收敛即可；不清零用量、不改投递身份。
+const V48_QQ_QUOTA_CLAIM_TOKEN = `
+ALTER TABLE qq_quota_reservations ADD COLUMN claim_token TEXT;
+ALTER TABLE qq_quota_reservations ADD COLUMN purpose TEXT;
+`;
+
+const V47_QQ_QUOTA = `
+-- QQ-UI-4（第 186 轮裁定，Schema v47）：对象级发言上限的预占明细表。
+--
+-- 为什么不建计数器表：分钟与小时是滚动窗口（60 秒 / 3600 秒），固定 window_start 的计数
+-- 无法回答「此刻往前 60 秒内有几条」，两块表对账又会引入第二份真相。这里只有一张明细表，
+-- 用量一律由「窗口内的行」现算。
+--
+-- 为什么需要 dispatch_epoch：发送许可必须是一次成功的状态转移（reserved -> dispatching），
+-- 而崩溃恢复要能证明「那一代的执行者已经失效」。桥接每次启动把 executor_epoch 抬一格，
+-- 派发时把当前代次写进行；恢复扫描只处置代次更旧的行，因此同一代次内的超时不会被误判成
+-- 「原执行者已死」，老执行者也领不到新许可。
+--
+-- 状态机：reserved -> dispatching（唯一发送许可）-> sent / released / unknown；
+-- reserved -> released（发送前复核失败）/ expired（TTL 到期）。unknown 永久保留占用，
+-- 只能由 Owner 裁决转终态。
+CREATE TABLE IF NOT EXISTS qq_quota_reservations (
+  reservation_id  TEXT NOT NULL PRIMARY KEY,
+  account_id      TEXT NOT NULL,
+  scope           TEXT NOT NULL CHECK(scope IN ('private','group')),
+  object_id       TEXT NOT NULL,
+  delivery_key    TEXT NOT NULL CHECK(length(trim(delivery_key)) > 0),
+  state           TEXT NOT NULL CHECK(state IN
+                    ('reserved','dispatching','sent','released','unknown','expired')),
+  charged_at      INTEGER NOT NULL CHECK(charged_at >= 0),
+  dispatched_at   INTEGER,
+  dispatch_epoch  INTEGER NOT NULL DEFAULT 0 CHECK(dispatch_epoch >= 0),
+  unknown_at      INTEGER,
+  settled_at      INTEGER,
+  reason          TEXT
+);
+
+-- 幂等与「一次外发」的唯一性来源：同一对象同一投递键只能有一行。
+CREATE UNIQUE INDEX IF NOT EXISTS uq_qq_quota_delivery
+  ON qq_quota_reservations(account_id, scope, object_id, delivery_key);
+CREATE INDEX IF NOT EXISTS ix_qq_quota_object_charged
+  ON qq_quota_reservations(account_id, scope, object_id, charged_at);
+CREATE INDEX IF NOT EXISTS ix_qq_quota_state_charged
+  ON qq_quota_reservations(state, charged_at);
+
+-- 单行元数据：单调时钟高水位 + 执行者代次。高水位随清理与重启保留（不依赖明细行存活）。
+CREATE TABLE IF NOT EXISTS qq_quota_meta (
+  id               INTEGER PRIMARY KEY CHECK(id = 1),
+  clock_high_water INTEGER NOT NULL DEFAULT 0 CHECK(clock_high_water >= 0),
+  executor_epoch   INTEGER NOT NULL DEFAULT 0 CHECK(executor_epoch >= 0),
+  executor_id      TEXT NOT NULL DEFAULT '',
+  -- 本地逻辑投递号：上游没有稳定身份时由这里持久化递增，重启后不会与旧行撞键。
+  delivery_seq     INTEGER NOT NULL DEFAULT 0 CHECK(delivery_seq >= 0)
+);
+INSERT OR IGNORE INTO qq_quota_meta(id) VALUES(1);
+`
+
+const V46_HANDOFF_SEQ = `
+-- C2-2（第 89/8 轮裁定，Schema v46 方案 A）：把「项目交接覆盖进度」与「历史摘要水位」拆开。
+--
+-- 方案 B 之后摘要侧只认 committed_consumption_seq；committed_to_seq 在 v29.73 之前被摘要路径
+-- 与项目交接两边混写过，混写过的值分不出是哪一边写的，因此它既不能当摘要水位证据，也不能被
+-- 当成交接进度的权威值。v46 的处理是：新增独立列 handoff_seq 给交接用，旧列冻结为只读历史证据。
+--
+-- 三条约束都是 fail-closed：旧列不再接受任何写入（UPDATE），也不允许通过 INSERT OR REPLACE
+-- 把它换掉（REPLACE 是「删旧行 + 插新行」，BEFORE UPDATE 拦不住它）。不回填：handoff_seq 默认 0
+-- 表示这套进度还没建立，不代表历史交接全部没做；首次交接必须用可信的 checkpoint_revisions 自己
+-- 恢复起点，不得拿旧列的值去猜。
+ALTER TABLE project_session_bindings ADD COLUMN handoff_seq INTEGER NOT NULL DEFAULT 0;
+
+CREATE TRIGGER trg_bindings_committed_to_seq_frozen
+BEFORE UPDATE OF committed_to_seq ON project_session_bindings
+WHEN NEW.committed_to_seq <> OLD.committed_to_seq
+BEGIN SELECT RAISE(ABORT, 'committed_to_seq 已冻结为历史水位，不可改写（交接进度请写 handoff_seq）'); END;
+
+CREATE TRIGGER trg_bindings_committed_to_seq_no_replace
+BEFORE INSERT ON project_session_bindings
+WHEN EXISTS (
+       SELECT 1 FROM project_session_bindings p
+        WHERE p.binding_id = NEW.binding_id
+          AND p.committed_to_seq <> NEW.committed_to_seq)
+BEGIN SELECT RAISE(ABORT, 'INSERT OR REPLACE 不得改写历史水位 committed_to_seq'); END;
+`
+
+const V45_DIGEST_INPUTS_NO_DELETE = `
+-- C2-2（第 84/8 轮裁定）：cancelled 不是删除授权。
+--
+-- v43 的 trg_digest_job_inputs_no_delete 只在任务不是 cancelled 时拒绝删除——把「任务被取消」
+-- 当成了清理封存素材的充分条件。但取消只说明这段区间不再生成摘要，并不代表可以用它规避
+-- 素材完整性：一旦素材被删，之后没有任何证据能复核「这段摘要对应的到底是哪几轮」。
+-- 所以本轮把边界收紧为一律不可删（fail-closed）；合法清理的充分条件留给后续受控清理方案。
+--
+-- 不改 v43 已执行过的迁移（历史不重写），用一条新迁移把触发器替换掉，触发器总数不变。
+DROP TRIGGER IF EXISTS trg_digest_job_inputs_no_delete;
+
+CREATE TRIGGER trg_digest_job_inputs_no_delete BEFORE DELETE ON digest_job_inputs
+BEGIN SELECT RAISE(ABORT, 'digest_job_inputs 已封存，任何情况下不可删除'); END;
 `
 
 const V38_SOURCE_TURN = `
@@ -2464,6 +2681,12 @@ export const MIGRATIONS: readonly Migration[] = Object.freeze([
   { version: 40, name: 'reply-reminder-link', sql: V40_REPLY_REMINDER_LINK },
   { version: 41, name: 'reminder-next-attempt', sql: V41_REMINDER_NEXT_ATTEMPT },
   { version: 42, name: 'reply-verdicts', sql: V42_REPLY_VERDICTS },
+  { version: 43, name: 'digest-turn-seal', sql: V43_DIGEST_TURN_SEAL },
+  { version: 44, name: 'digest-seq-guards', sql: V44_DIGEST_SEQ_GUARDS },
+  { version: 45, name: 'digest-inputs-no-delete', sql: V45_DIGEST_INPUTS_NO_DELETE },
+  { version: 46, name: 'bindings-handoff-seq', sql: V46_HANDOFF_SEQ },
+  { version: 47, name: 'qq-quota', sql: V47_QQ_QUOTA },
+  { version: 48, name: 'qq-quota-claim-token', sql: V48_QQ_QUOTA_CLAIM_TOKEN },
 ])
 
 // 表数量自检：v1 三十一张 + v2 的 phase_milestones / learning_jobs + v3 的 admission_observations
@@ -2481,8 +2704,11 @@ export const MIGRATIONS: readonly Migration[] = Object.freeze([
 //   session_digests / project_checkpoints / checkpoint_revisions / checkpoint_references）
 // + v42 的 qq_reply_verdicts 人工裁决证据表（裁决人 / 时间 / 结论，一条队列行只能被裁决一次）
 // （v4/v6/v8/v9/v10/v13/v14/v17 只加列或只加索引，不加表；v18 另给 decision_runs 加 result_diary_id 列）。
+// v43 只加表不加触发器数变化之外的结构；v44 只加五个触发器（消费序号不可改/不可删/严格连续追加、
+// 父绑定删除保护、水位只增不减），不新增表、不改列、不回填，所以表数量仍是 83。
+// v47 新增 qq_quota_reservations（预占明细）与 qq_quota_meta（时钟高水位 + 执行者代次），表数量 83 → 85。
 // 自检用的是「新建一个空库后数 sqlite_master」这条路（adapter.tableCount），
 // 所以这个常量是「结构断言」而不是「数据统计」：迁移里多建/少建一张表都会被它发现。
 // 注意别把 FTS5 的影子表（fts_index_*）算进来，tableCount() 已经把它们排除了。
-export const EXPECTED_TABLE_COUNT = 81
+export const EXPECTED_TABLE_COUNT = 85
 

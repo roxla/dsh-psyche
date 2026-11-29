@@ -322,7 +322,65 @@ const passTransport = (): boolean => true
   const counts = db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM contacts`)?.n ?? 0
   ok('K1 contacts 保留', counts >= 3)
   const version = db.get<{ v: number }>(`SELECT user_version AS v FROM pragma_user_version`)?.v
-  eq('K2 schema v42', version, 42)
+  eq('K2 schema v48', version, 48)
+}
+
+// ---- L. BL-05 落库反证：撤权拒绝的行不许写回发送结果、不许消耗尝试额度 ----
+//
+// 为什么另开一块而不是只留 worker 那三条内存断言（第 136 轮 handoff）：
+// worker 测试里的 FakeStore 只证明「没调 transport、没调 applyResult」，
+// 证明不了真实表上发生了什么。这里直接读 qq_reply_outbox 的列：
+// 状态是 cancelled（不是 sent/failed）、attempts 仍是 0、dispatch_started_at 仍是 NULL。
+{
+  tick(5 * 60 * 1000)
+  const E = await core.resolveContact({ platform: 'qq', stableUserId: '20004', displayName: 'E' })
+  const row = store.enqueue({
+    ...base(E.contactId, 1, '撤权后到的回复'),
+    stableUserId: '20004',
+    sessionId: `qq-private-${E.contactId}`,
+  }).row
+  eq('L0 入队后是 pending 且未消耗尝试', [row.status, row.attempts], ['pending', 0])
+
+  const claimed = store.claim({
+    limit: 5,
+    authorization: (candidate) => (candidate.replyId === row.replyId ? 'access-revoked' : null),
+    transportCheck: passTransport,
+  })
+  eq('L1 撤权时领不到（worker 拿不到它，就不会调 transport）', claimed.length, 0)
+
+  const raw = db.get<{
+    status: string
+    attempts: number
+    dispatch_started_at: string | null
+    last_error_code: string | null
+    receipt: string | null
+    sent_at: string | null
+    terminal_at: string | null
+  }>(
+    `SELECT status, attempts, dispatch_started_at, last_error_code, receipt, sent_at, terminal_at
+       FROM qq_reply_outbox WHERE reply_id = ?`,
+    [row.replyId],
+  )
+  eq('L2 落库终态是 cancelled', raw?.status, 'cancelled')
+  eq('L3 从未进入 dispatching（执行边界没被跨过）', raw?.dispatch_started_at, null)
+  eq('L4 尝试额度仍为 0（重试预算没被吃掉）', raw?.attempts, 0)
+  eq('L5 原因是撤权，不是发送失败', raw?.last_error_code, 'access-revoked')
+  eq('L6 没有回执、没有发送时间（没写成已发）', [raw?.receipt, raw?.sent_at], [null, null])
+  ok('L7 terminal_at 已写（不会再被领取）',
+    typeof raw?.terminal_at === 'string' && raw.terminal_at.length > 0, raw?.terminal_at)
+
+  // 迟到的发送结果不许把这条写成「已发」：applyResult 的守卫只认 dispatching。
+  const late = store.applyResult(row.replyId, { outcome: 'accepted', messageId: 'late-receipt' })
+  eq('L8 迟到的成功结果不能覆盖取消', [late?.status, late?.receipt], ['cancelled', null])
+
+  const after = db.get<{ status: string; attempts: number; receipt: string | null }>(
+    'SELECT status, attempts, receipt FROM qq_reply_outbox WHERE reply_id = ?',
+    [row.replyId],
+  )
+  eq('L9 再读一次仍 cancelled、无回执、额度没涨',
+    [after?.status, after?.receipt, after?.attempts], ['cancelled', null, 0])
+  eq('L10 它不会回到待发队列',
+    store.list('pending', 500).filter((candidate) => candidate.contactId === E.contactId).length, 0)
 }
 
 console.log(`\n[qq-reply-outbox] ${passed} 通过 ${failed} 失败`)

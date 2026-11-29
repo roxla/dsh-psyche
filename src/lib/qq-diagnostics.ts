@@ -57,6 +57,11 @@ const ERROR_CODES = new Set([
   // 撞了安静时段、配置坏了，还是这条回复根本找不到归属」——审计想要分辨的正是这些。
   'access-superseded', 'access-revoked', 'access-pending',
   'outside-reply-window', 'unresolved-inbound', 'config-corrupt',
+  // UI-4：对象级额度的两处判定。`precheck` 在模型调用前（省掉一次生成），
+  // `presend` 在实际发送前（并发抢走最后一个名额时拦下）。周期直接写进码里，
+  // 这样不新增列也能从诊断事件看出来「是哪个窗口满了」。
+  'quota-precheck-minute', 'quota-precheck-hour', 'quota-precheck-day',
+  'quota-presend-minute', 'quota-presend-hour', 'quota-presend-day',
   'other',
 ])
 

@@ -2,8 +2,8 @@
 import type { Db } from './adapter.js'
 import type { OutboundConsent } from './proactive-outbox.js'
 
-export const CONSENT_GRANT_PREFIX = '同意心灵主动测试至 '
-export const CONSENT_REVOKE_TEXT = '撤回心灵主动测试'
+export const CONSENT_GRANT_PREFIX = '同意灵伴主动测试至 '
+export const CONSENT_REVOKE_TEXT = '撤回灵伴主动测试'
 export const CONSENT_MAX_VALIDITY_MS = 24 * 60 * 60 * 1000
 
 export interface ProactiveConsentReadResult {
@@ -48,7 +48,7 @@ export function parseConsentCommand(text: string, capturedAt: string):
   | null {
   const value = text.trim()
   if (value === CONSENT_REVOKE_TEXT) return { kind: 'revoke' }
-  const m = /^同意心灵主动测试至 (\S+)；时区 (\S+)$/.exec(value)
+  const m = /^同意灵伴主动测试至 (\S+)；时区 (\S+)$/.exec(value)
   if (!m || !isTrustedIanaTimezone(m[2])) return null
   const at = strictTime(capturedAt)
   const until = strictTime(m[1])
@@ -74,7 +74,7 @@ export function readProactiveConsent(db: Pick<Db, 'get'>, contactId: string, now
        FROM sources s LEFT JOIN quarantined_sources q ON q.source_id = s.source_id
       WHERE s.persona_id = 'main' AND s.sender_contact_id = ?
         AND s.platform = 'qq' AND s.channel = 'private' AND s.origin = 'user' AND s.kind = 'message'
-        AND (trim(s.text) LIKE '同意心灵主动测试%' OR trim(s.text) LIKE '撤回心灵主动测试%')
+        AND (trim(s.text) LIKE '同意灵伴主动测试%' OR trim(s.text) LIKE '撤回灵伴主动测试%')
       ORDER BY s.captured_at DESC, s.rowid DESC LIMIT 1`, [contactId],
   )
   if (!source) return { consent: null, timezone: null, reason: 'missing' }

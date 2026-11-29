@@ -17,8 +17,10 @@
  * - `assistant/attempt` 是流式尝试，不是消息；tool/* 与 system/message 都不是对话。
  *
  * 为什么不把 `data.source?.kind === 'user'` 当成统一过滤条件：那样只捕用户输入，
- * 会漏掉心灵自己的回复——1b 要的是双向对话。
+ * 会漏掉灵伴自己的回复——1b 要的是双向对话。
  */
+import { parseIsoInstant, toIsoInstant } from 'dsh-psyche-core'
+import type { SessionLogTurnSource } from './session-log-turns.js'
 /**
  * 捕获器只依赖「往 Core 递一条 Source」这一点，用本地最小类型而不是 Contract 类型：
  * 根包不额外依赖 contract 包，Host 层与契约解耦（契约仍由 Core 侧校验）。
@@ -26,6 +28,8 @@
 export interface CaptureInputLike {
   platform?: string
   channel?: string
+  /** 这条消息属于哪个人格（C1：摘要归属必须由采集记录自带，不能事后拿「当前人格」顶替）。 */
+  personaId?: string
   /** 这条消息属于哪个 Contact（QQ 私聊必须有，否则来源域解析成 unknown 直接不可见）。 */
   senderContactId?: string | null
   sessionRef?: string
@@ -102,6 +106,21 @@ export interface CaptureHostOptions {
   maxText?: number
   /** 会话 → 可信 Contact 的只读查询（Host 绑定），用于给 Source 落 senderContactId。 */
   resolveSender?: (sessionId: string) => string | null
+  /**
+   * 这条采集由哪个人格发出（C1 第 1 条）。
+   *
+   * 一个插件实例只服务一个人格，所以这里是实例级常量而不是按消息推断；
+   * 它会随每条 CaptureInput 一起落库，摘要规划只认这个值。
+   */
+  personaId?: string
+  /**
+   * 轮次身份的第二来源（第 96/8 轮 S2 采集侧修正版 A）。
+   *
+   * 插件重启后内存 Map 为空、宿主又不把 turn 写进 user/message，只能回读会话历史：
+   * 一条消息只属于它所在的那个 turn 区间（turn/start 之后、turn/end 之前）。
+   * 证明不了就返回 null，由这里标 unproven —— 不用「最近一次 turn/start」兜底。
+   */
+  turnsFromLog?: SessionLogTurnSource
   logger?: { debug?(message: string): void; warn?(message: string): void }
 }
 
@@ -328,6 +347,10 @@ export function normalizeSessionEvent(
      * 在 classify 之后优先用它。
      */
     turn?: number | null
+    /** 该轮 `turn/start` 的宿主 seq（C2-2 稳定轮次身份）；拿不到就是 null。 */
+    turnStartSeq?: number | null
+    /** 采集所属人格（C1 第 1 条）：随每条 CaptureInput 落库，规划只认它。 */
+    personaId?: string
   } = {},
 ): NormalizedCapture | null {
   const sessionId = typeof session?.id === 'string' ? session.id.trim() : ''
@@ -339,7 +362,36 @@ export function normalizeSessionEvent(
   const seq = typeof event?.seq === 'number' && Number.isFinite(event.seq) ? event.seq : null
   // captureKey 用 seq，不用正文 Hash：同一个人在别的轮次完全可能说同一句话。
   const captureKey = seq === null ? null : String(seq)
-  const at = typeof event?.time === 'string' ? event.time : new Date().toISOString()
+  // 原始事件时间（第 69/8 轮探针）：宿主的 `SessionEvent.time` 是 **Unix 毫秒数字**，
+  // 早期这里只认字符串，于是永远落到 `new Date()`——库里存的一直是「落库时间」，
+  // C2-1 的绑定窗口因此没法用。
+  //
+  // 第 72/8 轮：字符串分支不能「非空就算可信」——`not-a-date` 这种值会让非法时间冒充
+  // 事件时间。统一走 core 的严格解析（`parseIsoInstant`），只有解析成功才认事件时间，
+  // 并且一律归一成 UTC 的 `Z` 形式（带 `+08:00` 的输入不能原样落库）。
+  const eventTime = event?.time
+  const eventMs =
+    typeof eventTime === 'number' && Number.isFinite(eventTime)
+      ? eventTime
+      : typeof eventTime === 'string'
+        ? parseIsoInstant(eventTime)
+        : null
+  // 第 73/8 轮：`Number.isFinite()` 只保证是有限数字，超出 Date 可表示范围
+  // （±8.64e15 ms）时 `toISOString()` 会抛 RangeError。这种值同样不可信，
+  // 回退成补采时间，但不能让整条 Source 丢掉。
+  let safeMs: number | null = null
+  if (eventMs !== null) {
+    if (Math.abs(eventMs) <= 8.64e15) {
+      try {
+        toIsoInstant(eventMs)
+        safeMs = eventMs
+      } catch {
+        safeMs = null
+      }
+    }
+  }
+  const timeSource = safeMs === null ? 'capture' : 'event'
+  const at = safeMs === null ? new Date().toISOString() : toIsoInstant(safeMs)
   // role 由 classify 决定，origin/kind 只在这里映射一次，避免两个入口给不同值。
   const isUser = classified.role === 'user'
   const source = sourceChannelOfSession(sessionId)
@@ -349,13 +401,27 @@ export function normalizeSessionEvent(
     !isUser && typeof dataRecord?.turn === 'number' && Number.isFinite(dataRecord.turn)
       ? dataRecord.turn
       : options.turn ?? null
-  const turnId = typeof eventTurn === 'number' && Number.isFinite(eventTurn) ? `turn-${eventTurn}` : null
+  // C2-2（第 79/8 → 80/8 轮）：轮次身份改用「该轮 turn/start 的宿主 seq」。
+  //
+  // 为什么不用 `turn-N`：宿主轮次号在同会话内单调，但它是**会话内的逻辑编号**，
+  // 重启/恢复/历史重放后没有跨进程保证；而 `turn/start` 的 `seq` 是宿主自己持久化的
+  // 事件序号（本轮实测 16 份会话日志：0 逆序、0 重复）。两者都只在会话内唯一，
+  // 所以 turn_id 只是身份的一部分——完整身份是 persona + platform + sessionRef + turnId。
+  //
+  // 拿不到 startSeq 时不猜（不用当前号/最近号/时间邻近），标 unproven 且不写 turnId：
+  // 这一条 Source 仍然保留，但不会进入任何摘要区间。
+  const turnStartSeq =
+    typeof options.turnStartSeq === 'number' && Number.isFinite(options.turnStartSeq)
+      ? options.turnStartSeq
+      : null
+  const turnId = turnStartSeq === null ? null : `turn@${turnStartSeq}`
   return {
     role: classified.role,
     interrupted: classified.interrupted,
     input: {
       platform: source.platform,
       channel: source.channel,
+      personaId: options.personaId,
       senderContactId: options.resolveSender?.(sessionId) ?? null,
       sessionRef: sessionId,
       captureKey,
@@ -366,7 +432,16 @@ export function normalizeSessionEvent(
       text: classified.text,
       at,
       metadata: {
-        dsh: { sessionId, seq, turn: eventTurn, role: classified.role, ...(isUser ? {} : { interrupted: classified.interrupted }) },
+        dsh: {
+          sessionId,
+          seq,
+          turn: eventTurn,
+          turnStartSeq,
+          turnSource: turnStartSeq === null ? 'unproven' : 'event',
+          role: classified.role,
+          timeSource,
+          ...(isUser ? {} : { interrupted: classified.interrupted }),
+        },
         ...(classified.metadata ?? {}),
       },
     },
@@ -379,10 +454,29 @@ export function normalizeSessionEvent(
  * 生命周期：`handle()` 只入队，`#pump()` 串行消费；`stop()` 停止接收，`drain()` 排空。
  * 队列满时记 dropped/overflow，不静默丢；消费失败记 failed/lastError（1c 再做持久化重试）。
  */
+/** 队列元素：已归一化的采集输入，或「身份待补」的原始事件（消费器里异步解析）。 */
+type QueuedCapture =
+  | { readonly kind: 'input'; readonly input: CaptureInputLike }
+  | { readonly kind: 'pending'; readonly session: SessionLike; readonly event: SessionEventLike }
+
 export class CaptureHost {
   #options: CaptureHostOptions
-  #queue: CaptureInputLike[] = []
-  readonly #turns = new Map<string, number>()
+  #queue: QueuedCapture[] = []
+  readonly #turns = new Map<string, { turn: number; startSeq: number }>()
+  /**
+   * `turn` 号 → 该轮 `turn/start` 的宿主 seq（每会话一张表，只留最近 64 轮）。
+   *
+   * 助手消息自带 `data.turn`，可能属于上一轮（排队/迟到），必须按它自己那个号查 seq，
+   * 不能用「当前轮」顶替。查不到就返回 null，由上层标 `turnSource='unproven'`。
+   */
+  readonly #turnSeqs = new Map<string, Map<number, number>>()
+  /**
+   * 已经入队过的事件键（`sessionId:seq`）。
+   *
+   * 第 74/8 轮：去重不在 Host 层做。这里曾有一个按 `sessionId + seq` 的内存集合，
+   * 但它挡不住「第一次写库失败 → 重试」的场景（标记过就等于让这条 Source 永久丢失），
+   * 也不能证明「先 capture 后 event」的先后。持久化幂等由 Core 保证（见 handle() 注释）。
+   */
   #running = false
   #stopped = false
   #stats = {
@@ -410,7 +504,34 @@ export class CaptureHost {
     if (event?.type === 'turn/start') {
       const turn = Number(asRecord(event.data)?.turn)
       const id = typeof session?.id === 'string' ? session.id.trim() : ''
-      if (id && Number.isFinite(turn)) this.#turns.set(id, turn)
+      const startSeq = typeof event.seq === 'number' && Number.isFinite(event.seq) ? event.seq : null
+      if (id && Number.isFinite(turn) && startSeq !== null) {
+        this.#turns.set(id, { turn, startSeq })
+        let byTurn = this.#turnSeqs.get(id)
+        if (byTurn === undefined) {
+          byTurn = new Map<number, number>()
+          this.#turnSeqs.set(id, byTurn)
+        }
+        byTurn.set(turn, startSeq)
+        // 只留最近 64 轮：长会话里轮次数可以上千，而迟到消息只会回溯很少几轮。
+        if (byTurn.size > 64) {
+          const oldest = byTurn.keys().next()
+          if (!oldest.done) byTurn.delete(oldest.value)
+        }
+      }
+      this.#stats.skipped += 1
+      return
+    }
+    // C2-2（第 97/8 轮）：`turn/end` 之后、下一轮 `turn/start` 之前到达的消息，绝不能沿用上一轮的
+    // 身份。宿主不保证 turn 号出现在消息里，所以「当前轮」必须在 end 时就失效；历史轮次表
+    // （`#turnSeqs`）保留，供带显式 `data.turn` 的事件按号回查。
+    if (event?.type === 'turn/end') {
+      const id = typeof session?.id === 'string' ? session.id.trim() : ''
+      const endedTurn = Number(asRecord(event.data)?.turn)
+      const current = id === '' ? undefined : this.#turns.get(id)
+      if (current !== undefined && (!Number.isFinite(endedTurn) || current.turn === endedTurn)) {
+        this.#turns.delete(id)
+      }
       this.#stats.skipped += 1
       return
     }
@@ -419,15 +540,47 @@ export class CaptureHost {
       return
     }
     const sessionId = typeof session?.id === 'string' ? session.id.trim() : ''
+    const current = sessionId ? this.#turns.get(sessionId) : undefined
+    const dataTurn = Number(asRecord(event?.data)?.turn)
+    const targetTurn =
+      event?.type === 'user/message' || !Number.isFinite(dataTurn) ? current?.turn ?? null : dataTurn
+    const turnStartSeq =
+      current === undefined || targetTurn === null
+        ? null
+        : this.#turnSeqs.get(sessionId)?.get(targetTurn) ??
+          (current.turn === targetTurn ? current.startSeq : null)
+    if (
+      turnStartSeq === null &&
+      this.#options.turnsFromLog !== undefined &&
+      sessionId !== '' &&
+      typeof event?.seq === 'number' &&
+      Number.isFinite(event.seq)
+    ) {
+      // 内存里查不到这一轮 → 交给消费器回读会话历史补身份；补不到就按 unproven 落库。
+      this.#enqueue({ kind: 'pending', session: session as SessionLike, event })
+      return
+    }
     const normalized = normalizeSessionEvent(session, event, {
       maxText: this.#options.maxText,
       ...(this.#options.resolveSender ? { resolveSender: this.#options.resolveSender } : {}),
-      ...(sessionId && this.#turns.has(sessionId) ? { turn: this.#turns.get(sessionId) ?? null } : {}),
+      ...(targetTurn === null ? {} : { turn: targetTurn }),
+      ...(turnStartSeq === null ? {} : { turnStartSeq }),
+      ...(this.#options.personaId ? { personaId: this.#options.personaId } : {}),
     })
     if (!normalized) {
       this.#stats.skipped += 1
       return
     }
+    // 去重**不在这里做**（第 74/8 轮裁定）：Host 层缓存挡不住「第一次写库失败」的情形，
+    // 一旦标记过就等于让这条 Source 永久丢失；而「先 capture 后 event」也不能靠内存记
+    // 谁先到。持久化幂等在 Core：`platform + sessionRef + captureKey` 唯一，内容一致重放
+    // 原行、不一致抛 E_CAPTURE_CONFLICT（原行不动），所以先到者的时间与可信度不会被后到
+    // 者改写，写入失败时重试也不会被本层挡住。
+    this.#enqueue({ kind: 'input', input: normalized.input })
+  }
+
+  /** 入队（带容量上限）；满了记 overflow + dropped，不静默丢。 */
+  #enqueue(item: QueuedCapture): void {
     const maxQueue = this.#options.maxQueue ?? 200
     if (this.#queue.length >= maxQueue) {
       this.#stats.dropped += 1
@@ -436,7 +589,7 @@ export class CaptureHost {
       this.#options.logger?.warn?.(`[psyche] ${this.#stats.lastError}`)
       return
     }
-    this.#queue.push(normalized.input)
+    this.#queue.push(item)
     this.#stats.enqueued += 1
     void this.#pump()
   }
@@ -472,13 +625,46 @@ export class CaptureHost {
     return true
   }
 
+  /**
+   * 轮次身份在内存里查不到时，回读会话历史补一次（第 96/8 轮 S2）。
+   *
+   * 只在消费器里 await：读历史是异步 IO，监听器里只入队。查不到、读失败、事件落在两轮之间
+   * 都返回 null —— 上层据此标 `unproven`，宁可暂不摘要，也不把两条轮次拼在一起。
+   */
+  async #withHistoricalTurn(
+    session: SessionLike,
+    event: SessionEventLike,
+  ): Promise<CaptureInputLike | null> {
+    const resolver = this.#options.turnsFromLog
+    const sessionId = typeof session?.id === 'string' ? session.id.trim() : ''
+    const eventSeq = typeof event?.seq === 'number' && Number.isFinite(event.seq) ? event.seq : null
+    let resolvedSeq: number | null = null
+    if (resolver !== undefined && sessionId !== '' && eventSeq !== null) {
+      resolvedSeq = await resolver.resolve(sessionId, eventSeq)
+    }
+    // 解析不到就按 unproven 归一化：消息照样落库（不丢经历），只是不参与摘要。
+    const normalized = normalizeSessionEvent(session, event, {
+      maxText: this.#options.maxText,
+      ...(this.#options.resolveSender ? { resolveSender: this.#options.resolveSender } : {}),
+      ...(resolvedSeq === null ? {} : { turnStartSeq: resolvedSeq }),
+      ...(this.#options.personaId ? { personaId: this.#options.personaId } : {}),
+    })
+    return normalized === null ? null : normalized.input
+  }
+
   async #pump(): Promise<void> {
     if (this.#running) return
     this.#running = true
     try {
       while (this.#queue.length > 0) {
-        const input = this.#queue.shift()
-        if (!input) break
+        const queued = this.#queue.shift()
+        if (!queued) break
+        const input =
+          queued.kind === 'input' ? queued.input : await this.#withHistoricalTurn(queued.session, queued.event)
+        if (input === null) {
+          this.#stats.skipped += 1
+          continue
+        }
         try {
           const result = await this.#options.sink.capture(input)
           this.#stats.captured += 1

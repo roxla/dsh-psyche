@@ -62,7 +62,7 @@ async function main(): Promise<void> {
     origin: 'user',
   })
   // 人格原文 / 偏好 也写进去：真实数据目录里就是这些文件
-  writeFileSync(join(dir, 'identity.md'), '# 心灵\n\n她是深海里的鲸。\n', 'utf8')
+  writeFileSync(join(dir, 'identity.md'), '# 灵伴\n\n她是深海里的鲸。\n', 'utf8')
   writeFileSync(join(dir, 'panel-prefs.json'), JSON.stringify({ sea: true, promptSection: null }), 'utf8')
   mkdirSync(join(dir, 'assets'), { recursive: true })
   writeFileSync(join(dir, 'assets', 'abc123'), Buffer.from([1, 2, 3, 4]))

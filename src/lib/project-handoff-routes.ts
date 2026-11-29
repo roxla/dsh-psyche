@@ -67,6 +67,35 @@ function text(value: unknown, max: number): string {
   return typeof value === 'string' ? value.trim().slice(0, max) : ''
 }
 
+/**
+ * C2-2D D1：绑定平台必须来自该会话的真实采集身份，不能继续硬编码 desktop。
+ *
+ * 判定顺序固定、可解释：
+ * 1. 已经有活动绑定时沿用它的平台 —— 历史绑定不得因为这次保存被静默改写；
+ * 2. 否则取该 session_ref 上出现次数最多的采集平台（同一会话跨平台混采时按多数派，
+ *    并列时按字典序，保证同一份数据每次算出来一样）；
+ * 3. 一条来源都没有时才按 sessionRef 前缀推断（`qq-` / `desktop:`），最后兜底 desktop。
+ *
+ * 注意：这里不做「多平台合并」。QQ 与 Desktop 仍必须保持隔离，否则平台范围校验形同虚设。
+ */
+function resolveSessionPlatform(db: Db, sessionRef: string): string {
+  const existing = db.get<{ platform: string | null }>(
+    'SELECT platform FROM project_session_bindings WHERE session_ref = ? AND unbound_at IS NULL ORDER BY bound_at DESC LIMIT 1',
+    [sessionRef],
+  )
+  const bound = typeof existing?.platform === 'string' ? existing.platform.trim() : ''
+  if (bound !== '') return bound
+  const captured = db.get<{ platform: string | null }>(
+    'SELECT platform FROM sources WHERE session_ref = ? AND platform IS NOT NULL GROUP BY platform ORDER BY COUNT(*) DESC, platform ASC LIMIT 1',
+    [sessionRef],
+  )
+  const platform = typeof captured?.platform === 'string' ? captured.platform.trim() : ''
+  if (platform !== '') return platform
+  if (sessionRef.startsWith('qq-')) return 'qq'
+  if (sessionRef.startsWith('desktop:')) return 'desktop'
+  return PLATFORM
+}
+
 function stringList(value: unknown, max: number): string[] {
   if (!Array.isArray(value)) return []
   const out: string[] = []
@@ -369,7 +398,8 @@ export function registerProjectHandoffRoutes(deps: ProjectHandoffRouteDeps): Htt
         const binding = activeBinding(db, draft.sessionId) ?? bindSession(db, {
           bindingId: newId('bdg_'),
           projectId: resolvedProjectId,
-          platform: PLATFORM,
+          // C2-2D D1：平台来自该会话的真实采集身份；有活动绑定时沿用原平台。
+          platform: resolveSessionPlatform(db, draft.sessionId),
           sessionRef: draft.sessionId,
           // G1-A 手动保存不校验授权代次；接 Host 权限模型时换成真实 generation。
           grantGeneration: 'manual',

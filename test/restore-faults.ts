@@ -61,7 +61,7 @@ async function makePackage(name) {
   const { dir, db } = await makeDataDir(name)
   const core = new Core({ db, config: {}, dataDir: dir })
   await core.capture({ text: '主人喜欢深海和鲸鱼', channel: 'desktop', sessionRef: 'sess-fault-src', origin: 'user' })
-  writeFileSync(join(dir, 'identity.md'), '# 心灵\n\n她是深海里的鲸。\n', 'utf8')
+  writeFileSync(join(dir, 'identity.md'), '# 灵伴\n\n她是深海里的鲸。\n', 'utf8')
   const archive = createArchive({
     db,
     dataDir: dir,

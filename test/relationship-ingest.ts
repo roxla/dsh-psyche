@@ -89,8 +89,8 @@ await test('规则表只认明确表达，且能识别感谢', () => {
   assert.ok(AFFECT_SIGNAL_RULES.length >= 4)
   assert.equal(detectAffectSignal('谢谢你，这次帮了大忙')?.type, 'gratitude')
   assert.equal(detectAffectSignal('对不起，刚才是我说重了')?.type, 'apology')
-  // 第 37 轮 P1（05）改了负向规则：抱怨必须指向心灵。「怎么又崩」说的是东西。
-  assert.equal(detectAffectSignal('烦死了，怎么又崩'), null, '没指向心灵的烦躁不算关系信号')
+  // 第 37 轮 P1（05）改了负向规则：抱怨必须指向灵伴。「怎么又崩」说的是东西。
+  assert.equal(detectAffectSignal('烦死了，怎么又崩'), null, '没指向灵伴的烦躁不算关系信号')
   assert.equal(detectAffectSignal('你这样说让我很烦')?.type, 'complaint')
   assert.equal(detectAffectSignal('今天天气不错'), null, '中性陈述不该命中')
 })
@@ -173,14 +173,14 @@ await test('A、B 各自独立：固定同一时刻，A 的变化不漏给 B', (
   )
 })
 
-await test('负向信号要指向心灵才记，「我在烦编译器」不算', () => {
+await test('负向信号要指向灵伴才记，「我在烦编译器」不算', () => {
   // 第 37 轮外部评审 P1（05）：「编译器又崩了，我很烦」命中 complaint，
   // 会抬高对联系人的 irritation——用户看到的是一段他并没有的感情。
   assert.equal(detectAffectSignal('编译器又崩了，我很烦'), null, '说的是代码不是人')
   assert.equal(detectAffectSignal('我对这个软件失望'), null, '说的是软件')
   assert.equal(detectAffectSignal('我没有生你的气'), null, '否定句不是抱怨')
   const hit = detectAffectSignal('你刚才那样说让我失望')
-  assert.equal(hit?.type, 'complaint', '明确指向心灵的失望要认')
+  assert.equal(hit?.type, 'complaint', '明确指向灵伴的失望要认')
 })
 
 await test('两次合法更新串行累加，不会互相覆盖', () => {

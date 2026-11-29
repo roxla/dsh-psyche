@@ -24,8 +24,8 @@ if(process.argv[2]==='child') {
  const now=Date.parse('2026-11-14T04:00:00Z'),ownerId='multi-process-fixture',{epoch}=await core.groupSchedule({kind:'start',ownerId,now})
  const policies=[],batches=[],rooms=[]
  for(let i=0;i<9;i++) {
-  const p=roomPolicy({externalRoomId:String(41001+i),names:['心灵'],reply:{enabled:true},silence:{timezone:'UTC'}});policies.push(p)
-  const r=await core.ingestGroupMessage({externalRoomId:p.externalRoomId,stableUserId:'31001',selfId:'39999',messageId:'m'+i,text:'心灵，跨进程领取',parts:[{type:'text',text:'心灵，跨进程领取'}],policy:p,captureMode:p.captureMode,schedulingReady:true,at:new Date(now).toISOString()});rooms.push(r.roomId)
+  const p=roomPolicy({externalRoomId:String(41001+i),names:['灵伴'],reply:{enabled:true},silence:{timezone:'UTC'}});policies.push(p)
+  const r=await core.ingestGroupMessage({externalRoomId:p.externalRoomId,stableUserId:'31001',selfId:'39999',messageId:'m'+i,text:'灵伴，跨进程领取',parts:[{type:'text',text:'灵伴，跨进程领取'}],policy:p,captureMode:p.captureMode,schedulingReady:true,at:new Date(now).toISOString()});rooms.push(r.roomId)
   batches.push((await core.groupSchedule({kind:'seal',ownerId,epoch,now:now+2000,roomId:r.roomId,policy:p,accountKey:groupHash('39999'),transportId:'qq-onebot',provider:'fixed',model:'m'})).batchId)
  }
  async function race(payloads){

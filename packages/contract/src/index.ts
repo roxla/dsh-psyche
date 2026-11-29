@@ -1,5 +1,5 @@
 /**
- * dsh-psyche-contract —— 心灵套装唯一的公共契约包。
+ * dsh-psyche-contract —— 灵伴套装唯一的公共契约包。
  *
  * 硬边界（P1-1 起长期有效）：
  * - 零运行时依赖：不 import `@deepseek-ai/*`、不 import `node:fs` / `node:sqlite`；

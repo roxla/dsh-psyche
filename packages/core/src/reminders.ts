@@ -375,6 +375,7 @@ export type ReminderSkipReason =
   | 'missing-contact'
   | 'missing-stable-id'
   | 'bridge-unavailable'
+  | 'access-revoked'
 
 export type ReminderEnqueueOutcome =
   | { kind: 'queued'; outboxId: string }
@@ -616,6 +617,7 @@ function isEnqueueOutcome(value: unknown): value is ReminderEnqueueOutcome {  if
     const reason = (value as { reason?: unknown }).reason
     return reason === 'desktop-channel' || reason === 'missing-contact'
       || reason === 'missing-stable-id' || reason === 'bridge-unavailable'
+      || reason === 'access-revoked'
   }
   return false
 }

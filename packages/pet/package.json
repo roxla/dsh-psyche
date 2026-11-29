@@ -3,7 +3,7 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
-  "description": "心灵桌宠通道：只显示 Core 的投影状态（心情/关系/阶段），不拥有记忆。P1-1 骨架。",
+  "description": "灵伴桌宠通道：只显示 Core 的投影状态（心情/关系/阶段），不拥有记忆。P1-1 骨架。",
   "license": "MIT",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

@@ -22,6 +22,7 @@ import { migrate, openDatabase } from '../packages/core/dist/adapter.js'
 import { resumeDigestOnStartup } from '../dist/lib/digest-resume.js'
 import {
   DIGEST_LEASE_MS,
+  DIGEST_RANGE_VERSION,
   claimDigestJob,
   completeDigestJob,
   enqueueDigestJob,
@@ -31,6 +32,7 @@ import {
   resumeDigestBacklog,
   successfulWatermark,
 } from '../packages/core/dist/index.js'
+import { assignPendingConsumptionWindows } from './digest-fixture.ts'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 
@@ -103,15 +105,15 @@ function nextRangeJob(bindingId: string): { jobId: string; fromSeq: number; toSe
 
 function seedTurns(sessionRef: string, fromTurn: number, count: number, tag: string): void {
   for (let i = fromTurn; i < fromTurn + count; i += 1) {
-    const turnId = `turn-${i}`
+    const turnId = `turn@${i}`
     db.run(
-      `INSERT INTO sources (source_id, persona_id, platform, channel, session_ref, origin, kind, text, captured_at, created_at, turn_id)
-       VALUES (?, 'main', 'dsh-session', 'desktop', ?, 'user', 'message', ?, ?, ?, ?)`,
+      `INSERT INTO sources (source_id, persona_id, platform, channel, session_ref, origin, kind, text, metadata, captured_at, created_at, turn_id)
+       VALUES (?, 'main', 'desktop', 'desktop', ?, 'user', 'message', ?, '{"dsh":{"timeSource":"event"}}', ?, ?, ?)`,
       [`src_${tag}${i}u`, sessionRef, `第 ${i} 轮说的话`, iso(T0), iso(T0), turnId],
     )
     db.run(
-      `INSERT INTO sources (source_id, persona_id, platform, channel, session_ref, origin, kind, text, captured_at, created_at, turn_id)
-       VALUES (?, 'main', 'dsh-session', 'desktop', ?, 'self', 'message', ?, ?, ?, ?)`,
+      `INSERT INTO sources (source_id, persona_id, platform, channel, session_ref, origin, kind, text, metadata, captured_at, created_at, turn_id)
+       VALUES (?, 'main', 'desktop', 'desktop', ?, 'self', 'message', ?, '{"dsh":{"timeSource":"event"}}', ?, ?, ?)`,
       [`src_${tag}${i}a`, sessionRef, `第 ${i} 轮的回复`, iso(T0), iso(T0), turnId],
     )
   }
@@ -161,6 +163,8 @@ function isolate(bindingId: string, now: Date): void {
 
 /** 隔离后领取，并确认拿到的确实是被测绑定的任务。 */
 function claimScoped(bindingId: string, now: Date): { jobId?: string; attempts?: number; bindingId?: string } | null {
+  // 第 87/8 轮方案 B：直接入队的夹具没有经过封存，补上消费序号区间才能推进水位。
+  assignPendingConsumptionWindows(db)
   isolate(bindingId, now)
   const claimed = claimDigestJob({ db, now })
   if (claimed !== null) {
@@ -344,8 +348,12 @@ try {
     assert.equal(next?.fromSeq, 9)
     assert.equal(next?.toSeq, 24)
     // 再规划一次不应新增（幂等）。
-    const planned = planDigestJob({ db, bindingId: L3B, sessionRef: L3S, now: at(LEASE + 4000) })
-    assert.equal(planned.status, 'below-threshold', '手上已有在途任务时不再开新的')
+    const planned = planDigestJob({ db, bindingId: L3B, sessionRef: L3S, personaId: 'main', platform: 'desktop', now: at(LEASE + 4000) })
+    assert.equal(
+      planned.status,
+      'blocked-by-uncommitted-range',
+      '手上已有在途任务时不再开新的（在途区间占着消费序号，规划如实报阻塞）',
+    )
     assert.equal(countRangeJobs(L3B), 2)
   })
 
@@ -443,9 +451,15 @@ try {
     assert.equal(countRangeJobs(L8A), 1, '没有新任务')
 
     // b) 已解绑
-    db.run(`UPDATE project_session_bindings SET unbound_at = ? WHERE binding_id = ?`, [iso(at(500)), L8B])
+    // C1：领取现在也核绑定有效性——必须先「活动时领取」，再解绑，才能验证
+    // 「完成时不得续排」。解绑之后再领应当直接拿不到任务。
+    // 注意：上面的 isolate(L8A) 会把其余绑定一并解绑，这里先把 L8B 恢复到活动。
+    db.run(`UPDATE project_session_bindings SET unbound_at = NULL WHERE binding_id = ?`, [L8B])
     enqueueDigestJob({ db, bindingId: L8B, fromSeq: 1, toSeq: 8, now: T0 })
     const b = claimScoped(L8B, T0)
+    assert.notEqual(b, null, '活动绑定下的任务应可领取')
+    db.run(`UPDATE project_session_bindings SET unbound_at = ? WHERE binding_id = ?`, [iso(at(500)), L8B])
+    assert.equal(claimScoped(L8B, at(600)), null, '解绑后不得再领取任务')
     const doneB = completeDigestJob({
       db,
       jobId: String(b?.jobId ?? ''),
@@ -455,13 +469,17 @@ try {
       now: at(1000),
       autoEnabled: true,
     })
+    assert.equal(doneB.status, 'completed', '解绑前已领取的任务仍应能提交')
     assert.equal(doneB.replan, 'skipped-inactive', '解绑后不该续排')
     assert.equal(countRangeJobs(L8B), 1)
 
-    // c) 项目归档
-    db.run(`UPDATE projects SET status = 'archived' WHERE project_id = 'proj_l8c'`)
+    // c) 项目归档（同样：先恢复活动并领取，再归档）
+    db.run(`UPDATE project_session_bindings SET unbound_at = NULL WHERE binding_id = ?`, [L8C])
     enqueueDigestJob({ db, bindingId: L8C, fromSeq: 1, toSeq: 8, now: T0 })
     const c = claimScoped(L8C, T0)
+    assert.notEqual(c, null, '归档前的任务应可领取')
+    db.run(`UPDATE projects SET status = 'archived' WHERE project_id = 'proj_l8c'`)
+    assert.equal(claimScoped(L8C, at(600)), null, '项目归档后不得再领取任务')
     const doneC = completeDigestJob({
       db,
       jobId: String(c?.jobId ?? ''),
@@ -482,7 +500,7 @@ try {
   await test('L9 manual 任务混入时，自动领取、规划与水位都不受影响', () => {
     db.run(
       `INSERT INTO digest_jobs (job_id, binding_id, from_seq, to_seq, algorithm_version, status, attempts, mode, created_at, updated_at)
-       VALUES ('djob_manual_1', ?, 1, 4, 'digest-v1', 'pending', 0, 'manual', ?, ?)`,
+       VALUES ('djob_manual_1', ?, 1, 4, '${DIGEST_RANGE_VERSION}', 'pending', 0, 'manual', ?, ?)`,
       [L9B, iso(T0), iso(T0)],
     )
     const claimed = claimScoped(L9B, T0)
@@ -494,7 +512,7 @@ try {
     assert.equal(manualAfterClaim?.status, 'pending', 'manual 任务不会被自动领取改动状态')
     assert.equal(manualAfterClaim?.attempts, 0, 'manual 任务的 attempts 也不该被改')
 
-    const planned = planDigestJob({ db, bindingId: L9B, sessionRef: 'sess-l9', now: T0 })
+    const planned = planDigestJob({ db, bindingId: L9B, sessionRef: 'sess-l9', personaId: 'main', platform: 'desktop', now: T0 })
     assert.equal(planned.status, 'ready', '有 16 轮素材，应规划出自动任务')
     assert.equal(planned.job?.toSeq, 16)
     const auto = nextRangeJob(L9B)
@@ -585,15 +603,16 @@ try {
            committed_to_seq, bound_at
          ) VALUES ('bind_l10', 'proj_l10', 'main', 'desktop', 'sess-l10', 'gen-1', 0, ?)`, [iso(T0)])
       for (let i = 1; i <= 24; i += 1) {
-        const turnId = `turn-l10-${i}`
-        s(`INSERT INTO sources (source_id, persona_id, platform, channel, session_ref, origin, kind, text, captured_at, created_at, turn_id)
-           VALUES (?, 'main', 'dsh-session', 'desktop', 'sess-l10', 'user', 'message', ?, ?, ?, ?)`,
+        const turnId = `turn@${i}`
+        s(`INSERT INTO sources (source_id, persona_id, platform, channel, session_ref, origin, kind, text, metadata, captured_at, created_at, turn_id)
+           VALUES (?, 'main', 'desktop', 'desktop', 'sess-l10', 'user', 'message', ?, '{"dsh":{"timeSource":"event"}}', ?, ?, ?)`,
           [`src_l10${i}u`, `第 ${i} 轮说的话`, iso(T0), iso(T0), turnId])
-        s(`INSERT INTO sources (source_id, persona_id, platform, channel, session_ref, origin, kind, text, captured_at, created_at, turn_id)
-           VALUES (?, 'main', 'dsh-session', 'desktop', 'sess-l10', 'self', 'message', ?, ?, ?, ?)`,
+        s(`INSERT INTO sources (source_id, persona_id, platform, channel, session_ref, origin, kind, text, metadata, captured_at, created_at, turn_id)
+           VALUES (?, 'main', 'desktop', 'desktop', 'sess-l10', 'self', 'message', ?, '{"dsh":{"timeSource":"event"}}', ?, ?, ?)`,
           [`src_l10${i}a`, `第 ${i} 轮的回复`, iso(T0), iso(T0), turnId])
       }
       enqueueDigestJob({ db: first.db, bindingId: 'bind_l10', fromSeq: 1, toSeq: 8, now: T0 })
+      assignPendingConsumptionWindows(first.db)
       const claimed = claimDigestJob({ db: first.db, now: T0 })
       assert.equal(claimed?.bindingId, 'bind_l10', '应领到 L10 的任务')
 
@@ -645,7 +664,12 @@ try {
       assert.equal(Number(total?.n ?? 0), 2, '库里只有原始一条 + 补出的一条')
       third.db.close?.()
     } finally {
-      rmSync(startupDir, { recursive: true, force: true })
+      // Windows 上临时库句柄偶尔还没释放完，清理失败不该算测试失败。
+      try {
+        rmSync(startupDir, { recursive: true, force: true })
+      } catch {
+        /* ignore */
+      }
     }
   })
 

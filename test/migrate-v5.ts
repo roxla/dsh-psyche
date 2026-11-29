@@ -184,7 +184,7 @@ const opened = await openDatabase({ file, driverPreference: 'auto', logger: log 
 const db = opened.db
 const after = snapshot(db)
 
-eq('V5-02 迁移后 user_version=42', after.userVersion, 42)
+eq('V5-02 迁移后 user_version=48', after.userVersion, 48)
 eq('V5-04 Artifact 数量不变', after.artifacts, before.artifacts)
 eq('V5-04 revision 数量不变', after.revisions, before.revisions)
 eq(
@@ -234,7 +234,7 @@ ok('V5-09 restricted 历史不被普通检索返回', !restrictedHits.some((hit)
 // V5-11：重复 migrate 不重复执行
 const migrationsBefore = db.get(`SELECT count(*) AS n FROM schema_migrations`).n
 const reopened = await openDatabase({ file, driverPreference: 'auto', logger: log })
-eq('V5-11 重复启动版本不变', Number(reopened.db.pragma('user_version') ?? 0), 42)
+eq('V5-11 重复启动版本不变', Number(reopened.db.pragma('user_version') ?? 0), 48)
 eq('V5-11 schema_migrations 不重复', reopened.db.get(`SELECT count(*) AS n FROM schema_migrations`).n, migrationsBefore)
 reopened.db.close()
 

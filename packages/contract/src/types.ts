@@ -20,6 +20,11 @@ export interface SourceRefsInput {
 export interface CaptureInput extends SourceRefsInput {
   at?: string
   session_ref?: string
+  /**
+   * 这条采集属于哪个人格（P0-C / C1）：摘要规划的归属判定只认这个值，
+   * 不允许下游拿「当前人格」或按 session 前缀推测顶替。缺省视为未知，规划侧失败关闭。
+   */
+  personaId?: string
   roomId?: string | null
   room_id?: string | null
   externalRoomId?: string | null

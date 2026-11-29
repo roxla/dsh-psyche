@@ -1,6 +1,7 @@
 // D-2: actual Host message/turn/flush correlation. This does not implement an agent loop.
 import {createGroupProofAuthority,groupProofData,groupCanonical,groupHash,type Core,type GroupProofData} from 'dsh-psyche-core'
 import type {GroupInputBoundary} from './group-input-boundary.js'
+import type {QqSessionIdentity} from './qq-session-origin.js'
 import {messageText} from './qq-bridge.js'
 type Snapshot=ReturnType<Core['readGroupBatch']>
 interface Agent {
@@ -28,11 +29,73 @@ interface GroupHostDeps {
   bound(sessionId:string,roomId:string):boolean
   send(snapshot:Snapshot,text:string,active:()=>boolean):Promise<{outcome:'sent'|'failed'|'unknown'|'cancelled';platformMessageId?:string;reason?:string}>
   cwd?:string
+  /**
+   * BL-04 / BL-07-C：创建群模拟会话前登记来历（会话 id + **实际身份**）。
+   * 返回 false 表示登记失败 → 拒绝创建。
+   * 未提供时保持旧行为（仅用于不接 QQ 黑名单的场景与既有测试）。
+   */
+  rememberSession?:(sessionId:string,identity:QqSessionIdentity)=>boolean
   warn(code:string):void
   timeoutMs?:number
   now?:()=>number
   recoveryPolicy?(snapshot:Snapshot):unknown
 }
+/**
+ * 本批群消息的**触发成员实际身份**。第 139 轮：身份只认数据库里的实际值——
+ * 成员号取自 contacts，群号取自 rooms.external_room_id（不是会话 id 去掉前缀）。
+ * 只认 room_batch_members 里 is_trigger=1 的那一条，顺序按 room_seq，与 announce
+ * 是同一个口径，不允许两处各查一套。
+ */
+export function groupTriggerSenderIdentity(core: Core, batchId: string): QqSessionIdentity | null {
+  const row = core.db.get<{ stable_user_id: string; external_room_id: string | null }>(
+    `SELECT c.stable_user_id, r.external_room_id FROM room_batch_members m JOIN sources s ON s.source_id=m.source_id JOIN contacts c ON c.contact_id=s.sender_contact_id LEFT JOIN rooms r ON r.room_id=m.room_id WHERE m.batch_id=? AND m.is_trigger=1 ORDER BY m.room_seq LIMIT 1`,
+    [batchId],
+  )
+  const userId = typeof row?.stable_user_id === 'string' ? row.stable_user_id : ''
+  if (userId.length === 0) return null
+  // 群号查不到就返回 null 群号：登记侧会拒绝，不拿会话名补。
+  const groupId = typeof row?.external_room_id === 'string' && row.external_room_id.length > 0 ? row.external_room_id : null
+  return { kind: 'group', userId, groupId }
+}
+
+/**
+ * BL-04（GPT 第 129/8 轮）：群会话必须先登记来历再创建；登记失败直接拒绝创建，
+ * 不接受「允许创建但登记不上」的降级——那等于留一个未登记的写入窗口。
+ * 抽成纯函数只为可测：它必须是 agents.resume/create 之前的唯一前置。
+ *
+ * BL-07-C：成员稳定号也必须是登记的一部分。拿不到成员号时同样拒绝创建——
+ * 没有成员号的登记行在撤权时无法复核，等于把「不可验证」写成「已登记」。
+ */
+export function ensureGroupSessionOrigin(
+  sessionId: string,
+  identity: QqSessionIdentity | null,
+  remember?: (sessionId: string, identity: QqSessionIdentity) => boolean,
+): void {
+  if (!remember) return
+  if (identity === null || identity.userId.length === 0) throw new Error('GROUP_SESSION_ORIGIN_UNREGISTERED')
+  if (!remember(sessionId, identity)) throw new Error('GROUP_SESSION_ORIGIN_UNREGISTERED')
+}
+
+/**
+ * BL-04：把「登记 → resume → create」这一段抽成可注入的函数，只为能证明
+ * 「登记失败时 resume / create 的调用次数都是零」。它必须是唯一入口，
+ * 不允许别处再直接调 agents.resume / agents.create 建群会话。
+ */
+export async function provisionGroupSession<T extends { dispose?: unknown }>(options: {
+  sessionId: string
+  identity?: QqSessionIdentity | null
+  remember?: (sessionId: string, identity: QqSessionIdentity) => boolean
+  resume: () => Promise<T>
+  create: () => Promise<T>
+}): Promise<T> {
+  ensureGroupSessionOrigin(options.sessionId, options.identity ?? null, options.remember)
+  try {
+    return await options.resume()
+  } catch {
+    return await options.create()
+  }
+}
+
 export class GroupHostTurns {
   readonly core:Core
   readonly host:Host
@@ -134,9 +197,13 @@ export class GroupHostTurns {
     if(existing)return existing
     if(this.host.agents.get(id))return undefined
     const pending=(async()=>{
-      let owned
-      try{owned=await this.host.agents.resume({resumeSessionId:id,agentOptions:{provider:snapshot.batch.provider,model:snapshot.batch.model}})}
-      catch{owned=await this.host.agents.create({sessionId:id,agentOptions:{provider:snapshot.batch.provider,model:snapshot.batch.model},...(this.deps.cwd?{meta:{cwd:this.deps.cwd}}:{})})}
+      const owned=await provisionGroupSession({
+        sessionId:id,
+        identity:groupTriggerSenderIdentity(this.core,snapshot.batch.batch_id),
+        remember:this.deps.rememberSession,
+        resume:()=>this.host.agents.resume({resumeSessionId:id,agentOptions:{provider:snapshot.batch.provider,model:snapshot.batch.model}}),
+        create:()=>this.host.agents.create({sessionId:id,agentOptions:{provider:snapshot.batch.provider,model:snapshot.batch.model},...(this.deps.cwd?{meta:{cwd:this.deps.cwd}}:{})}),
+      })
       if(typeof owned.dispose!=='function')throw new Error('GROUP_AGENT_OWNER_UNAVAILABLE')
       if(this.#closed||!live()){await owned.dispose();return undefined}
       this.#owned.set(id,owned);return owned

@@ -17,6 +17,7 @@
 import { nowIso } from './adapter.js'
 import type { Db } from './adapter.js'
 import { CODE, PsycheError } from './errors.js'
+import { DIGEST_RANGE_VERSION, settleDigestJobSuccess } from './session-digest.js'
 
 const PERSONA_ID = 'main'
 /** 通用进度（不属于任何具名分支）用预留的空串分支键，避免 NULL 唯一性语义产生多行。 */
@@ -88,6 +89,21 @@ export interface SaveCheckpointInput {
   algorithmVersion: string
   /** 摘要正文与它自己引用的 Source 清单。 */
   digest: { bodyJson: string; sourceIds?: readonly string[] }
+  /**
+   * 租约令牌：`digest_jobs.attempts` 的值。
+   *
+   * 只有「摘要管线自己的 range 任务」（`algorithm_version === DIGEST_RANGE_VERSION`）需要，
+   * 而且必须与库里一致——第 90/8 轮第 2 条要求这条路径与 `completeDigestJob()` 等价，
+   * 其中就包括「谁领的就由谁来交」。交接自己的任务不带它。
+   */
+  attempts?: number
+  /**
+   * 结算时刻（默认取真实时钟）。
+   *
+   * 摘要完成路径要与 `completeDigestJob()` 用同一个时钟：夹具里按 T2 领到的任务，
+   * 若拿真实时钟去核租约，必然被判成 lease-lost。生产路径不传。
+   */
+  now?: Date
   revision: CheckpointRevisionInput
   references?: readonly CheckpointReferenceInput[]
   /**
@@ -106,7 +122,10 @@ export interface SaveCheckpointResult {
   digestId: string | null
   checkpointId: string
   revision: number
+  /** 历史摘要水位（v46 起冻结只读，仅供审计对照）。 */
   committedToSeq: number
+  /** 项目交接自己的进度（handoff_seq）。 */
+  handoffSeq: number
 }
 
 export interface CheckpointView {
@@ -390,13 +409,56 @@ function replayResult(db: Db, jobId: string): { digestId: string; checkpointId: 
   )
 }
 
-/** 当前已核实的连续水位：只认 binding 上那个值，不由 MAX(to_seq) 推。 */
-function committedToSeqOf(db: Db, bindingId: string): number {
+/**
+ * 当前已核实的交接进度：只认 binding 上的 handoff_seq，不由 MAX(to_seq) 推。
+ *
+ * 第 89/8 轮裁定（Schema v46 方案 A）：committed_to_seq 冻结为只读历史水位，
+ * 交接进度搬到自己这一列，两边不再共用同一格。
+ */
+function handoffSeqOf(db: Db, bindingId: string): number {
+  const row = db.get<{ handoffSeq: number }>(
+    'SELECT handoff_seq AS handoffSeq FROM project_session_bindings WHERE binding_id = ?',
+    [bindingId],
+  )
+  return row ? Number(row.handoffSeq) : 0
+}
+
+/** 读冻结的历史摘要水位（v46 起只读，仅供审计对照）。 */
+function legacyCommittedOf(db: Db, bindingId: string): number {
   const row = db.get<{ committedToSeq: number }>(
     'SELECT committed_to_seq AS committedToSeq FROM project_session_bindings WHERE binding_id = ?',
     [bindingId],
   )
   return row ? Number(row.committedToSeq) : 0
+}
+
+/**
+ * 交接进度的唯一推进方式：从当前进度出发，反复找「开头接得上、且有可重放修订作证据」的区间。
+ *
+ * 不推进的情况就是「证据不足」：没有任何修订覆盖 [progress+1, …]，或者覆盖它的区间开头是空的。
+ * 所以这里既不会跳过没覆盖的内容，也不会因为先存了后半段就永久卡死——后半段一旦被前面的
+ * 区间接上，下一轮循环就能把它一起吃掉。
+ */
+function advanceHandoffSeq(db: Db, bindingId: string): number {
+  let current = handoffSeqOf(db, bindingId)
+  const started = current
+  for (let guard = 0; guard < 512; guard += 1) {
+    const next = db.get<{ toSeq: number }>(
+      'SELECT MAX(j.to_seq) AS toSeq ' +
+        'FROM checkpoint_revisions r ' +
+        'JOIN session_digests d ON d.digest_id = r.origin_digest_id ' +
+        'JOIN digest_jobs j ON j.job_id = d.job_id ' +
+        "WHERE j.binding_id = ? AND j.mode = 'range' AND j.from_seq <= ? AND j.to_seq > ?",
+      [bindingId, current + 1, current],
+    )
+    const toSeq = next ? Number(next.toSeq) : 0
+    if (!Number.isFinite(toSeq) || toSeq <= current) break
+    current = toSeq
+  }
+  if (current !== started) {
+    db.run('UPDATE project_session_bindings SET handoff_seq = ? WHERE binding_id = ?', [current, bindingId])
+  }
+  return current
 }
 
 /**
@@ -475,7 +537,7 @@ export function saveCheckpoint(db: Db, input: SaveCheckpointInput): SaveCheckpoi
 
     // 重放：已成功或已判定无变化的任务不再写库。
     if (existingJob && (existingJob.status === 'succeeded' || existingJob.status === 'no_change')) {
-      const committed = committedToSeqOf(db, input.bindingId)
+      const committed = handoffSeqOf(db, input.bindingId)
       if (existingJob.status === 'no_change') {
         const checkpoint = db.get<{ checkpointId: string; headRevision: number }>(
           'SELECT checkpoint_id AS checkpointId, head_revision AS headRevision FROM project_checkpoints ' +
@@ -490,7 +552,8 @@ export function saveCheckpoint(db: Db, input: SaveCheckpointInput): SaveCheckpoi
           digestId: null,
           checkpointId: checkpoint ? checkpoint.checkpointId : '',
           revision: checkpoint ? Number(checkpoint.headRevision) : 0,
-          committedToSeq: committed,
+          committedToSeq: legacyCommittedOf(db, input.bindingId),
+          handoffSeq: committed,
         }
       }
       const prior = replayResult(db, existingJob.jobId)
@@ -506,13 +569,20 @@ export function saveCheckpoint(db: Db, input: SaveCheckpointInput): SaveCheckpoi
         digestId: prior.digestId,
         checkpointId: prior.checkpointId,
         revision: Number(prior.revision),
-        committedToSeq: committed,
+        committedToSeq: legacyCommittedOf(db, input.bindingId),
+        handoffSeq: committed,
       }
     }
 
     const at = clock({ personaId: PERSONA_ID })
     let jobId: string
-    if (existingJob) {
+    // 摘要管线自己的任务在交接这条路径上**不是自己的**：它已经被 `claimDigestJob()` 领走，
+    // 租约令牌（attempts）就是那次领取的值。这里若照着「同一逻辑任务重试」再 +1，
+    // 交出去的令牌必然与库里对不上，结算会被判 lease-lost（第 90/8 轮第 2 条）。
+    const handoffOwnsJob = mode === 'range' && algorithmVersion === DIGEST_RANGE_VERSION
+    if (existingJob && handoffOwnsJob) {
+      jobId = existingJob.jobId
+    } else if (existingJob) {
       // 同一逻辑任务重试：复用 job_id，只递增尝试次数。
       jobId = existingJob.jobId
       db.run(
@@ -615,14 +685,49 @@ export function saveCheckpoint(db: Db, input: SaveCheckpointInput): SaveCheckpoi
 
     // 只有 range 任务、且区间刚好接在已核实水位后面，才算「连续覆盖」。
     // 手动保存一律不动水位：它没有可重放的区间，推进一格等于宣称处理了一条从未被覆盖的事实。
-    const committed = committedToSeqOf(db, input.bindingId)
-    let nextCommitted = committed
-    if (mode === 'range' && fromSeq <= committed + 1 && toSeq > committed) {
-      nextCommitted = toSeq
-      db.run('UPDATE project_session_bindings SET committed_to_seq = ? WHERE binding_id = ?', [nextCommitted, input.bindingId])
+    if (mode === 'range') {
+      advanceHandoffSeq(db, input.bindingId)
     }
 
-    db.run("UPDATE digest_jobs SET status = 'succeeded', finished_at = ?, updated_at = ? WHERE job_id = ?", [at, at, jobId])
+    // 第 89/8 轮第 2 条：这里的 range 任务有两种来源，必须分开对待。
+    //
+    // - 摘要管线自己的任务（algorithm_version === DIGEST_RANGE_VERSION）：这条路径等于替
+    //   completeDigestJob() 完成它，所以必须先自证等价前置条件——任务在运行中、租约没过期、
+    //   封存素材重新校验通过；只在这之后才允许标记成功并推进摘要消费水位。
+    // - 项目交接自己的任务（别的算法版本）：它只更新交接进度 handoff_seq，不碰摘要水位。
+    //   「交接保存成功了」不是推进摘要水位的资格。
+    // `algorithmVersion` 在上面的入口校验里已经归一化过，这里直接复用同一个值。
+    const digestOwnedJob = mode === 'range' && algorithmVersion === DIGEST_RANGE_VERSION
+    if (digestOwnedJob) {
+      // 摘要管线自己的任务：这条路径等于替 `completeDigestJob()` 完成它，
+      // 所以直接走同一个内核——租约令牌一致、版本一致、封存校验通过、
+      // 「标成功」与「推进连续前缀」在同一个事务里。
+      //
+      // 第 90/8 轮第 2 条：不接受两套并行的完成逻辑。这里若自己做判定，
+      // 迟早会和内核分化（本轮之前它就没有校验 attempts）。
+      if (input.attempts === undefined) {
+        throw new PsycheError(CODE.validation, '结束摘要任务时必须给出租约令牌 attempts', { jobId })
+      }
+      // 两个模块的 `Db` 只在「参数数组的类型标注」上不同，运行时是同一个对象。
+      const settlement = settleDigestJobSuccess({
+        db: db as unknown as Parameters<typeof settleDigestJobSuccess>[0]['db'],
+        jobId,
+        attempts: input.attempts,
+        now: input.now ?? new Date(at),
+      })
+      if (settlement.status !== 'settled') {
+        throw new PsycheError(CODE.state, `摘要任务未通过完成校验（${String(settlement.status)}），不能在这里标成功`, {
+          jobId,
+          reason: settlement.status,
+        })
+      }
+    } else {
+      // 项目交接自己的任务：只收口它自己，不碰摘要消费水位。
+      db.run(
+        "UPDATE digest_jobs SET status = 'succeeded', finished_at = ?, updated_at = ? WHERE job_id = ?",
+        [at, at, jobId],
+      )
+    }
 
     return {
       saved: true,
@@ -632,7 +737,8 @@ export function saveCheckpoint(db: Db, input: SaveCheckpointInput): SaveCheckpoi
       digestId,
       checkpointId,
       revision,
-      committedToSeq: nextCommitted,
+      committedToSeq: legacyCommittedOf(db, input.bindingId),
+      handoffSeq: handoffSeqOf(db, input.bindingId),
     }
   })
 }

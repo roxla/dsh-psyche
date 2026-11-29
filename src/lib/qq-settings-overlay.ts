@@ -59,6 +59,18 @@ export type QqReplyRule =
 
 export type QqReplySchedules = Record<string, QqReplyRule>
 
+/**
+ * 黑名单（QQ-UI-2e）。
+ *
+ * 与白名单分开存，不共享数组：白名单是「只允许这些」，黑名单是「这些不许」，
+ * 合成一份就无法表达「同时出现」这种冲突状态。判定顺序在桥接里写死：
+ * 黑名单先判 → 白名单为空仍全拒 → 白名单命中才允许。
+ */
+export interface QqBlockedValue {
+  private: string[]
+  groups: string[]
+}
+
 export interface QqEffective<T> {
   value: T
   source: QqOverlaySource
@@ -76,6 +88,17 @@ export interface QqOverlaySnapshot {
   modelSource: QqOverlaySource
   /** 非空表示这些对象不继承「随时可回复」，而是按各自规则判定。 */
   replySchedules: QqReplySchedules
+  /** 黑名单：命中即拒绝，与白名单独立存储。 */
+  blocked: QqBlockedValue
+  /** 曾因黑名单被撤权、尚未被显式重新授权的对象（BL-08）。 */
+  revoked: QqBlockedValue
+  /**
+   * 每对象的采集时间下界（键 `private:<QQ号>` / `group:<群号>`，值 ISO 时间）。
+   * 只在下界之后发生的事件才可能在重新授权后被补采。空对象表示没有下界。
+   */
+  captureNotBefore: Record<string, string>
+  /** 每对象的每小时回复上限；缺省键 = 继承宿主配置里的 `qq.contacts.maxPerHour`。 */
+  contactLimits: Record<string, number>
 }
 
 /** 覆盖文件读不出来 / 结构不对。写操作遇到它必须拒绝，不能「覆盖掉再重建」。 */
@@ -116,6 +139,20 @@ interface RawOverlay {
   access?: QqAccessValue
   modelSelection?: QqModelValue
   replySchedules?: QqReplySchedules
+  blocked?: QqBlockedValue
+  revoked?: QqBlockedValue
+  /**
+   * 每对象的「采集时间下界」（ISO 时间戳，键形如 `private:695115698`）。
+   * 重新授权时写入；早于或等于该下界的事件视为拒绝期间的消息，补采一律跳过。
+   */
+  captureNotBefore?: Record<string, string>
+  /**
+   * 每对象的「每小时回复上限」（键形如 `private:10001` / `group:10002`）。
+   *
+   * 只覆盖既有 `qq.contacts.maxPerHour` 的「按对象」这一层：缺省 = 继承配置里的值，
+   * 显式写入的数 = 该对象的独立上限。分钟/每日额度不在这个键里（留 UI-4）。
+   */
+  contactLimits?: Record<string, number>
 }
 
 export interface QqSettingsOverlayOptions {
@@ -177,8 +214,63 @@ export function normalizeQqAccess(input: unknown): QqAccessValue {
   return { owner, extra, groups }
 }
 
-/** 规范化模型选择。provider / model 都必填，effort 可空（= 用模型默认）。 */
-export function normalizeQqModelSelection(input: unknown): QqModelValue {
+/** 把新拉黑的对象并入「待重新授权」集合；已经在里面的保持不动。 */
+function accumulateRevoked(current: QqBlockedValue | undefined, blocked: QqBlockedValue): QqBlockedValue {
+  const base = current ?? { private: [], groups: [] }
+  const merge = (a: string[], b: string[]): string[] => {
+    const out = [...a]
+    for (const id of b) if (!out.includes(id)) out.push(id)
+    return out
+  }
+  return { private: merge(base.private, blocked.private), groups: merge(base.groups, blocked.groups) }
+}
+
+/**
+ * 显式重新授权：访问组里出现某个「待重新授权」对象时，才把它移出该集合。
+ *
+ * 注意这是唯一出口——解除黑名单、清空黑名单都不会调它。管理员把对象重新写进
+ * 白名单这个动作本身，才是「我确认重新授权」的表达。
+ */
+function releasedRevoked(current: QqBlockedValue | undefined, access: { owner?: string; extra?: string[]; groups?: string[] }): QqBlockedValue {
+  if (current === undefined) return { private: [], groups: [] }
+  const allowedPrivate = new Set<string>(access.extra ?? [])
+  if (access.owner !== undefined && access.owner !== '') allowedPrivate.add(access.owner)
+  const allowedGroups = new Set<string>(access.groups ?? [])
+  return {
+    private: current.private.filter((id) => !allowedPrivate.has(id)),
+    groups: current.groups.filter((id) => !allowedGroups.has(id)),
+  }
+}
+
+/**
+ * 规范化黑名单。
+ *
+ * 校验方向与白名单一致：有一条坏就拒绝整次保存，不静默丢弃——否则用户以为拉黑成功、
+ * 实际那条被吞掉，是最坏的情况。同一数组内重复去重；私聊与群分开（同号不同类）。
+ */
+export function normalizeQqBlocked(input: unknown): QqBlockedValue {
+  const source = isPlainObject(input) ? input : {}
+  const pick = (raw: unknown, label: string): string[] => {
+    const list = Array.isArray(raw) ? raw : []
+    const seen = new Set<string>()
+    const result: string[] = []
+    for (const item of list) {
+      const id = readString(item)
+      if (id === '') continue
+      if (!QQ_ID.test(id)) throw new QqOverlayValidationError(`${label}不合法：${id}`)
+      if (seen.has(id)) continue
+      seen.add(id)
+      result.push(id)
+    }
+    return result
+  }
+  return {
+    private: pick(source.private, '黑名单 QQ 号'),
+    groups: pick(source.groups, '黑名单群号'),
+  }
+}
+
+/** 规范化模型选择。provider / model 都必填，effort 可空（= 用模型默认）。 */export function normalizeQqModelSelection(input: unknown): QqModelValue {
   const source = isPlainObject(input) ? input : {}
   const provider = readString(source.provider)
   const model = readString(source.model)
@@ -219,8 +311,24 @@ export function normalizeReplyTarget(input: unknown): QqReplyTarget {
   return { kind, id }
 }
 
-/** 时区必须被运行时接受；只做「构造一次 Intl」这一种校验，不维护自己的时区表。 */
-function assertTimeZone(timeZone: string): void {
+/** 每对象小时上限的键：与回复时段共用同一套对象键，避免两处各写一套。 */
+export const CONTACT_LIMIT_MIN = 1
+export const CONTACT_LIMIT_MAX = 1000
+
+export function normalizeContactLimits(input: unknown): Record<string, number> {
+  if (!isPlainObject(input)) throw new QqOverlayValidationError('小时上限组必须是对象')
+  const out: Record<string, number> = {}
+  for (const [key, raw] of Object.entries(input)) {
+    if (!REPLY_KEY.test(key)) throw new QqOverlayValidationError(`小时上限的对象键不合法：${key}`)
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < CONTACT_LIMIT_MIN || raw > CONTACT_LIMIT_MAX) {
+      throw new QqOverlayValidationError(`小时上限必须是 ${CONTACT_LIMIT_MIN}–${CONTACT_LIMIT_MAX} 的整数：${key}`)
+    }
+    out[key] = raw
+  }
+  return out
+}
+
+/** 时区必须被运行时接受；只做「构造一次 Intl」这一种校验，不维护自己的时区表。 */function assertTimeZone(timeZone: string): void {
   if (timeZone === '') throw new QqOverlayValidationError('时区不能为空')
   try {
     new Intl.DateTimeFormat('en-GB', { timeZone })
@@ -341,6 +449,41 @@ export class QqSettingsOverlay {
         throw new QqOverlayCorruptError(`replySchedules 组不合法：${errorText(error)}`)
       }
     }
+    if (parsed['blocked'] !== undefined) {
+      try {
+        result.blocked = normalizeQqBlocked(parsed['blocked'])
+      } catch (error) {
+        throw new QqOverlayCorruptError(`blocked 组不合法：${errorText(error)}`)
+      }
+    }
+    if (parsed['revoked'] !== undefined) {
+      try {
+        result.revoked = normalizeQqBlocked(parsed['revoked'])
+      } catch (error) {
+        throw new QqOverlayCorruptError(`revoked 组不合法：${errorText(error)}`)
+      }
+    }
+    if (parsed['contactLimits'] !== undefined) {
+      try {
+        result.contactLimits = normalizeContactLimits(parsed['contactLimits'])
+      } catch (error) {
+        throw new QqOverlayCorruptError(`contactLimits 组不合法：${errorText(error)}`)
+      }
+    }
+    // 第 165 轮：这个键在 read() 里原本没有分支，导致重新授权写的采集下界永远读不回来。
+    if (parsed['captureNotBefore'] !== undefined) {
+      const raw = parsed['captureNotBefore']
+      if (!isPlainObject(raw)) throw new QqOverlayCorruptError('captureNotBefore 组不合法：不是对象')
+      const floors: Record<string, string> = {}
+      for (const [key, value] of Object.entries(raw)) {
+        if (!REPLY_KEY.test(key)) throw new QqOverlayCorruptError(`captureNotBefore 键不合法：${key}`)
+        if (typeof value !== 'string' || Number.isNaN(Date.parse(value))) {
+          throw new QqOverlayCorruptError(`captureNotBefore 时间不合法：${key}`)
+        }
+        floors[key] = value
+      }
+      result.captureNotBefore = floors
+    }
     return result
   }
 
@@ -377,13 +520,93 @@ export class QqSettingsOverlay {
       accessSource: hasAccessOverride ? 'overlay' : 'host',
       modelSource: hasModelOverride ? 'overlay' : 'host',
       replySchedules: raw.replySchedules === undefined ? {} : raw.replySchedules,
+      blocked: raw.blocked === undefined ? { private: [], groups: [] } : raw.blocked,
+      // 第 120/8 轮 BL-08：解除黑名单 **不等于** 恢复授权。
+      // 被撤过权的对象留在这里，直到管理员显式重新授权（把它重新写进白名单）才移除。
+      revoked: raw.revoked === undefined ? { private: [], groups: [] } : raw.revoked,
+      // GPT 第 125/8 轮：每对象采集时间下界。拒绝期间的消息在解除后仍留在宿主持久化
+      // 日志里，回扫时只判「当前允许」会把它们补采进来，所以下界必须随快照一起生效。
+      captureNotBefore: raw.captureNotBefore ?? {},
+      // 每对象小时上限：空对象 = 全部继承宿主配置里的 `qq.contacts.maxPerHour`。
+      contactLimits: raw.contactLimits ?? {},
     }
   }
 
-  /** 保存访问控制组；`expectedRevision` 与服务端不一致时抛冲突。返回新修订号。 */
+  /**
+   * 保存访问控制组；`expectedRevision` 与服务端不一致时抛冲突。返回新修订号。
+   *
+   * **不动 `revoked`**（第 121/8 轮）：普通保存、同值保存、改其他对象都可能顺手提交
+   * 一份包含被撤权对象的名单，那不是「明确重新授权」。清撤销记录只有一个入口
+   * `releaseRevoked()`，由页面上的「重新授权」按钮调用。
+   */
   saveAccess(input: unknown, expectedRevision: number): Promise<number> {
     const value = normalizeQqAccess(input)
     return this.#mutate(expectedRevision, (raw) => ({ ...raw, access: value }), 'access/save')
+  }
+
+  /**
+   * 显式重新授权：把这些对象从「待重新授权」集合里移除。
+   *
+   * 只清撤销记录，不改白名单（对象是否在白名单里由 access 组自己决定）；调用方
+   * 负责拒绝「对象仍在黑名单里」的重新授权。返回新修订号。
+   */
+  releaseRevoked(targets: ReadonlyArray<{ kind: 'private' | 'group'; id: string }>, expectedRevision: number, now: Date = new Date()): Promise<number> {
+    const dropPrivate = new Set(targets.filter((t) => t.kind === 'private').map((t) => t.id))
+    const dropGroups = new Set(targets.filter((t) => t.kind === 'group').map((t) => t.id))
+    const stamp = now.toISOString()
+    return this.#mutate(
+      expectedRevision,
+      (raw) => {
+        const current = raw.revoked ?? { private: [], groups: [] }
+        // GPT 第 125/8 轮：解除黑名单后若只判「当前是否允许」，历史回扫会把拒绝期间
+        // 的消息重新采进来。这里给被重新授权的对象记一个采集时间下界（captureNotBefore），
+        // 补采遇到不晚于下界的事件就拒。记录的是下界而不是区间列表，避免无限增长。
+        const floors: Record<string, string> = { ...(raw.captureNotBefore ?? {}) }
+        for (const target of targets) {
+          if (target.kind === 'private' && !dropPrivate.has(target.id)) continue
+          if (target.kind === 'group' && !dropGroups.has(target.id)) continue
+          floors[`${target.kind}:${target.id}`] = stamp
+        }
+        const next: RawOverlay = {
+          ...raw,
+          revoked: {
+            private: current.private.filter((id) => !dropPrivate.has(id)),
+            groups: current.groups.filter((id) => !dropGroups.has(id)),
+          },
+          captureNotBefore: Object.keys(floors).length > 0 ? floors : undefined,
+        }
+        return next
+      },
+      'access/regrant',
+    )
+  }
+
+  /** 保存黑名单组（整组替换）。返回新修订号。 */
+  saveBlocked(input: unknown, expectedRevision: number): Promise<number> {
+    const value = normalizeQqBlocked(input)
+    return this.#mutate(
+      expectedRevision,
+      (raw) => ({ ...raw, blocked: value, revoked: accumulateRevoked(raw.revoked, value) }),
+      'blocked/save',
+    )
+  }
+
+  /**
+   * 原子移入黑名单：同一次 revision 里既改名单又改黑名单。
+   *
+   * 契约要求（第 118/8 轮）：「从白名单移除 + 加入黑名单」必须一次完成，
+   * 不能靠两次独立保存造成中间态。所以这里不接受「只改一组」，两组一起写。
+   */
+  saveBlockedWithAccess(blockedInput: unknown, accessInput: unknown, expectedRevision: number): Promise<number> {
+    const blocked = normalizeQqBlocked(blockedInput)
+    const access = normalizeQqAccess(accessInput)
+    return this.#mutate(
+      expectedRevision,
+      // 原子移入同样要记撤销：这是「撤权」最正式的一条路径，漏了它
+      // 就会出现「管理员按了拉黑并移出白名单，结果解除后自动恢复」。
+      (raw) => ({ ...raw, blocked, access, revoked: accumulateRevoked(raw.revoked, blocked) }),
+      'blocked/withdraw-from-allow',
+    )
   }
 
   /** 保存默认模型组。返回新修订号。 */
@@ -398,6 +621,8 @@ export class QqSettingsOverlay {
       const next: RawOverlay = { revision: raw.revision }
       if (raw.modelSelection !== undefined) next.modelSelection = raw.modelSelection
       if (raw.replySchedules !== undefined) next.replySchedules = raw.replySchedules
+      if (raw.blocked !== undefined) next.blocked = raw.blocked
+      if (raw.revoked !== undefined) next.revoked = raw.revoked
       return next
     }, 'access/clear')
   }
@@ -407,8 +632,23 @@ export class QqSettingsOverlay {
       const next: RawOverlay = { revision: raw.revision }
       if (raw.access !== undefined) next.access = raw.access
       if (raw.replySchedules !== undefined) next.replySchedules = raw.replySchedules
+      if (raw.blocked !== undefined) next.blocked = raw.blocked
+      if (raw.revoked !== undefined) next.revoked = raw.revoked
       return next
     }, 'model/clear')
+  }
+
+  /** 清空黑名单整组（恢复「没有拉黑任何人」）。 */
+  clearBlocked(expectedRevision: number): Promise<number> {
+    return this.#mutate(expectedRevision, (raw) => {
+      const next: RawOverlay = { revision: raw.revision }
+      if (raw.access !== undefined) next.access = raw.access
+      if (raw.modelSelection !== undefined) next.modelSelection = raw.modelSelection
+      if (raw.replySchedules !== undefined) next.replySchedules = raw.replySchedules
+      // 清空黑名单 ≠ 恢复授权：撤销记录必须留下（BL-08）。
+      if (raw.revoked !== undefined) next.revoked = raw.revoked
+      return next
+    }, 'blocked/clear')
   }
 
   /**
@@ -439,6 +679,35 @@ export class QqSettingsOverlay {
   }
 
   /**
+   * 保存某个对象的每小时上限；`maxPerHour === null` 表示删掉这一条（回到继承）。
+   *
+   * 与 `saveReplyRule` 同一形态：只动一个键、走同一把 CAS 锁，其它对象与其它组原样保留。
+   */
+  saveContactLimit(target: QqReplyTarget, maxPerHour: number | null, expectedRevision: number): Promise<number> {
+    const key = replyTargetKey(normalizeReplyTarget(target))
+    const value =
+      maxPerHour === null
+        ? null
+        : (() => {
+            if (!Number.isSafeInteger(maxPerHour) || maxPerHour < CONTACT_LIMIT_MIN || maxPerHour > CONTACT_LIMIT_MAX) {
+              throw new QqOverlayValidationError(`小时上限必须是 ${CONTACT_LIMIT_MIN}–${CONTACT_LIMIT_MAX} 的整数`)
+            }
+            return maxPerHour
+          })()
+    return this.#mutate(
+      expectedRevision,
+      (raw) => {
+        const limits: Record<string, number> = { ...(raw.contactLimits ?? {}) }
+        if (value === null) delete limits[key]
+        else limits[key] = value
+        const next: RawOverlay = { ...raw, ...(Object.keys(limits).length === 0 ? { contactLimits: undefined } : { contactLimits: limits }) }
+        return next
+      },
+      value === null ? 'contact-limit/clear' : 'contact-limit/save',
+    )
+  }
+
+  /**
    * 串行执行「读 → 校验修订 → 合并 → 原子替换」。
    *
    * 整段放进队列的意义：两个标签页同时保存时，第二个必然读到第一个写完的 revision，
@@ -459,6 +728,10 @@ export class QqSettingsOverlay {
       if (merged.access !== undefined) next.access = merged.access
       if (merged.modelSelection !== undefined) next.modelSelection = merged.modelSelection
       if (merged.replySchedules !== undefined) next.replySchedules = merged.replySchedules
+      if (merged.blocked !== undefined) next.blocked = merged.blocked
+      if (merged.revoked !== undefined) next.revoked = merged.revoked
+      if (merged.contactLimits !== undefined) next.contactLimits = merged.contactLimits
+      if (merged.captureNotBefore !== undefined) next.captureNotBefore = merged.captureNotBefore
       this.#write(next)
       this.#logger?.warn?.(`[psyche][qq-overlay] ${action} 已写入，revision=${next.revision}`)
       return next.revision

@@ -1,5 +1,5 @@
 /**
- * dsh-psyche-core —— 心灵套装的核心插件入口。
+ * dsh-psyche-core —— 灵伴套装的核心插件入口。
  *
  * P1-1 的边界：只保证「能被宿主加载、能声明依赖、内部模块目录就位」。
  * 数据库、工具、注入段、认知闭环都不在这里实现——它们按 P1-3 起的顺序进来。
@@ -13,6 +13,7 @@ import { PSYCHE_CONTRACT_VERSION } from 'dsh-psyche-contract'
 // 只剩 re-export 壳，不允许出现第二套定义。
 export * from './errors.js'
 export * from './ids.js'
+export * from './iso-instant.js'
 
 // D1-2b：schema / adapter / dbcheck 搬进 Core，作为唯一实现。
 // 根包 src/lib/{schema,adapter,dbcheck}.ts 只剩 re-export 壳。

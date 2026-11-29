@@ -86,12 +86,12 @@ function revisionInput(goal: string) {
   }
 }
 
-await test('迁移到 v42，七张新表都在，表数 81', async () => {
+await test('迁移到 v48，七张新表都在，表数 85', async () => {
   const f = await setup()
   try {
     const version = f.db.get<{ user_version: number }>('PRAGMA user_version')
     assert.equal(Number(version?.user_version), SCHEMA_VERSION)
-    assert.equal(SCHEMA_VERSION, 42)
+    assert.equal(SCHEMA_VERSION, 48)
     const tables = f.db.all<{ name: string }>(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'project%' OR name IN ('digest_jobs','session_digests','checkpoint_revisions','checkpoint_references')",
     )
@@ -107,7 +107,7 @@ await test('迁移到 v42，七张新表都在，表数 81', async () => {
     ]) {
       assert.ok(names.includes(expected), `缺少 ${expected}`)
     }
-    assert.equal(EXPECTED_TABLE_COUNT, 81)
+    assert.equal(EXPECTED_TABLE_COUNT, 85)
   } finally {
     f.close()
   }
@@ -116,10 +116,10 @@ await test('迁移到 v42，七张新表都在，表数 81', async () => {
 await test('建项目幂等：同 projectId 第二次返回同一行', async () => {
   const f = await setup()
   try {
-    const first = ensureProject(f.db, { projectId: 'p1', canonicalName: '心灵', workspaceKey: 'ws-a', deps: { now: () => NOW } })
-    const second = ensureProject(f.db, { projectId: 'p1', canonicalName: '心灵改名', workspaceKey: 'ws-a' })
+    const first = ensureProject(f.db, { projectId: 'p1', canonicalName: '灵伴', workspaceKey: 'ws-a', deps: { now: () => NOW } })
+    const second = ensureProject(f.db, { projectId: 'p1', canonicalName: '灵伴改名', workspaceKey: 'ws-a' })
     assert.equal(first.projectId, 'p1')
-    assert.equal(second.canonicalName, '心灵')
+    assert.equal(second.canonicalName, '灵伴')
     assert.equal(countRows(f.db, 'projects'), 1)
   } finally {
     f.close()
@@ -200,7 +200,7 @@ await test('首次保存写 revision 1，第二次写 revision 2', async () => {
     })
     assert.equal(first.saved, true)
     assert.equal(first.revision, 1)
-    assert.equal(first.committedToSeq, 8)
+    assert.equal(first.handoffSeq, 8)
 
     const second = saveCheckpoint(f.db, {
       projectId: 'p1',
@@ -212,7 +212,7 @@ await test('首次保存写 revision 1，第二次写 revision 2', async () => {
       revision: revisionInput('store 读写'),
     })
     assert.equal(second.revision, 2)
-    assert.equal(second.committedToSeq, 16)
+    assert.equal(second.handoffSeq, 16)
     assert.equal(countRows(f.db, 'checkpoint_revisions'), 2)
   } finally {
     f.close()
@@ -395,7 +395,7 @@ await test('证据引用指向不存在的 Source 被外键拒绝', async () => 
   }
 })
 
-await test('committed_to_seq 只按连续覆盖推进，跳区间不推高', async () => {
+await test('handoff_seq 只按连续覆盖推进，跳区间不推高', async () => {
   const f = await setup()
   try {
     ensureProject(f.db, { projectId: 'p1', canonicalName: 'A' })
@@ -419,7 +419,7 @@ await test('committed_to_seq 只按连续覆盖推进，跳区间不推高', asy
       digest: { bodyJson: '{}' },
       revision: revisionInput('带空洞的一段'),
     })
-    assert.equal(hole.committedToSeq, 8)
+    assert.equal(hole.handoffSeq, 8)
   } finally {
     f.close()
   }
@@ -554,6 +554,10 @@ DROP TABLE IF EXISTS checkpoint_references;
 DROP TABLE IF EXISTS checkpoint_revisions;
 DROP TABLE IF EXISTS project_checkpoints;
 DROP TABLE IF EXISTS session_digests;
+DROP TRIGGER IF EXISTS trg_digest_job_inputs_no_update;
+DROP TRIGGER IF EXISTS trg_digest_job_inputs_no_delete;
+DROP TABLE IF EXISTS digest_job_inputs;
+DROP TABLE IF EXISTS digest_turn_seq;
 DROP TABLE IF EXISTS digest_jobs;
 DROP TABLE IF EXISTS project_session_bindings;
 DROP TABLE IF EXISTS projects;
@@ -587,7 +591,9 @@ DROP TABLE IF EXISTS access_epoch_pending;
     }
     // 迁移 42 新建了裁决证据表；不删掉的话重跑迁移会撞「table already exists」。
     seed.db.exec('DROP TABLE IF EXISTS qq_reply_verdicts')
-    seed.db.run('DELETE FROM schema_migrations WHERE version IN (32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42)')
+    // 迁移 47 新建了额度账本两张表；同样要先撤掉，否则重跑会撞「table already exists」。
+    seed.db.exec('DROP TABLE IF EXISTS qq_quota_reservations; DROP TABLE IF EXISTS qq_quota_meta')
+    seed.db.run('DELETE FROM schema_migrations WHERE version IN (32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48)')
     seed.db.exec('PRAGMA user_version = 31')
     seed.db.close()
 

@@ -35,11 +35,32 @@ export interface QqReplyWorkerLogger {
   warn(message: string, meta?: Record<string, unknown>): void
 }
 
+/**
+ * 第 189 轮：Outbox 也是普通私聊的发送路径，必须和直发共用同一套额度账本。
+ *
+ * 宿主（桥接）在构造 Worker 时提供 `acquire`：它在自己的事务里完成
+ * `reserve → dispatch`，只有拿到派发许可才返回 token；Worker 随后才允许调用
+ * `transport.send`。发送结束后 Worker 用 `settle` 把结果结算回账本。
+ * 两个回调都是可选的：没有账本时（不配置额度）行为与旧版一致。
+ */
+export type QqReplyQuotaAcquire =
+  | { readonly ok: true; readonly token: string }
+  | { readonly ok: false; readonly reason: string }
+
 export interface QqReplyWorkerOptions {
   readonly store: QqReplyWorkerStore
   readonly transport: ChatTransport
   readonly targetOf: (row: QqReplyOutboxRow) => ChatTarget | null
   readonly authorization?: (row: QqReplyOutboxRow) => string | null
+  readonly acquire?: (row: QqReplyOutboxRow) => QqReplyQuotaAcquire
+  readonly settle?: (token: string, result: ChatSendResult) => void
+  /**
+   * B 批：提醒行因为额度不足没拿到许可时，把它延后到某个时刻再试。
+   *
+   * 返回已写入的 `retry_at`；返回 null（或对普通对话行）时按原口径判死。
+   * 只有提醒能延后——普通回复超限即终止、额度恢复后不补发。
+   */
+  readonly deferUntil?: (row: QqReplyOutboxRow, reason: string) => string | null
   readonly intervalMs?: number
   readonly logger?: QqReplyWorkerLogger
   readonly now?: () => string
@@ -52,6 +73,9 @@ export class QqReplyWorker {
   readonly transport: ChatTransport
   #targetOf: (row: QqReplyOutboxRow) => ChatTarget | null
   #authorization: (row: QqReplyOutboxRow) => string | null
+  #acquire: ((row: QqReplyOutboxRow) => QqReplyQuotaAcquire) | undefined
+  #settle: ((token: string, result: ChatSendResult) => void) | undefined
+  #deferUntil: ((row: QqReplyOutboxRow, reason: string) => string | null) | undefined
   #intervalMs: number
   #logger: QqReplyWorkerLogger | undefined
   #now: () => string
@@ -65,6 +89,9 @@ export class QqReplyWorker {
     this.transport = options.transport
     this.#targetOf = options.targetOf
     this.#authorization = options.authorization ?? (() => null)
+    this.#acquire = options.acquire
+    this.#settle = options.settle
+    this.#deferUntil = options.deferUntil
     this.#intervalMs = Math.max(250, options.intervalMs ?? DEFAULT_INTERVAL_MS)
     this.#logger = options.logger
     this.#now = options.now ?? (() => new Date().toISOString())
@@ -139,6 +166,32 @@ export class QqReplyWorker {
         })
         return
       }
+      // 第 189 轮：额度预占与派发许可必须发生在 `transport.send` 之前。
+      // 没有许可就一条都不发——排队的回复也不能绕过普通私聊的额度契约。
+      let quotaToken: string | null = null
+      if (this.#acquire !== undefined) {
+        const acquired = this.#acquire(row)
+        if (!acquired.ok) {
+          this.#logger?.warn('[psyche][qq] Outbox 额度未放行，本条不再发送', {
+            replyId: row.replyId,
+            reason: acquired.reason,
+          })
+          // B 批：提醒因额度不足延后到窗口腾出名额的时刻，保留下次尝试；
+          // 普通对话回复没有延后通道，仍按原口径判死（额度恢复后不补发）。
+          const until = this.#deferUntil?.(row, acquired.reason) ?? null
+          if (until !== null) {
+            this.#logger?.warn('[psyche][qq] 提醒因额度不足延后', {
+              replyId: row.replyId,
+              reason: acquired.reason,
+              retryAt: until,
+            })
+            return
+          }
+          this.store.applyResult(row.replyId, { outcome: 'permanent', errorCode: acquired.reason }, this.#now())
+          return
+        }
+        quotaToken = acquired.token
+      }
       let result: ChatSendResult
       try {
         result = await this.transport.send(target, {
@@ -150,6 +203,16 @@ export class QqReplyWorker {
         result = {
           outcome: 'unknown',
           errorCode: error instanceof Error ? error.name : 'send_threw',
+        }
+      }
+      if (quotaToken !== null && this.#settle !== undefined) {
+        try {
+          this.#settle(quotaToken, result)
+        } catch (error) {
+          this.#logger?.warn('[psyche][qq] Outbox 额度结算失败', {
+            replyId: row.replyId,
+            error: error instanceof Error ? error.message : String(error),
+          })
         }
       }
       this.store.applyResult(row.replyId, result, this.#now())

@@ -1,4 +1,4 @@
-// 心灵 · 浏览器半侧：运维页
+// 灵伴 · 浏览器半侧：运维页
 
 
 function OpsTab(props: { stamp: number }): any {
@@ -162,6 +162,256 @@ function OpsTab(props: { stamp: number }): any {
   )
 
   /**
+   * 提示词装配（诊断层 · 按需加载）。
+   *
+   * 设计文档把「运维与诊断」移出一级导航，诊断层默认不加载大数据、首次展开再读，
+   * 所以这张卡首屏只显示一句说明；点开才发那一次请求。
+   * 数据来自插件自己的 `/api/psyche/assemblies`（不是 QQ 控制中心的内嵌页），
+   * 控制中心退役后这里也不会断。
+   */
+  const [assemblyOpen, setAssemblyOpen] = React.useState(false)
+  const [assemblyData, setAssemblyData] = React.useState(null as AssemblyInspectView | null)
+  const [assemblyError, setAssemblyError] = React.useState(null as string | null)
+  const [assemblyLoading, setAssemblyLoading] = React.useState(false)
+  // 展开哪一条（assemblyId）；同一时间只展开一条，避免长列表把页面撑开。
+  const [assemblyDetail, setAssemblyDetail] = React.useState(null as string | null)
+  // 只在这一张卡里自增：展开后手动「刷新」用。**不跟 props.stamp 走**——
+  // 那会让诊断卡跟着页面 20 秒轮询反复请求（第 141 轮 AS-04）。
+  const [assemblyTick, setAssemblyTick] = React.useState(0)
+  // 管理令牌只存内存，不进 URL、不落盘、不渲染上屏（与 QQ 管理页同一套握手）。
+  const assemblyToken = React.useRef('' as string)
+  const ensureAssemblyToken = async (): Promise<string> => {
+    if (assemblyToken.current !== '') return assemblyToken.current
+    const response: any = await browser.fetch('/api/psyche/qq/admin/session', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-psyche-admin-session': '1' },
+      body: '{}',
+    })
+    const body = await response.json().catch(() => null)
+    if (!response.ok || !body || typeof body.token !== 'string' || body.token === '') {
+      throw new Error(errorMessageOf(body, `HTTP ${response.status}`))
+    }
+    assemblyToken.current = body.token
+    return body.token
+  }
+
+  React.useEffect(() => {
+    if (!assemblyOpen) return
+    let alive = true
+    setAssemblyLoading(true)
+    ensureAssemblyToken()
+      .then((token) =>
+        browser.fetch('/api/psyche/assemblies?limit=20', {
+          headers: { accept: 'application/json', 'content-type': 'application/json', 'x-psyche-admin': token },
+        }),
+      )
+      .then(async (response: any) => {
+        const body = await response.json().catch(() => null)
+        if (!response.ok) {
+          // 403 = 授权闸门拒了（令牌过期或没取到），和「读失败」分开说。
+          const hint = response.status === 403 ? '未授权：本机访问校验没通过，刷新面板后重试。' : ''
+          throw new Error(hint || errorMessageOf(body, `HTTP ${response.status}`))
+        }
+        return body as AssemblyInspectView
+      })
+      .then((body: AssemblyInspectView) => {
+        if (!alive) return
+        setAssemblyData(body)
+        setAssemblyError(null)
+      })
+      .catch((cause: any) => {
+        if (!alive) return
+        setAssemblyError(cause && cause.message ? cause.message : String(cause))
+      })
+      .finally(() => {
+        if (alive) setAssemblyLoading(false)
+      })
+    return () => {
+      alive = false
+    }
+  }, [assemblyOpen, assemblyTick])
+
+  // 通道名只在界面上翻成人话；原始值是 desktop / owner-private / other / unknown 四种。
+  const channelText = (channel: string): string =>
+    channel === 'desktop'
+      ? '桌面'
+      : channel === 'owner-private'
+        ? 'Owner 私聊'
+        : channel === 'other'
+          ? '其他'
+          : '判不出来'
+
+  // 没进装配的原因：空 / 预算裁掉 / 必需层超限。kept 的块不进这张表。
+  const reasonText = (reason: string): string =>
+    reason === 'empty'
+      ? '本轮为空'
+      : reason === 'budget'
+        ? '预算裁掉'
+        : reason === 'over-budget'
+          ? '必需层超限'
+          : reason
+
+  const assemblyItem = (item: AssemblyInspectItemView): any => {
+    const open = assemblyDetail === item.assemblyId
+    return h(
+      'div',
+      { key: item.assemblyId, style: { borderTop: `1px solid ${SET_LINE_SOFT}`, padding: '8px 0' } },
+      h(
+        'div',
+        {
+          onClick: () => setAssemblyDetail(open ? null : item.assemblyId),
+          style: { cursor: 'pointer', display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'baseline' },
+        },
+        h('span', { style: { fontSize: 12, color: MUTED } }, fmtTime(item.at)),
+        h('span', { style: { fontSize: 12 } }, channelText(item.channel)),
+        item.delegated ? darkPill('子代理', MUTED) : null,
+        h('span', { style: { fontSize: 12, color: MUTED } }, `块 ${item.keptCount}/${item.blocks.length}`),
+        h('span', { style: { fontSize: 12, color: MUTED } }, `${item.usedTokens} tokens`),
+        h('span', { style: { fontSize: 12, color: FAINT } }, item.sessionId ? `会话 ${item.sessionId.slice(0, 12)}` : '会话未知'),
+        item.warnings.length > 0 ? darkPill(`告警 ${item.warnings.length}`, '#c79a3a') : null,
+        h('span', { style: { fontSize: 12, color: FAINT, marginLeft: 'auto' } }, open ? '收起' : '展开'),
+      ),
+      open
+        ? h(
+            React.Fragment,
+            null,
+            table(
+              ['块', '字符', '入装配', '原因'],
+              item.blocks.map((block) => [
+                block.name,
+                `${block.chars}`,
+                block.kept ? '是' : '否',
+                block.kept ? '—' : reasonText(block.reason),
+              ]),
+            ),
+            h(
+              'div',
+              { style: { marginTop: 8, fontSize: 12, color: MUTED, lineHeight: 1.7 } },
+              `装配文本 ${item.usedChars} 字符 / ${item.usedTokens} tokens；源头合计 ${item.totalChars} 字符`,
+              ` · 召回 ${item.recall.count} 条${item.recall.sessionRef ? `（${item.recall.sessionRef}）` : ''}`,
+              item.recall.skipped ? ` · 召回跳过：${item.recall.skipped}` : '',
+              item.project.checkpointId ? ` · 项目检查点 ${item.project.checkpointId}（v${item.project.revision ?? '?'}）` : '',
+            ),
+            item.warnings.length > 0
+              ? h(
+                  'div',
+                  { style: { marginTop: 6, fontSize: 12, color: '#c79a3a', lineHeight: 1.7 } },
+                  item.warnings.slice(0, 6).join('；'),
+                )
+              : null,
+          )
+        : null,
+    )
+  }
+
+  const assemblyBody = (): any => {
+    if (!assemblyOpen) {
+      return h(
+        'div',
+        null,
+        h(
+          'div',
+          { style: { color: MUTED, fontSize: 13, lineHeight: 1.7 } },
+          '记的是这一轮往提示里放了哪些块、被谁接收、什么被裁掉了。只在内存里，重启清零；默认不加载。',
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            onClick: () => setAssemblyOpen(true),
+            style: {
+              marginTop: 10,
+              fontSize: 12,
+              padding: '6px 12px',
+              borderRadius: 8,
+              border: LINE,
+              background: 'transparent',
+              color: 'inherit',
+              cursor: 'pointer',
+            },
+          },
+          '展开最近 20 条',
+        ),
+      )
+    }
+    if (assemblyLoading && !assemblyData) {
+      return h('div', { style: { color: MUTED, fontSize: 13 } }, '正在读取…')
+    }
+    if (assemblyError) {
+      return h(
+        'div',
+        null,
+        h('div', { style: { color: BAD, fontSize: 13 } }, `读取失败：${assemblyError}`),
+        h(
+          'button',
+          {
+            type: 'button',
+            onClick: () => {
+              setAssemblyError(null)
+              setAssemblyTick((value: number) => value + 1)
+            },
+            style: { marginTop: 8, fontSize: 12, padding: '6px 12px', borderRadius: 8, border: LINE, background: 'transparent', color: 'inherit', cursor: 'pointer' },
+          },
+          '重试',
+        ),
+      )
+    }
+    const view = assemblyData
+    if (!view) return h('div', { style: { color: MUTED, fontSize: 13 } }, '正在读取…')
+    if (!view.available) {
+      return h('div', { style: { color: MUTED, fontSize: 13, lineHeight: 1.7 } }, '回执表没有接进来：这个部署没开组装回执采集。')
+    }
+    return h(
+      React.Fragment,
+      null,
+      h(
+        'div',
+        { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 10 } },
+        h(
+          'div',
+          { style: { fontSize: 12, color: MUTED } },
+          `内存里 ${view.size} 条 · 本次取最近 ${view.limit} 条${view.sessionId ? ` · 只看 ${view.sessionId}` : ''}`,
+        ),
+        h(
+          'div',
+          { style: { display: 'flex', gap: 8 } },
+          h(
+            'button',
+            {
+              type: 'button',
+              onClick: () => setAssemblyTick((value: number) => value + 1),
+              disabled: assemblyLoading,
+              style: { fontSize: 12, padding: '4px 10px', borderRadius: 8, border: LINE, background: 'transparent', color: 'inherit', cursor: 'pointer' },
+            },
+            assemblyLoading ? '刷新中…' : '刷新',
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              onClick: () => {
+                setAssemblyOpen(false)
+                setAssemblyDetail(null)
+              },
+              style: { fontSize: 12, padding: '4px 10px', borderRadius: 8, border: LINE, background: 'transparent', color: 'inherit', cursor: 'pointer' },
+            },
+            '收起',
+          ),
+        ),
+      ),
+      view.items.length === 0
+        ? h('div', { style: { marginTop: 8, color: MUTED, fontSize: 13 } }, '还没有回执：这个宿主启动后没跑过组装。')
+        : h('div', { style: { marginTop: 6 } }, view.items.map(assemblyItem)),
+    )
+  }
+
+  const assemblyCard = card(
+    '提示词装配',
+    assemblyBody(),
+    pill(assemblyOpen ? `${(assemblyData && assemblyData.items.length) || 0} 条` : '未加载', assemblyOpen ? MUTED : FAINT),
+  )
+
+  /**
    * 生成一个动作按钮。busy 非空时全部禁用，避免两个写动作同时压到库上。
    * @param action 发给服务端的动作名；@param label 按钮文案
    * @param danger true 时文字标红（不可逆的动作）
@@ -275,6 +525,7 @@ function OpsTab(props: { stamp: number }): any {
       counterCard,
       opCard,
       logCard,
+      assemblyCard,
       actionCard,
       backupCard,
       archiveCard,

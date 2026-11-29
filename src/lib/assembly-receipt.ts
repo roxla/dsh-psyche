@@ -17,7 +17,6 @@
 
 /**
  * 最终被组装进提示的块。顺序与序列化顺序一致。
- *
  * **不含 `conversationRecall`**：v29.15 起日常召回迁到 `agent/pre-step` 注入，
  * 不再是 Composer 的块。它那一脉的证据走 `recallSourceIds` / `recallSkipped`。
  * 之前留着这个块名，回执里它永远是 `chars: 0 / reason: empty`，读回执的人会
@@ -99,6 +98,97 @@ export interface AssemblyReceiptInput {
   recallSkipped?: string | null
   projectCheckpointId?: string | null
   projectRevision?: number | null
+}
+
+/**
+ * 回执的只读视图：给 HTTP 与界面用。
+ *
+ * 为什么要有它而不是直接吐 `AssemblyReceipt`：回执是内部结构，字段会随组装逻辑变；
+ * 视图把「界面要用的那一份」固定下来——块名/字符/是否入装配/原因、token、
+ * 召回与项目两段概况。视图里**没有任何可能承载原文的字段**，加字段也只能加标识类，
+ * 这样「回执不保存用户原文」这条口径在出口处也是可验证的。
+ */
+export interface AssemblyBlockView {
+  name: string
+  chars: number
+  kept: boolean
+  reason: AssemblyBlockRecord['reason']
+}
+
+export interface AssemblyReceiptView {
+  assemblyId: string
+  at: string
+  channel: AssemblyReceiver['channel']
+  delegated: boolean
+  delegatedBy: AssemblyReceiver['delegatedBy']
+  sessionId: string | null
+  turnId: string | null
+  blocks: AssemblyBlockView[]
+  /** 进了最终文本的块数，界面用它算「5/7 块」。 */
+  keptCount: number
+  /** 所有块源头字符数之和；和 usedChars 对比能看出裁掉了多少。 */
+  totalChars: number
+  usedChars: number
+  usedTokens: number
+  warnings: string[]
+  recall: { count: number; sessionRef: string | null; skipped: string | null }
+  project: { checkpointId: string | null; revision: number | null }
+}
+
+/**
+ * 告警只允许是受控名称：组装侧产生的是固定 token（`memory-discipline-missing`、
+ * `persona-over-budget`、`required-layer-over-budget`、`<块名>-over-budget`），
+ * 不含任何用户原文。这里用**明确的白名单**再钉一次，而不是靠正则去猜哪些字像密钥——
+ * 正则只能挡住它认识的形状，白名单能挡住它不认识的一切。
+ * 认不出的告警压成 `unrecognized-warning`：宁可少一条告警文案，也不让自由文本从诊断口出去。
+ */
+const CONTROLLED_WARNINGS = new Set<string>([
+  'memory-discipline-missing',
+  'persona-over-budget',
+  'required-layer-over-budget',
+  ...ASSEMBLY_BLOCK_NAMES.map((name) => `${name}-over-budget`),
+])
+
+/** 回执里的告警 → 视图口径：只留受控名称，其余折叠成固定占位。 */
+export function controlledWarnings(warnings: readonly string[]): string[] {
+  const out: string[] = []
+  for (const warning of warnings) {
+    const token = String(warning)
+    const mapped = CONTROLLED_WARNINGS.has(token) ? token : 'unrecognized-warning'
+    if (!out.includes(mapped)) out.push(mapped)
+  }
+  return out
+}
+
+/** 单条回执 → 视图（纯函数，不改回执）。 */
+export function assemblyReceiptView(receipt: AssemblyReceipt): AssemblyReceiptView {
+  const blocks: AssemblyBlockView[] = receipt.blocks.map((block) => ({
+    name: block.name,
+    chars: block.chars,
+    kept: block.kept,
+    reason: block.reason,
+  }))
+  return {
+    assemblyId: receipt.assemblyId,
+    at: receipt.at,
+    channel: receipt.receiver.channel,
+    delegated: receipt.receiver.delegated,
+    delegatedBy: receipt.receiver.delegatedBy,
+    sessionId: receipt.receiver.sessionId,
+    turnId: receipt.receiver.turnId,
+    blocks,
+    keptCount: blocks.filter((block) => block.kept).length,
+    totalChars: blocks.reduce((sum, block) => sum + block.chars, 0),
+    usedChars: receipt.usedChars,
+    usedTokens: receipt.usedTokens,
+    warnings: controlledWarnings(receipt.warnings),
+    recall: {
+      count: receipt.recallSourceIds.length,
+      sessionRef: receipt.recallSessionRef,
+      skipped: receipt.recallSkipped,
+    },
+    project: { checkpointId: receipt.projectCheckpointId, revision: receipt.projectRevision },
+  }
 }
 
 export interface AssemblyReceiptOptions {

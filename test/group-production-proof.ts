@@ -9,7 +9,7 @@ const eq=(name,a,b)=>{if(JSON.stringify(a)===JSON.stringify(b)){passed++;console
 async function rejects(name,fn,code){let msg='';try{await fn()}catch(e){msg=String((e as Error).message)}eq(name,msg,code)}
 async function collect(iterable){const out=[];for await(const chunk of iterable)out.push(chunk);return out}
 const T=Date.parse('2026-11-14T04:00:00Z')
-const policy=roomPolicy({externalRoomId:'41021',silence:{timezone:'UTC'},names:['心灵'],reply:{enabled:true}})
+const policy=roomPolicy({externalRoomId:'41021',silence:{timezone:'UTC'},names:['灵伴'],reply:{enabled:true}})
 const authority=createGroupProofAuthority()
 async function env(){
  const dir=mkdtempSync(join(tmpdir(),'psyche-proof-prod-')),{db}=await openDatabase({file:join(dir,'memory.sqlite3'),logger:{}})
@@ -62,7 +62,7 @@ const expectedHash=(opts)=>{const messages=structuredClone(opts.messages);return
 
 // P-03 已绑定的辅助调用（compaction/session-title）：放行且不产生回执。
 {
- const e=await env(),r=await e.ingest('心灵，第三条'),id=await e.seal(r.roomId),s=await e.claim(id),b=boundary()
+ const e=await env(),r=await e.ingest('灵伴，第三条'),id=await e.seal(r.roomId),s=await e.claim(id),b=boundary()
  bind(b,e,s)
  const chunks=await drive(b,optsFor(s,{purpose:'compaction'}),finishStream())
  eq('P03 辅助调用放行',chunks.map(c=>c.type),['text','finish'])
@@ -73,7 +73,7 @@ const expectedHash=(opts)=>{const messages=structuredClone(opts.messages);return
 
 // P-04 精确投影：生成 input 回执，hash 与 canonical 一致，next 单次无参。
 {
- const e=await env(),r=await e.ingest('心灵，第四条'),id=await e.seal(r.roomId),s=await e.claim(id)
+ const e=await env(),r=await e.ingest('灵伴，第四条'),id=await e.seal(r.roomId),s=await e.claim(id)
  const f=hostFixture(),created=createProductionGroupInputProof({llm:f.host,provider:'fixed',model:'test'})
  bind(created.boundary,e,s)
  const opts=optsFor(s),adapter=f.calls[0].boundary
@@ -94,7 +94,7 @@ const expectedHash=(opts)=>{const messages=structuredClone(opts.messages);return
 
 // P-05 投影不匹配：截断/多一条 user 消息都拒绝。
 {
- const e=await env(),r=await e.ingest('心灵，第五条'),id=await e.seal(r.roomId),s=await e.claim(id),b=boundary()
+ const e=await env(),r=await e.ingest('灵伴，第五条'),id=await e.seal(r.roomId),s=await e.claim(id),b=boundary()
  bind(b,e,s)
  await rejects('P05 截断投影拒绝',()=>drive(b,optsFor(s,{messages:[{id:s.batch.message_id,role:'user',source:{kind:'user'},content:[{type:'text',text:s.projection.slice(0,-1)}]}]}),finishStream()),'GROUP_INPUT_PROOF_MISMATCH')
  await rejects('P05 重复批次消息拒绝',()=>drive(b,optsFor(s,{messages:[{id:s.batch.message_id,role:'user',source:{kind:'user'},content:[{type:'text',text:s.projection}]},{id:s.batch.message_id,role:'user',source:{kind:'user'},content:[{type:'text',text:'重复'}]}]}),finishStream()),'GROUP_INPUT_PROOF_MISMATCH')
@@ -104,7 +104,7 @@ const expectedHash=(opts)=>{const messages=structuredClone(opts.messages);return
 
 // P-06 工具面：除 Room-scoped recall 之外全部拒绝。
 {
- const e=await env(),r=await e.ingest('心灵，第六条'),id=await e.seal(r.roomId),s=await e.claim(id),b=boundary()
+ const e=await env(),r=await e.ingest('灵伴，第六条'),id=await e.seal(r.roomId),s=await e.claim(id),b=boundary()
  bind(b,e,s)
  await rejects('P06 发送工具拒绝',()=>drive(b,optsFor(s,{tools:[{name:'send_group_msg'}]}),finishStream()),'GROUP_TOOL_SURFACE_UNAVAILABLE')
  await rejects('P06 旧 fetch 拒绝',()=>drive(b,optsFor(s,{tools:[{name:'psyche_fetch'}]}),finishStream()),'GROUP_TOOL_SURFACE_UNAVAILABLE')
@@ -114,7 +114,7 @@ const expectedHash=(opts)=>{const messages=structuredClone(opts.messages);return
 
 // P-07 最终 Provider/Model：别名或不匹配的路由必须失败关闭。
 {
- const e=await env(),r=await e.ingest('心灵，第七条'),id=await e.seal(r.roomId),s=await e.claim(id),b=boundary()
+ const e=await env(),r=await e.ingest('灵伴，第七条'),id=await e.seal(r.roomId),s=await e.claim(id),b=boundary()
  bind(b,e,s)
  await rejects('P07 provider 不匹配拒绝',()=>drive(b,optsFor(s,{provider:'alias'}),finishStream()),'GROUP_INPUT_PROOF_MISMATCH')
  await rejects('P07 model 不匹配拒绝',()=>drive(b,optsFor(s,{model:'other'}),finishStream()),'GROUP_INPUT_PROOF_MISMATCH')
@@ -124,7 +124,7 @@ const expectedHash=(opts)=>{const messages=structuredClone(opts.messages);return
 
 // P-08 finish 协议：双 finish / 无 finish 都不产生成功完成。
 {
- const e=await env(),r=await e.ingest('心灵，第八条'),id=await e.seal(r.roomId),s=await e.claim(id),b=boundary()
+ const e=await env(),r=await e.ingest('灵伴，第八条'),id=await e.seal(r.roomId),s=await e.claim(id),b=boundary()
  bind(b,e,s)
  const double=function*(){yield {type:'text',text:'a'};yield {type:'finish',reason:{kind:'stop'}};yield {type:'finish',reason:{kind:'stop'}}}
  await rejects('P08 双 finish 拒绝',()=>drive(b,optsFor(s),double()),'GROUP_DOUBLE_FINISH')
@@ -137,7 +137,7 @@ const expectedHash=(opts)=>{const messages=structuredClone(opts.messages);return
 
 // P-09 attempt 隔离：失败 attempt 不能确认，只有最终 stop attempt 可以。
 {
- const e=await env(),r=await e.ingest('心灵，第九条'),id=await e.seal(r.roomId),s=await e.claim(id),b=boundary()
+ const e=await env(),r=await e.ingest('灵伴，第九条'),id=await e.seal(r.roomId),s=await e.claim(id),b=boundary()
  bind(b,e,s)
  await drive(b,optsFor(s),finishStream('error'))
  const first=b.last(id)
@@ -154,7 +154,7 @@ const expectedHash=(opts)=>{const messages=structuredClone(opts.messages);return
 
 // P-10 运行代际/active 中途失效：迟到块被拒且不记成功 finish。
 {
- const e=await env(),r=await e.ingest('心灵，第十条'),id=await e.seal(r.roomId),s=await e.claim(id),b=boundary()
+ const e=await env(),r=await e.ingest('灵伴，第十条'),id=await e.seal(r.roomId),s=await e.claim(id),b=boundary()
  let active=true
  bind(b,e,s,()=>active)
  const stream=function*(){yield {type:'text',text:'a'};active=false;yield {type:'finish',reason:{kind:'stop'}}}
@@ -165,7 +165,7 @@ const expectedHash=(opts)=>{const messages=structuredClone(opts.messages);return
 
 // P-11 最终边界不重建输入：next 单次无参，原始对象不被改写。
 {
- const e=await env(),r=await e.ingest('心灵，第十一条'),id=await e.seal(r.roomId),s=await e.claim(id)
+ const e=await env(),r=await e.ingest('灵伴，第十一条'),id=await e.seal(r.roomId),s=await e.claim(id)
  const f=hostFixture(),created=createProductionGroupInputProof({llm:f.host,provider:'fixed',model:'test'})
  bind(created.boundary,e,s)
  const opts=optsFor(s),snapshot=JSON.stringify(opts),adapter=f.calls[0].boundary
@@ -203,7 +203,7 @@ const expectedHash=(opts)=>{const messages=structuredClone(opts.messages);return
 
 // P-13 dispose：卸载后不再签发，在途流不能产生迟到成功回执。
 {
- const e=await env(),r=await e.ingest('心灵，第十三条'),id=await e.seal(r.roomId),s=await e.claim(id)
+ const e=await env(),r=await e.ingest('灵伴，第十三条'),id=await e.seal(r.roomId),s=await e.claim(id)
  const f=hostFixture(),created=createProductionGroupInputProof({llm:f.host,provider:'fixed',model:'test'})
  bind(created.boundary,e,s)
  created.dispose();created.dispose()

@@ -1,18 +1,20 @@
-// 心灵 · 浏览器半侧：面板外壳（页签条、画布、错误边界、侧栏图标）
+// 灵伴 · 浏览器半侧：面板外壳（页签条、画布、错误边界、侧栏图标）
 //
 // PsychePage 决定「哪个 route 渲染哪个页签组件」，是各 tabs/* 的唯一汇合点。
 
 
 
 
-// ── 页签顺序规则（UI-2a1 五页导航） ───────────────────────────
-// 顶层只保留五个面：概览 / 记忆 / 情绪 / QQ / 设置。
-// 旧页签（status/usage/ops/proposals/contacts/sea）保留为隐藏路由：
-// 由父页面入口进入，页签高亮父级，并提供返回入口，避免删除已有能力。
+// ── 页签顺序规则（v29.67：花费升为一级页签） ──────────────────
+// 顶层六个面：概览 / 记忆 / 情绪 / 花费 / QQ / 设置。
+// 花费原本是「设置」下的隐藏路由，2026-11-26 用户要求把它加回一级页签；
+// 页面实现沿用 `tabs/usage.ts`（用量与花费合并页），只改导航位置。
+// 其余旧页签（status/ops/proposals/contacts/sea）仍保留为隐藏路由。
 const BASE_TABS: { id: string; label: string }[] = [
   { id: 'overview', label: '概览' },
   { id: 'memory', label: '记忆' },
   { id: 'mood', label: '情绪' },
+  { id: 'usage', label: '花费' },
   { id: 'qq', label: 'QQ' },
   { id: 'settings', label: '设置' },
 ]
@@ -20,7 +22,6 @@ const SEA_TAB = { id: 'sea', label: '意识海' }
 /** 隐藏路由 → 顶层父页面；父页面自身不在表里。 */
 const LEGACY_ROUTE_PARENT: Record<string, string> = {
   status: 'overview',
-  usage: 'settings',
   ops: 'settings',
   proposals: 'memory',
   contacts: 'mood',
@@ -67,7 +68,7 @@ function PsychePage(): any {
   }, [allowedRoutes, route])
   React.useEffect(() => { if (canvas.current) canvas.current.scrollTop = 0 }, [route])
   const title = tabs.find((item) => item.id === active)?.label ?? '概览'
-  const routeLabel = route === 'sea' ? '意识海' : route === 'usage' ? '用量与花费' : route === 'ops' ? '运维' : title
+  const routeLabel = route === 'sea' ? '意识海' : route === 'ops' ? '运维' : title
   const navigate = (id: string): void => {
     setRoute(id)
     const element = tabRefs.current[parentOfTab(id)]
@@ -85,7 +86,7 @@ function PsychePage(): any {
   let body: any
   if (route === 'usage') body = h(UsageSpendTab, { stamp })
   else if (route === 'ops') body = h(OpsTab, { stamp })
-  else if (route === 'qq') body = h(QqAdminTab, { stamp })
+  else if (route === 'qq') body = h(QqAdminTab, { stamp, onNavigate: navigate })
   else if (route === 'settings') body = h(SettingsTab, { data, error, loading, onPref: savePref, prefs, onReload: reload, onNavigate: navigate })
   else if (!data) body = uiSection('运行快照', h('p', { className: 'lb-help' }, error ? '暂时无法读取数据，请重试。' : '正在读取…'))
   else if (route === 'overview' || route === 'status') body = h(StatusTab, { data, stamp, stale: Boolean(error), onNavigate: navigate })
@@ -103,7 +104,7 @@ function PsychePage(): any {
         stamp ? h('span', { className: 'lb-updated' }, '更新于 ' + fmtTime(stamp)) : null,
         error ? uiBadge('读取失败', 'error') : data ? uiBadge(data.ok ? '运行中' : '启动未完成', data.ok ? 'ok' : 'warn') : uiBadge('读取中'),
         uiButton(loading ? '刷新中…' : '刷新', reload, { disabled: loading, 'aria-label': '刷新面板' }))),
-    h('div', { className: 'lb-tabs', role: 'tablist', 'aria-label': '心灵页面', 'data-dsh-part': 'tabs' },
+    h('div', { className: 'lb-tabs', role: 'tablist', 'aria-label': '灵伴页面', 'data-dsh-part': 'tabs' },
       tabs.map((item, index) => h('button', {
         key: item.id, id: 'lb-tab-' + item.id, type: 'button', className: 'lb-tab', role: 'tab',
         'aria-selected': active === item.id, 'aria-controls': 'lb-page-body', tabIndex: active === item.id ? 0 : -1,
@@ -112,7 +113,6 @@ function PsychePage(): any {
       }, item.label))),
     h('div', { className: 'lb-subnav', 'data-dsh-part': 'subnav' },
       active === 'memory' ? uiButton('意识海', () => navigate('sea'), { 'aria-label': '打开意识海' }) : null,
-      active === 'settings' ? uiButton('用量与花费', () => navigate('usage'), { 'aria-label': '打开用量与花费' }) : null,
       active === 'settings' ? uiButton('运维', () => navigate('ops'), { 'aria-label': '打开运维' }) : null),
     h('div', { ref: canvas, id: 'lb-page-body', role: 'tabpanel', 'aria-labelledby': 'lb-tab-' + active,
       tabIndex: 0, className: 'lb-canvas' + (route === 'sea' ? ' lb-canvas-sea' : ''),
@@ -153,7 +153,7 @@ function createPageBoundary(): any {
         return h(
           'div',
           { style: { padding: 16, fontSize: 13, color: BAD } },
-          '心灵面板渲染失败，看看控制台。',
+          '灵伴面板渲染失败，看看控制台。',
         )
       }
       return this.props.children

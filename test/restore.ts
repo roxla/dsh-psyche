@@ -72,7 +72,7 @@ async function makePackage(name: string): Promise<string> {
     sessionRef: 'sess-restore-src',
     origin: 'user',
   })
-  writeFileSync(join(dir, 'identity.md'), '# 心灵\n\n她是深海里的鲸。\n', 'utf8')
+  writeFileSync(join(dir, 'identity.md'), '# 灵伴\n\n她是深海里的鲸。\n', 'utf8')
   const archive = createArchive({
     db,
     dataDir: dir,

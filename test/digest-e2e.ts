@@ -64,9 +64,12 @@ async function writeTurn(index: number, withAssistant: boolean): Promise<void> {
     sessionRef: SESSION,
     origin: 'user',
     kind: 'message',
-    turnId: `turn-${index}`,
+    turnId: `turn@${index}`,
     captureKey: `e2e:${index}:u`,
+    platform: 'desktop',
     at: new Date(T0 + tick * 1000).toISOString(),
+    // C2-1a：只有「事件时间可证明」的 Source 才参与有效轮统计。
+    metadata: { dsh: { timeSource: 'event' } },
   } as never)
   if (!withAssistant) return
   tick += 1
@@ -75,15 +78,17 @@ async function writeTurn(index: number, withAssistant: boolean): Promise<void> {
     sessionRef: SESSION,
     origin: 'self',
     kind: 'message',
-    turnId: `turn-${index}`,
+    turnId: `turn@${index}`,
     captureKey: `e2e:${index}:a`,
+    platform: 'desktop',
     at: new Date(T0 + tick * 1000).toISOString(),
+    metadata: { dsh: { timeSource: 'event' } },
   } as never)
 }
 
 /** 模拟 src/index.ts 的 maybePlanDigest：每次写完 Source 就查一次前缀。 */
 function plan(): void {
-  planDigestJob({ db, bindingId: BINDING, sessionRef: SESSION, now: new Date(T0 + 600_000) })
+  planDigestJob({ db, bindingId: BINDING, sessionRef: SESSION, personaId: 'main', platform: 'desktop', now: new Date(T0 + 600_000) })
 }
 
 const jobCount = (): number => Number((db.get(`SELECT COUNT(*) AS n FROM digest_jobs`).n as number) ?? 0)
@@ -108,9 +113,11 @@ await core.capture({
   sessionRef: SESSION,
   origin: 'self',
   kind: 'message',
-  turnId: 'turn-8',
+  turnId: 'turn@8',
   captureKey: 'e2e:8:a2',
+  platform: 'desktop',
   at: new Date(T0 + 900_000).toISOString(),
+  metadata: { dsh: { timeSource: 'event' } },
 } as never)
 plan()
 eq('补上助手正文后建任务', jobCount(), 1)

@@ -501,10 +501,11 @@ const target = (sessionIds: string[] | null, readAt: string): QqWorkspaceCard =>
     eq('K30 当前没有回执时回执与序号都为空', card.attempt === null && card.attemptSeq === null, true)
   }
 
-  // K31：两端「读回核验」在没有有效读回时显示「未核验」，不能把上一轮的 checkedAt 当成本次核验
+  // K31：两端「读回核验」在没有有效读回时显示「未核验」，不能把上一轮的 checkedAt 当成本次核验。
+  // QQ-UI-6b：旧控制中心已退役，这条只读展示留在原生 QQ 页的工作区卡里。
   {
-    const control = readFileSync(fileURLToPath(new URL('../dist/lib/qq-control-center.js', import.meta.url)), 'utf8')
-    eq('K31 控制中心无有效读回时显示未核验', control.includes('未核验'), true)
+    const qqPage = readFileSync(fileURLToPath(new URL('../src/client/tabs/qq.ts', import.meta.url)), 'utf8')
+    eq('K31 工作区卡无有效读回时显示未核验', qqPage.includes("readAt === null ? '未核验'"), true)
   }
 }
 
