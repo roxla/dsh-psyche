@@ -16,7 +16,8 @@ import type { Db } from './adapter.js'
 import type { SqlParam } from './adapter.js'
 import { CODE, PsycheError } from './errors.js'
 import { andMemoryActive } from './memory-hygiene.js'
-import { andHeadEvidenceSourcesActive } from './external-source.js'
+import { andExternalSourceActive, andHeadEvidenceSourcesActive } from './external-source.js'
+import { groupHash } from './group-policy.js'
 
 /** 中文段 / 英文数字段：按原文出现顺序切分。 */
 const SEGMENT = /[\p{Script=Han}]+|[A-Za-z0-9]+/gu
@@ -79,8 +80,12 @@ export interface FtsQueryAnalysis {
  *     「2026-11-06」→ `2026 11 06`（连字符是分隔符）
  */
 export function bigramText(text: string): string {
+  return tokenizeFts(String(text ?? '').normalize('NFKC'))
+}
+
+function tokenizeFts(text: string): string {
   const tokens: string[] = []
-  for (const match of String(text ?? '').matchAll(SEGMENT)) {
+  for (const match of text.matchAll(SEGMENT)) {
     const segment = match[0]
     if (HAN_ONLY.test(segment)) {
       const chars = Array.from(segment)
@@ -191,6 +196,11 @@ export function fallbackFtsQueries(analysis: FtsQueryAnalysis): string[] {
   candidates.push(quote(usable.join('')))
   // b. 每个内容子句单独 phrase，OR 组合（多子句问句里任一子句能对上即可）
   if (usable.length > 1) candidates.push(usable.map(quote).join(' OR '))
+  // 询问前缀后保留完整主题词，避免把长句退化为句尾任意一两个字。
+  for (const clause of usable) {
+    const subject = /^(?:今天|现在)?(?:想问下|想问一下|请问|问一下)(.{3,})$/u.exec(clause)?.[1]
+    if (subject) candidates.push(quote(subject))
+  }
   // c. 每个内容子句取前 8 个 bigram（长句前面通常是实体/事件，后面是语气和疑问）
   for (const clause of usable) {
     const tokens = bigramText(clause).split(' ').filter((token) => token.length > 0)
@@ -215,20 +225,45 @@ function isFillerClause(clause: string): boolean {
 }
 
 /**
- * 最后一级回退：整句里实在没有可连续匹配的 bigram 时，用「句尾 2 字 / 句尾 1 字」做 LIKE。
+ * 最后一级回退只取短疑问句中明确询问的名词。
  *
  * 典型场景是「那你平时喝什么茶？」——整句没有一段与记忆措辞连续，但句尾的「茶」能命中
  * 「用户喜欢喝乌龙茶」。这是兜底而不是主路径：只在 exact 与所有 FTS 回退都为 0 时才用，
  * 安全过滤（披露/状态/Scope/来源域）仍然全部生效。
  */
+function questionTarget(analysis: FtsQueryAnalysis): { action: string; noun: string } | null {
+  const text = analysis.normalizedInput.trim().replace(/[？?！!。]+$/u, '')
+  if (text.length > 12) return null
+  // 仅消去口语修饰语，人物、时间、否定及其他限定均不能被截掉。
+  const match = /^(?:那|那么|请问)?[我你您]?(?:平时|通常|一般|最)?(?:喜欢|偏好|爱)?(喝|吃|穿|读|听|用|养|看|玩|买|选|开|骑|喜欢|偏好|爱)(.+)$/u.exec(text)
+  if (!match) return null
+  const [, action, tail] = match
+  const object = /^(?:点|一点)?(?:什么|啥|哪[种个些类款样本辆部首])([\u4e00-\u9fff]{0,3}?)[呢吗呀啊]?$/u.exec(tail)
+  const noun = object?.[1] ?? /^([\u4e00-\u9fff]{1,3})吗$/u.exec(tail)?.[1]
+  if (noun === undefined || (!noun && action !== '喝')) return null
+  if (/^(事|事儿|事情|东西|情况|问题|时候|时间|地方|原因|意思|内容|人|名字|样子|方法|办法|消息|结果|关系|样|种|类|的|什么|啥)$/u.test(noun)) return null
+  return { action, noun }
+}
+
 export function fallbackLikeHints(analysis: FtsQueryAnalysis): string[] {
-  const text = analysis.normalizedInput.replace(/[^\u4e00-\u9fffA-Za-z0-9]+/gu, '')
-  if (text.length === 0) return []
-  const tail = text.replace(/[吗呢吧啊呀哦嗯嘛啦哈的了]/gu, '')
-  const hints: string[] = []
-  if (tail.length >= 2) hints.push(tail.slice(-2))
-  if (tail.length >= 1) hints.push(tail.slice(-1))
-  return [...new Set(hints)].slice(0, 2)
+  const target = questionTarget(analysis)
+  return target?.noun ? [target.noun] : []
+}
+
+function searchQuestionTarget(db: Db, analysis: FtsQueryAnalysis, options: FtsSearchOptions): FtsHit[] {
+  const target = questionTarget(analysis)
+  if (!target) return []
+  const { action, noun } = target
+  // 省略宾语时只认明确的饮用动作或饮品类别，不能仅凭“喜欢”匹配。
+  const hints = noun ? [noun] : ['喝', '偏好', '喜欢', '爱']
+  const object = noun || '(?:茶|咖啡|牛奶|豆浆|果汁|汽水|饮料|可可|酒|水)'
+  const predicate = '(?:喜欢|偏好|爱)(?:' + action + ')?|' + action
+  const evidence = new RegExp('^(?:用户|我|本人)?(?:平时|通常|一般|最)?(?:' + predicate + ')' +
+    '[\\p{Script=Han}]{0,6}' + object + '(?=$|了|的味道)', 'u')
+  const limit = Math.max(1, Math.min(options.limit ?? 8, 50))
+  const candidates = searchLike(db, hints, { ...options, limit: 50 }, 'OR')
+  return candidates.filter(hit => hit.statement.split(/[，。；：,;:\n]/u).some(clause =>
+    !/[不没无未非]|别人|改为|改成/u.test(clause) && evidence.test(clause.trim()))).slice(0, limit)
 }
 
 export interface FtsIndexInput {
@@ -320,14 +355,32 @@ interface HeadRow {
   statement: string
 }
 
-/** 取所有 Artifact 的 head（max revision）。只读。 */
+/** 维护使用和写入侧一致的索引集合，包括日记当前版本。 */
 function headRows(db: Db): HeadRow[] {
   return db.all<HeadRow>(
     `SELECT a.artifact_id, a.kind, r.statement
        FROM artifacts a
        JOIN artifact_revisions r ON r.artifact_id = a.artifact_id
-      WHERE r.revision = (SELECT max(revision) FROM artifact_revisions WHERE artifact_id = a.artifact_id)`,
+      WHERE r.revision = (SELECT max(revision) FROM artifact_revisions WHERE artifact_id = a.artifact_id)
+      UNION ALL
+     SELECT d.diary_id, 'diary', v.body
+       FROM diaries d JOIN diary_versions v ON v.diary_id = d.diary_id AND v.version = d.head_version`,
   )
+}
+
+/** Retokenize existing verified rows in the protected schema migration. */
+export function normalizeExistingFtsRows(db: Db): void {
+  for (const head of headRows(db)) {
+    const normalized = head.statement.normalize('NFKC')
+    if (normalized === head.statement) continue
+    const previous = tokenizeFts(head.statement)
+    const next = tokenizeFts(normalized)
+    if (previous === next) continue
+    db.run(`UPDATE fts_index SET bigram_text=?
+      WHERE rowid=(SELECT row_id FROM fts_rowids WHERE kind=? AND ref_id=?)
+        AND kind=? AND ref_id=? AND raw_text=? AND bigram_text=?`,
+    [next, head.kind, head.artifact_id, head.kind, head.artifact_id, head.statement.slice(0, 2000), previous])
+  }
 }
 
 /**
@@ -376,20 +429,23 @@ export interface FtsVerifyReport {
  */
 export function verifyFtsIndex(db: Db): FtsVerifyReport {
   const heads = headRows(db)
-  const rows = db.all<{ ref_id: string; kind: string; bigram_text: string }>(
-    'SELECT ref_id, kind, bigram_text FROM fts_index',
+  const rows = db.all<{ ref_id: string; kind: string; bigram_text: string; raw_text: string }>(
+    'SELECT ref_id, kind, bigram_text, raw_text FROM fts_index',
   )
-  const headMap = new Map(heads.map((row) => [row.artifact_id, row]))
+  const key = (kind: string, refId: string) => JSON.stringify([kind, refId])
+  const headMap = new Map(heads.map((row) => [key(row.kind, row.artifact_id), row]))
+  const indexed = new Set(rows.map(row => key(row.kind, row.ref_id)))
   const seen = new Map<string, number>()
   for (const row of rows) seen.set(row.ref_id, (seen.get(row.ref_id) ?? 0) + 1)
 
-  const missing = heads.filter((row) => !seen.has(row.artifact_id)).map((row) => row.artifact_id)
-  const orphan = rows.filter((row) => !headMap.has(row.ref_id)).map((row) => row.ref_id)
+  const missing = heads.filter((row) => !indexed.has(key(row.kind, row.artifact_id))).map((row) => row.artifact_id)
+  const orphan = rows.filter((row) => !headMap.has(key(row.kind, row.ref_id))).map((row) => row.ref_id)
   const duplicate = [...seen.entries()].filter(([, count]) => count > 1).map(([refId]) => refId)
   const contentMismatch = rows
     .filter((row) => {
-      const head = headMap.get(row.ref_id)
-      return head !== undefined && row.bigram_text !== bigramText(head.statement)
+      const head = headMap.get(key(row.kind, row.ref_id))
+      return head !== undefined && (row.bigram_text !== bigramText(head.statement) ||
+        row.raw_text !== head.statement.slice(0, 2000))
     })
     .map((row) => row.ref_id)
 
@@ -446,6 +502,8 @@ export interface FtsHit {
 
 export interface FtsSearchOptions {
   limit?: number
+  /** Preserve every requested term for explicitly scoped alternate lookups. */
+  exactOnly?: boolean
   kind?: string
   /** 默认只召回 active / challenged；superseded / retracted / forgotten 一律排除 */
   states?: string[]
@@ -456,6 +514,7 @@ export interface FtsSearchOptions {
   scope?: FtsScope
   /** 精确成员匹配的 subject id（ct_xxx / user / topic 名）；不是子串。 */
   subject?: string
+  recorded?: { from: string; until: string }
 }
 
 /**
@@ -489,6 +548,23 @@ export interface FtsScope {
   allowContact?: boolean
   /** 是否允许当前 Room 的 group 域；默认按 roomId 是否存在（surface 未提供时）。 */
   allowRoom?: boolean
+  /**
+   * 当前可信会话的稳定 id（账号 + 对象一起编码，如 qq-private-<账号>-<对端>、
+   * qq-group-<账号>-<群号>）。为什么需要它：Contact/Room 只区分「对端/群」，不区分
+   * 「本机登录的是哪个机器人账号」；同一个对端/群在两个账号下 contactId/roomId 相同，
+   * 只按 contact/room 过滤会读到另一账号那侧的记忆。非空时，private/group 来源还要求
+   * sources.session_ref 精确相等。为空表示调用方没有可信会话 id（不追加这条限制）。
+   */
+  sessionRef?: string | null
+  /** Host-attested QQ account. Source channel and Contact/Room still have to match. */
+  qqAccountId?: string
+  /**
+   * QQ 群的外部群号与平台名（Host 注入）。只用于把「群身份」归一成 roomId：
+   * recall 的 ftsScopeOf 已经做了这步，fetch 直接拿工具注入的 Scope 时也要做，
+   * 否则群会话里的 fetch 会因为 roomId 为空而一律 missing。
+   */
+  groupId?: string | null
+  platform?: string | null
 }
 
 /** 召回默认排除的失效状态（与 A2 §2.2 一致；challenged 可召回、带争议标记）。 */
@@ -555,10 +631,41 @@ function scopeConditions(options: FtsSearchOptions): { sql: string; params: SqlP
  * - desktop / web / system → personal，仅当 allowPersonal（存在可信身份）时可见；
  * - private → 该 Contact 私聊（sender_contact_id 精确等于当前 contactId）；
  * - group → 该 room（room_id 精确等于解析后的当前 roomId）；
+ * - 声明了 sessionRef 时，private/group 来源还必须与该账号化会话 id 精确相等
+ *   （同一对端/群在两个机器人账号下 contactId/roomId 相同，必须再按账号隔开）；
  * - 无 Evidence → global，可跨渠道（仍受 state/disclosure/Contact 约束）；
  * - 有 Evidence 但 Source 丢失/渠道无法解析 → 不安全，拒绝（不能因为脏数据扩大可见范围）；
  * - 多来源来自不同域 → 至少一条不兼容 → 拒绝（mixed 不可见）。
  */
+/** The same account predicate is used before ranking, during fetch and before a QQ write. */
+export function sourceSessionCondition(alias: 's' | 's2', scope?: FtsScope): { sql: string; params: SqlParam[] } {
+  const sessionRef = scope?.sessionRef?.trim() || null
+  const account = scope?.qqAccountId
+  if (account === undefined) return { sql: `(? IS NULL OR ${alias}.session_ref = ?)`, params: [sessionRef, sessionRef] }
+  if (!/^[1-9][0-9]{0,19}$/.test(account) || sessionRef === null) return { sql: '0', params: [] }
+  const meta = `CASE WHEN json_valid(${alias}.metadata) THEN ${alias}.metadata ELSE '{}' END`
+  const numericAccount = `json_extract(${meta}, '$.qqAccountId')`
+  const accountHash = `json_extract(${meta}, '$.accountKey')`
+  const active = `${alias}.platform = 'qq' AND ${alias}.session_ref IS NOT NULL
+    AND ${andExternalSourceActive(alias)}
+    AND NOT EXISTS (SELECT 1 FROM quarantined_sources q WHERE q.source_id = ${alias}.source_id)`
+  if (scope?.surface === 'private') {
+    return {
+      sql: `(${active} AND (${numericAccount} = ? OR (${numericAccount} IS NULL AND ${alias}.session_ref = ?)))`,
+      params: [account, sessionRef],
+    }
+  }
+  if (scope?.surface === 'group') {
+    const hash = groupHash(account)
+    return {
+      sql: `(${active} AND ((${numericAccount} = ? AND (${accountHash} IS NULL OR ${accountHash} = ?))
+        OR (${numericAccount} IS NULL AND ${accountHash} = ?)))`,
+      params: [account, hash, hash],
+    }
+  }
+  return { sql: '0', params: [] }
+}
+
 export function visibilityConditions(options: FtsSearchOptions): { sql: string; params: SqlParam[] } {
   // 调用方没有声明 Scope（options.scope === undefined）＝ 纯检索（诊断/评测/单元测试），
   // 不施加来源域准入；一旦声明了 Scope（哪怕是空对象「明确没有身份」），就按严格规则执行。
@@ -592,6 +699,7 @@ export function visibilityConditions(options: FtsSearchOptions): { sql: string; 
   }
   const contactParam = contact.length > 0 ? contact : null
   const roomParam = room.length > 0 ? room : null
+  const session = sourceSessionCondition('s2', options.scope)
   // 1) 全部来源必须属于同一个域（personal / contact:X / room:Y / unknown）；
   //    混域（private + group、Contact A + Contact B 等）一律 mixed，普通 Recall 不可见。
   // 2) 该域必须与当前上下文兼容；任何一条来源不兼容都拒绝整条结论。
@@ -615,8 +723,10 @@ export function visibilityConditions(options: FtsSearchOptions): { sql: string; 
                  END)) = 1
            AND SUM(CASE WHEN (
                  (s2.channel IN ('desktop', 'web', 'system') AND ? = 1)
-                 OR (s2.channel = 'private' AND ? = 1 AND ? IS NOT NULL AND s2.sender_contact_id = ?)
-                 OR (s2.channel = 'group' AND ? = 1 AND ? IS NOT NULL AND s2.room_id = ?)
+                 OR (s2.channel = 'private' AND ? = 1 AND ? IS NOT NULL AND s2.sender_contact_id = ?
+                     AND ${session.sql})
+                 OR (s2.channel = 'group' AND ? = 1 AND ? IS NOT NULL AND s2.room_id = ?
+                     AND ${session.sql})
                ) THEN 0 ELSE 1 END) = 0
       )
     )`
@@ -627,9 +737,11 @@ export function visibilityConditions(options: FtsSearchOptions): { sql: string; 
       allowContact ? 1 : 0,
       contactParam,
       contactParam,
+      ...session.params,
       allowRoom ? 1 : 0,
       roomParam,
       roomParam,
+      ...session.params,
     ],
   }
 }
@@ -694,27 +806,28 @@ export function searchFts(db: Db, query: string, options: FtsSearchOptions = {})
 
   const expression = buildFtsQuery(analysis)
   const exact = matchFts(db, expression, analysis.likeSegments, options)
-  if (exact.length > 0) return exact
+  if (exact.length > 0 || options.exactOnly) return exact
 
-  // 短查询不做回退：4–6 个字的查询（「股票行情」「猫叫什么名字」）精确为空就是没这条记忆，
-  // 放宽只会捞出不相关的假阳性。回退只服务长句/问句（含寒暄、疑问、多子句）。
-  if (Array.from(trimmed).length < FALLBACK_MIN_QUERY_CHARS) return exact
+  // 备选项必须和主题一起命中。按后一选项的长度拆解对称问法。
+  if (/还是|或者/u.test(trimmed)) {
+    if (/[不没无非未别勿]/u.test(trimmed)) return []
+    const choice = /^(?:我|你|他|她)?(?:提过|说过|看过|喜欢|想看)([\u4e00-\u9fff]{4,12})(?:还是|或者)([\u4e00-\u9fff]{2,4})[？?。]?$/u.exec(trimmed)
+    if (!choice) return []
+    const [, left, second] = choice
+    const subject = left.slice(0, -second.length)
+    if (subject.length < 2) return []
+    return matchFts(db, quote(left) + ' OR ' + quote(subject + second), [], options)
+  }
 
-  // exact 为空才回退：只换 MATCH 表达式，安全过滤、Scope、排序规则全部不变。
-  // 回退不带单字 LIKE 条件——长句里的单字片段多半是语气词，带上反而把结果卡回 0。
-  for (const candidate of fallbackFtsQueries(analysis)) {
-    const relaxed = matchFts(db, candidate, [], options)
-    if (relaxed.length > 0) return relaxed
+  if (Array.from(trimmed).length >= FALLBACK_MIN_QUERY_CHARS) {
+    for (const candidate of fallbackFtsQueries(analysis)) {
+      const relaxed = matchFts(db, candidate, [], options)
+      if (relaxed.length > 0) return relaxed
+    }
   }
-  // 最后一级：句尾短片段 LIKE（典型是「那你平时喝什么茶？」这类整句无连续 bigram 的问句）。
-  for (const hint of fallbackLikeHints(analysis)) {
-    const relaxed = searchLike(db, [hint], options)
-    if (relaxed.length > 0) return relaxed
-  }
-  return exact
+  return searchQuestionTarget(db, analysis, options)
 }
 
-/** 执行一次 MATCH 查询（安全过滤/Scope/排序都在这里，回退只换 expression）。 */
 function matchFts(
   db: Db,
   expression: string,
@@ -731,6 +844,7 @@ function matchFts(
     .join('\n       ')
   const scoped = scopeConditions(options)
   const visible = visibilityConditions(options)
+  const recorded = revisionRecordedFilter(options.recorded)
 
   const sql = `
     SELECT fts_index.ref_id AS artifactId, fts_index.kind AS kind, fts_index.raw_text AS statement,
@@ -746,6 +860,7 @@ function matchFts(
        ${likeConditions}
        ${scoped.sql}
        ${visible.sql}
+       ${recorded.sql}
        ${andMemoryActive('a')}
        AND ${andHeadEvidenceSourcesActive('a', 'r.revision')}
        ${options.kind ? 'AND fts_index.kind = ?' : ''}
@@ -756,6 +871,7 @@ function matchFts(
   params.push(...likeSegments.map(likePattern))
   params.push(...scoped.params)
   params.push(...visible.params)
+  params.push(...recorded.params)
   if (options.kind) params.push(options.kind)
   params.push(limit)
   return db.all<FtsHit>(sql, params)
@@ -767,16 +883,22 @@ function likePattern(value: string): string {
   return `%${escaped}%`
 }
 
-/** 全片段 LIKE 查询：单字条件不进 MATCH，但必须保留（全部片段 AND 组合）。 */
-function searchLike(db: Db, segments: string[], options: FtsSearchOptions): FtsHit[] {
+function revisionRecordedFilter(range?: FtsSearchOptions['recorded']): { sql: string; params: SqlParam[] } {
+  return range ? { sql: 'AND julianday(r.created_at)>=julianday(?) AND julianday(r.created_at)<julianday(?)',
+    params: [range.from, range.until] } : { sql: '', params: [] }
+}
+
+/** 默认要求全部片段命中。动宾候选可用并集，仍与所有可见性条件取交集。 */
+function searchLike(db: Db, segments: string[], options: FtsSearchOptions, join: 'AND' | 'OR' = 'AND'): FtsHit[] {
   const parts = segments.map((segment) => segment.trim()).filter((segment) => segment.length > 0)
   if (parts.length === 0) return []
   const limit = Math.max(1, Math.min(options.limit ?? 8, 50))
   const states = options.states ?? FTS_DEFAULT_STATES
   const placeholders = states.map(() => '?').join(', ')
-  const conditions = parts.map(() => "AND r.statement LIKE ? ESCAPE '\\'").join('\n       ')
+  const conditions = 'AND (' + parts.map(() => "r.statement LIKE ? ESCAPE '\\'").join(' ' + join + ' ') + ')'
   const scoped = scopeConditions(options)
   const visible = visibilityConditions(options)
+  const recorded = revisionRecordedFilter(options.recorded)
   const sql = `
     SELECT a.artifact_id AS artifactId, a.kind AS kind, r.statement AS statement,
            r.state AS state, r.revision AS revision, r.disclosure AS disclosure, 0 AS score
@@ -788,6 +910,7 @@ function searchLike(db: Db, segments: string[], options: FtsSearchOptions): FtsH
        ${conditions}
        ${scoped.sql}
        ${visible.sql}
+       ${recorded.sql}
        ${andMemoryActive('a')}
        AND ${andHeadEvidenceSourcesActive('a', 'r.revision')}
        ${options.kind ? 'AND a.kind = ?' : ''}
@@ -796,6 +919,7 @@ function searchLike(db: Db, segments: string[], options: FtsSearchOptions): FtsH
   const params: SqlParam[] = [...states, ...parts.map(likePattern)]
   params.push(...scoped.params)
   params.push(...visible.params)
+  params.push(...recorded.params)
   if (options.kind) params.push(options.kind)
   params.push(limit)
   return db.all<FtsHit>(sql, params)

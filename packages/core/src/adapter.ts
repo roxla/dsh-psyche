@@ -1,4 +1,4 @@
-// 灵伴数据库适配层（设计 §11.5 / §11.6）
+// 心灵数据库适配层（设计 §11.5 / §11.6）
 //
 // 职责：把「两种 SQLite 驱动」收敛成同一个同步句柄面（prepare / exec / close），
 // 再在上面包一层统一的门面 Db（prepare 缓存、慢查询记账、事务、健康检查、错误翻译），
@@ -20,7 +20,10 @@ import { mkdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { MIGRATIONS, SCHEMA_VERSION } from './schema.js'
+import { snapshotSchema } from './schema-backup.js'
+import { migrateGroupAccountReceipts, usesGroupAccountReceipts } from './group-account-receipts.js'
 import { CODE, PsycheError } from './errors.js'
+import { normalizeExistingFtsRows } from './fts.js'
 
 const BUSY_TIMEOUT_MS = 5000
 const DRIVER_ORDER = Object.freeze(['node:sqlite', 'better-sqlite3'] as const)
@@ -177,6 +180,7 @@ export interface OpenResult {
 export interface AppliedMigration {
   version: number
   name: string
+  backupFile?: string
 }
 
 /**
@@ -488,7 +492,7 @@ export class Db {
    * 为什么用 IMMEDIATE 而不是 DEFERRED：DEFERRED 会先拿读锁、写的时候再升级，
    * 并发下可能升级失败并抛 SQLITE_BUSY；IMMEDIATE 一开始就拿写锁，早失败早重试。
    */
-  transaction<T>(fn: () => T, options: { important?: boolean } = {}): T {
+  transaction<T>(fn: () => T, options: { important?: boolean; deferred?: boolean } = {}): T {
     // 已在外层事务里：直接并入，不建保存点（内层报错会让整笔一起回滚）
     if (this.#inTx) return fn()
 
@@ -496,8 +500,8 @@ export class Db {
     // 必须在 BEGIN 之前切：事务内改 PRAGMA 没有效果，SQLite 会直接忽略或报错
     if (important) this.setSynchronous('FULL')
 
-    // IMMEDIATE 一开始就拿写锁：并发写在这里排队（最长 busy_timeout），而不是写到一半才失败
-    this.#handle.exec('BEGIN IMMEDIATE')
+    // 写事务提前拿写锁。只读快照可以延迟拿锁，避免占用写入通道。
+    this.#handle.exec(options.deferred ? 'BEGIN DEFERRED' : 'BEGIN IMMEDIATE')
     this.#inTx = true
     try {
       const result = fn()
@@ -643,11 +647,43 @@ export function migrate(db: Db, logger?: DbLogger): AppliedMigration[] {
   for (const migration of MIGRATIONS) {
     // 幂等靠版本号比较，不靠「表是否已存在」：后者在半途失败的库上会误判
     if (migration.version <= current) continue
+    if (migration.rebuild === 'group-account-receipts') {
+      const result = migrateGroupAccountReceipts(db, {
+        name: migration.name,
+        // A genuine new database has no user state before the migrations in this invocation.
+        fresh: current === 0 && db.get('SELECT 1 FROM sources LIMIT 1') === undefined,
+      })
+      applied.push({ version: migration.version, name: migration.name, ...(result.backupFile ? { backupFile: result.backupFile } : {}) })
+      logger?.info?.(`[psyche] 已应用迁移 v50 ${migration.name}，已证归属 ${result.known}，历史未知 ${result.unknown}${result.backupFile ? `，迁移前快照 ${result.backupFile}` : ''}`)
+      continue
+    }
+    const snapshot = current > 0 && db.file !== ':memory:'
+      ? migration.version === 53 ? { base: 52, label: 'USAGE_SCHEMA' }
+        : migration.version === 54 ? { base: 53, label: 'ACTIVITY_SCHEMA' }
+          : migration.version === 55 ? { base: 54, label: 'ACTIVITY_POLICY_SCHEMA' }
+            : migration.version === 56 ? { base: 55, label: 'PROJECT_INTAKE_SCHEMA' }
+              : migration.version === 57 ? { base: 56, label: 'COMPACTION_RECEIPT_SCHEMA' }
+                : migration.version === 58 ? { base: 57, label: 'ACTIVITY_BUDGET_SCHEMA' }
+                  : migration.version === 59 ? { base: 58, label: 'FTS_NFKC_SCHEMA' }
+                    : migration.version === 60 ? { base: 59, label: 'WEB_SCHEDULE_SCHEMA' }
+                      : migration.version === 61 ? { base: 60, label: 'QQ_VOICE_SCHEMA' }
+                        : migration.version === 62 ? { base: 61, label: 'MEMORY_PRIORITY_SCHEMA' }
+                          : migration.version === 63 ? { base: 62, label: 'RECALL_USE_SCHEMA' }
+                            : migration.version === 64 ? { base: 63, label: 'SKILL_REVIEW_SCHEMA' }
+                              : migration.version === 65 ? { base: 64, label: 'TOPIC_FOLLOW_SCHEMA' }
+                                : migration.version === 66 ? { base: 65, label: 'ERASURE_SCHEMA' } : null
+      : null
+    const dataVersion = snapshot ? db.pragma('data_version') : null
+    const backupFile = snapshot ? snapshotSchema(db, snapshot.base, `${snapshot.label}_BACKUP_INVALID`) : null
     db.transaction(() => {
+      if (snapshot && (db.userVersion() !== snapshot.base || db.pragma('data_version') !== dataVersion)) {
+        throw new Error(`${snapshot.label}_DATABASE_CHANGED`)
+      }
       // 整段 SQL 用 exec：迁移里有多个语句，不能走单语句的 run。
       // 顺序固定为 建表 → seed → user_version → 迁移记录，最后一步失败则整笔回滚，不会留下「版本涨了但表没建」的库。
       db.exec(migration.sql)
       migration.seed?.(seedStore, nowIso())
+      if (migration.rebuild === 'fts-nfkc') normalizeExistingFtsRows(db)
       db.exec(`PRAGMA user_version = ${Number(migration.version)}`)
       db.run('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)', [
         migration.version,
@@ -655,9 +691,10 @@ export function migrate(db: Db, logger?: DbLogger): AppliedMigration[] {
         nowIso(),
       ])
     })
-    applied.push({ version: migration.version, name: migration.name })
+    applied.push({ version: migration.version, name: migration.name, ...(backupFile ? { backupFile } : {}) })
     logger?.info?.(`[psyche] 已应用迁移 v${migration.version} ${migration.name}`)
   }
+  if (db.userVersion() === 50) usesGroupAccountReceipts(db)
   return applied
 }
 
@@ -836,7 +873,13 @@ export async function openDatabase(options: OpenOptions): Promise<OpenResult> {
     }
 
     // 迁移放在自检之后：能力不全的驱动不该有机会动库结构
-    const applied = migrate(db, logger)
+    let applied: AppliedMigration[]
+    try {
+      applied = migrate(db, logger)
+    } catch (error) {
+      try { db.close() } catch { /* keep the original migration failure */ }
+      throw error
+    }
     attempts.push({ driver, ok: true, stage: 'ready', reason: '' })
     return { db, driver, selfCheck, attempts, applied }
   }

@@ -10,7 +10,7 @@
  * - 只输出少量有出处的片段；找不到就明确返回 null，绝不编。
  */
 
-import type { Db } from 'dsh-psyche-core'
+import { estimateTokens, recallCorrection, withdrawsRecall, RECALL_TOKEN_BUDGET, sameScopeEvidenceActive, isStandaloneRecallGreeting, sourceSessionCondition, type Db, type FtsScope } from 'dsh-psyche-core'
 
 /** 召回软上限：与 projectBrief 合计 500 中文字，这里自己先裁到 200。 */
 export const CONVERSATION_RECALL_SOFT_CHARS = 200
@@ -24,6 +24,8 @@ export type ConversationRecallSkipReason =
   | 'no-persona'
   | 'no-sources'
   | 'no-match'
+  | 'greeting'
+  | 'budget'
   | 'empty'
 
 export interface ConversationRecallItem {
@@ -83,15 +85,61 @@ export interface ConversationRecallInput {
    * 正确的作用域是「这个联系人说过的话」，跨他自己的多个会话都算数。
    */
   allowedContactId?: string
+  qqScope?: FtsScope
   now?: string
   days?: number
   maxItems?: number
   softChars?: number
+  /** Body allowance left after structured recall in the same step. */
+  maxBodyChars?: number
+  maxTokens?: number
 }
 
 type BriefDatabase = Pick<Db, 'get' | 'all'>
 
+type ConversationRecallScope = Pick<ConversationRecallInput,
+  'personaId' | 'platform' | 'sourceChannel' | 'allowedSessionRefs' | 'allowedContactId' | 'qqScope'>
+
+function recallSourceFilter(input: ConversationRecallScope) {
+  const platforms = Array.isArray(input.platform) ? input.platform : [input.platform]
+  const allowed = input.allowedSessionRefs?.filter(ref => ref.length > 0)
+  const channel = input.sourceChannel?.trim()
+  const contact = input.allowedContactId?.trim()
+  const account = input.qqScope ? sourceSessionCondition('s', input.qqScope) : null
+  if (platforms.length === 0 || allowed?.length === 0 ||
+    (account && (!contact || !input.qqScope?.qqAccountId || input.qqScope.surface !== 'private' ||
+      channel !== 'private' || input.qqScope.contactId !== contact))) return null
+  return {
+    sql: `s.persona_id = ? AND s.platform IN (${platforms.map(() => '?').join(', ')})
+      AND s.kind IN ('message', 'model') AND s.text NOT LIKE '[dsh-%'
+      ${channel ? 'AND s.channel = ?' : ''}
+      ${allowed ? `AND s.session_ref IN (${allowed.map(() => '?').join(', ')})` : ''}
+      ${contact ? 'AND s.sender_contact_id = ?' : ''}
+      ${account ? `AND (${account.sql})` : ''}
+    `.trim(),
+    // Keep ineligible rows as turn boundaries. Otherwise the reply to a forgotten
+    // question could become the answer to a previous, still visible question.
+    eligible: sameScopeEvidenceActive('s', 'conversation'),
+    params: [input.personaId, ...platforms, ...(channel ? [channel] : []), ...(allowed ?? []),
+      ...(contact ? [contact] : []), ...(account?.params ?? [])],
+  }
+}
+
+export function conversationRecallEvidenceCurrent(db: BriefDatabase, scope: ConversationRecallScope, sourceIds: string[]): boolean {
+  const filter = recallSourceFilter(scope)
+  const ids = [...new Set(sourceIds)]
+  if (!filter || ids.length === 0) return false
+  const row = db.get<{ eligible: number }>(
+    `SELECT COUNT(*) AS eligible FROM sources s WHERE s.source_id IN (${ids.map(() => '?').join(', ')}) AND (${filter.sql}) AND (${filter.eligible})`,
+    [...ids, ...filter.params],
+  )
+  return row?.eligible === ids.length
+}
+
 interface SourceRow {
+  eligible: number
+  sequence: number | null
+  platform: string
   sourceId: string
   sessionRef: string | null
   channel: string | null
@@ -254,7 +302,7 @@ function readableTime(iso: string): string {
 function turnsOf(rows: SourceRow[]): Array<Omit<ConversationRecallItem, 'hits'>> {
   const bySession = new Map<string, SourceRow[]>()
   for (const row of rows) {
-    const key = row.sessionRef ?? `__no_session__:${row.channel ?? ''}`
+    const key = JSON.stringify([row.platform, row.channel, row.sessionRef])
     const list = bySession.get(key)
     if (list === undefined) bySession.set(key, [row])
     else list.push(row)
@@ -262,18 +310,26 @@ function turnsOf(rows: SourceRow[]): Array<Omit<ConversationRecallItem, 'hits'>>
 
   const turns: Array<Omit<ConversationRecallItem, 'hits'>> = []
   for (const list of bySession.values()) {
-    list.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    // Live capture and recovery can arrive in either order. Legacy sources
+    // without a DSH sequence cannot safely be paired with numbered events.
+    list.sort((a, b) => {
+      if (a.sequence === null && b.sequence === null) return a.createdAt.localeCompare(b.createdAt)
+      if (a.sequence === null) return 1
+      if (b.sequence === null) return -1
+      return a.sequence - b.sequence
+    })
     let pending: SourceRow | null = null
     for (const row of list) {
       if (row.kind === 'message') {
         if (pending !== null) {
           turns.push(turnOf(pending, null))
         }
-        pending = row
+        pending = row.eligible === 1 ? row : null
         continue
       }
       if (pending !== null) {
-        turns.push(turnOf(pending, row))
+        const sameTimeline = (pending.sequence === null) === (row.sequence === null)
+        turns.push(turnOf(pending, sameTimeline && row.eligible === 1 ? row : null))
         pending = null
       }
     }
@@ -309,51 +365,44 @@ function render(items: ConversationRecallItem[]): string {
 export function buildConversationRecall(input: ConversationRecallInput): ConversationRecallResult {
   if (input.db === undefined || input.db === null) return skipped('no-db')
   if (typeof input.personaId !== 'string' || input.personaId.length === 0) return skipped('no-persona')
+  if (typeof input.query === 'string' && isStandaloneRecallGreeting(input.query)) return skipped('greeting')
+  if (input.query && withdrawsRecall(input.query)) return skipped('no-match')
+  const maxBodyChars = input.maxBodyChars ?? Infinity
+  const maxTokens = Math.min(RECALL_TOKEN_BUDGET, input.maxTokens ?? RECALL_TOKEN_BUDGET)
+  if (!(maxBodyChars > 0 && maxTokens > 0)) return skipped('budget')
 
   const now = input.now ?? new Date().toISOString()
   const days = input.days ?? CONVERSATION_RECALL_DAYS
   const maxItems = input.maxItems ?? CONVERSATION_RECALL_MAX_ITEMS
   const softChars = input.softChars ?? CONVERSATION_RECALL_SOFT_CHARS
   const since = new Date(new Date(now).getTime() - days * 24 * 60 * 60 * 1000).toISOString()
-  const platforms = Array.isArray(input.platform) ? input.platform : [input.platform]
-  if (platforms.length === 0) return skipped('no-persona')
-  const placeholders = platforms.map(() => '?').join(', ')
-  // 渠道内再收一道：QQ 私聊只读 private 的源，避免把群聊内容带进私聊上下文。
-  const sourceChannel = (input.sourceChannel ?? '').trim()
-  const channelFilter = sourceChannel.length > 0 ? 'AND channel = ?' : ''
-  const channelParams: string[] = sourceChannel.length > 0 ? [sourceChannel] : []
-  // 会话范围：在 SQL 取候选**之前**收窄，而不是取回 400 行再筛。
-  // P0 的修复点就在这儿——同 platform 同 channel 不等于同一联系人。
-  const allowed = (input.allowedSessionRefs ?? []).filter((ref) => ref.length > 0)
-  if (allowed.length === 0 && input.allowedSessionRefs !== undefined) return skipped('no-persona')
-  const sessionFilter = allowed.length > 0 ? `AND session_ref IN (${allowed.map(() => '?').join(', ')})` : ''
-  const sessionParams: string[] = allowed
-
-  // 私聊的作用域是「这个联系人」，不是「这一个会话」——见 allowedContactId 的注释。
-  const contactId = (input.allowedContactId ?? '').trim()
-  const contactFilter = contactId.length > 0 ? 'AND sender_contact_id = ?' : ''
-  const contactParams: string[] = contactId.length > 0 ? [contactId] : []
-
-  // 过滤系统注入的伪消息（实测有 `[dsh-mnemon:delegated skill] …` 这种写进
-  // sources 的调度指令，它不是一个「用户说过的话」，召回它只会污染上下文）。
+  const filter = recallSourceFilter(input)
+  if (!filter) return skipped('no-persona')
   const rows = input.db.all<SourceRow>(
     `SELECT source_id AS sourceId, session_ref AS sessionRef, channel,
-            kind, text, created_at AS createdAt
-     FROM sources
-     WHERE persona_id = ? AND platform IN (${placeholders}) AND created_at >= ?
-       AND kind IN ('message', 'model')
-       AND text NOT LIKE '[dsh-%'
-       ${channelFilter}
-       ${sessionFilter}
-       ${contactFilter}
+            platform, kind, text, created_at AS createdAt,
+            CASE WHEN platform='dsh-session' AND length(capture_key) BETWEEN 1 AND 15
+              AND capture_key NOT GLOB '*[^0-9]*' THEN CAST(capture_key AS INTEGER) END AS sequence,
+            (${filter.eligible}) AS eligible
+     FROM sources s
+     WHERE ${filter.sql} AND s.created_at >= ?
      ORDER BY created_at DESC
      LIMIT 400`,
-    [input.personaId, ...platforms, since, ...channelParams, ...sessionParams, ...contactParams],
+    [...filter.params, since],
   )
   if (rows.length === 0) return skipped('no-sources')
 
-  const keywords = keywordsOf(input.query ?? '')
+  const correction = recallCorrection(input.query ?? '')
+  const keywords = keywordsOf(correction?.topic ?? input.query ?? '')
+  if (correction && !keywords.length) return skipped('no-match')
   const turns = turnsOf(rows).filter((turn) => {
+    if (correction) {
+      const excerpts = [turn.userText, turn.assistantText ?? ''].map(text =>
+        text.normalize('NFKC').replace(/\s+/gu, ' ').toLowerCase())
+      if (!excerpts.some(text => text.includes(correction.topic))) return false
+      const rejected = correction.rejected
+      if (rejected && excerpts.some(text => text.includes(rejected))) return false
+    }
     if (input.currentSessionRef == null || input.currentSessionRef.length === 0) return true
     return turn.sessionRef !== input.currentSessionRef
   })
@@ -410,14 +459,18 @@ export function buildConversationRecall(input: ConversationRecallInput): Convers
 
   const kept: ConversationRecallItem[] = []
   let budget = softChars
+  let remaining = maxBodyChars
   for (const item of pool) {
     if (kept.length >= maxItems) break
     const cost = item.userText.length + (item.assistantText?.length ?? 0)
+    if (cost > remaining) continue
     if (kept.length > 0 && cost > budget) break
+    if (estimateTokens(render([...kept, item])) > maxTokens) continue
     kept.push(item)
     budget -= cost
+    remaining -= cost
   }
-  if (kept.length === 0) return skipped('empty')
+  if (kept.length === 0) return skipped(maxItems > 0 ? 'budget' : 'empty')
 
   return {
     text: render(kept),

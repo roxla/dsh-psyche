@@ -1,5 +1,5 @@
 /**
- * dsh-psyche-core —— 灵伴套装的核心插件入口。
+ * dsh-psyche-core —— 心灵套装的核心插件入口。
  *
  * P1-1 的边界：只保证「能被宿主加载、能声明依赖、内部模块目录就位」。
  * 数据库、工具、注入段、认知闭环都不在这里实现——它们按 P1-3 起的顺序进来。
@@ -31,9 +31,15 @@ export * from './growth.js'
 export * from './growth-reflection.js'
 export * from './growth-candidate-filter.js'
 export * from './growth-confirmation.js'
+export * from './expression-preference.js'
 export * from './memory-hygiene.js'
+export * from './merge-review.js'
+export * from './memory-priority.js'
+export * from './skill-review.js'
+export * from './recall-use.js'
 export * from './external-source.js'
 export * from './external-source-erase.js'
+export * from './project-intake.js'
 export * from './proposals.js'
 export * from './store.js'
 export * from './room-intake.js'
@@ -64,10 +70,13 @@ export * from './fold.js'
 export * from './tensions.js'
 export * from './tension-store.js'
 export * from './decision-store.js'
+export { readDecisionTrace } from './decision-trace.js'
 export * from './stance-engine.js'
 export * from './stance-store.js'
 export * from './projection.js'
 export * from './diary-store.js'
+export { derivedArtifactVisible, derivedSourceVisible, sameScopeEvidenceActive, sourceCanBeDerived } from './derived-access.js'
+export { readSharedPersonalMemory } from './recall.js'
 export * from './diary-generation.js'
 export * from './diary-recall.js'
 export * from './diary-integrity.js'
@@ -108,6 +117,7 @@ export * from './persona-reset.js'
 
 // D1-2f：归档包（只读打包/恢复前校验；无未用驱动 import）。
 export * from './archive.js'
+export { PROFILE_SETTINGS_DIRECTORY, readProfileSettingFile } from './profile-settings-file.js'
 
 // D1-2f：恢复编排（保留 3 处只读 DatabaseSync 校验）。
 export * from './restore.js'
@@ -139,6 +149,7 @@ export * from './final-check.js'
 
 // P2-Recall R3：统一召回内核（主动 Recall 与自动注入共用同一套候选与准入）。
 export * from './recall.js'
+export { recallCorrection, withdrawsRecall } from './recall-query-expansion.js'
 export * from './recall-receipt.js'
 
 // R6-CAP-2：Source 隔离标记（append-only 的 sources 不能原地改，隔离另记一张表）。
@@ -163,6 +174,9 @@ export type {
 export * from './intention-choice.js'
 export * from './intention-projection.js'
 export * from './intention-store.js'
+export * from './activity-ledger.js'
+export * from './activity-budget.js'
+export * from './activity-reading-policy.js'
 export * from './project-handoff-store.js'
 export * from './reminders.js'
 export * from './reminder-outbox.js'

@@ -14,10 +14,11 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { migrate, openDatabase } from '../packages/core/dist/adapter.js'
+import { setActivityBudgetPolicy } from '../packages/core/dist/activity-budget.js'
 import { Core } from '../packages/core/dist/store.js'
 import { createReminder } from '../packages/core/dist/reminders.js'
 import { enqueueReminderReply } from '../packages/core/dist/reminder-outbox.js'
-import { QqReplyOutboxStore } from '../packages/core/dist/qq-reply-outbox.js'
+import { QqReplyOutboxStore, refreshDeferredReplies } from '../packages/core/dist/qq-reply-outbox.js'
 import type { QqReplyWorker } from '../packages/core/dist/qq-reply-worker.js'
 import { QqQuotaLedger, qqReplyDeliveryKey, resolveQqQuotaLimits } from '../dist/lib/qq-quota.js'
 import { QqBridge } from '../dist/lib/qq-bridge.js'
@@ -462,7 +463,7 @@ ok('从额度腾出时刻找窗口会推到次日 18:00',
   fromQuota instanceof Date && fromQuota.toISOString() === '2026-11-30T10:00:00.000Z',
   fromQuota instanceof Date ? fromQuota.toISOString() : fromQuota)
 // 上面证明的是 API 语义，还要证明 defer 真的把额度时刻当起点（否则接线写回「从现在找」照样过）。
-const bridgeSource = readFileSync(new URL('../src/lib/qq-bridge.ts', import.meta.url), 'utf8')
+const bridgeSource = readFileSync(new URL('../packages/qq/src/business/qq-bridge.ts', import.meta.url), 'utf8')
 ok('延后时刻用的是「额度可用那一刻」作起点，不是此刻',
   bridgeSource.includes('this.nextPrivateSendAt(row.stableUserId, new Date(until === 0 ? this.#clock() : until))'))
 
@@ -611,6 +612,37 @@ ok('该对象只剩真实发出的一条额度行', eveningQuota.length === 2 &&
 await windowWorker?.tick()
 ok('再 tick 不会重复外发', windowSent.length === 1, windowSent.length)
 
+windowClock = Date.parse('2026-11-30T11:15:00Z')
+const budgetNow = () => new Date(windowClock).toISOString()
+const budgetReminder = createReminder({
+  db: db as never, personaId: 'main', receiver: { channel: 'qq', contactId: contact5.contactId },
+  dueAt: budgetNow(), timezone: 'Asia/Shanghai', text: '共享预算提醒', requestId: 'req-activity-budget', now: new Date(windowClock),
+})
+const budgetReminderId = (budgetReminder.reminder as unknown as { reminder_id: string }).reminder_id
+db.run("UPDATE reminders SET delivery_state='pending' WHERE reminder_id=?", [budgetReminderId])
+const budgetReply = enqueueReminderReply({
+  db: db as never, ownerId: 'owner-4a', personaId: 'main', reminder: budgetReminder.reminder as never, transportId: 'qq',
+  accessEpoch: bridge2.accessEpochOf({ kind: 'private', userId: USER5 }), now: budgetNow(),
+})
+const countQuotaBeforeBudget = quotaRows().length
+const sentBudgetCount = () => db.get<{ n: number }>("SELECT COUNT(*) AS n FROM activity_budget_runs WHERE action='proactive-send' AND state='consumed'")?.n
+const consumptionBefore = sentBudgetCount()
+setActivityBudgetPolicy(db, { actions: 0, concurrency: 4 })
+await windowWorker?.tick()
+const waitingBudget = winStore.get(budgetReply.replyId)
+ok('共享额度不足不发提醒也不拿 QQ 额度', windowSent.length === 1 && quotaRows().length === countQuotaBeforeBudget)
+ok('同一队列行延后且不消耗发送尝试', waitingBudget?.status === 'pending' && waitingBudget.lastErrorCode === 'activity-budget-wait' &&
+  waitingBudget.attempts === 0 && waitingBudget.retryAt === '2026-11-30T11:16:00.000Z', waitingBudget)
+refreshDeferredReplies({ db, now: budgetNow(), plan: () => ({ kind: 'open' }) })
+ok('时段恢复扫描不清除共享预算的退避', winStore.get(budgetReply.replyId)?.retryAt === waitingBudget?.retryAt)
+setActivityBudgetPolicy(db, { actions: 256, concurrency: 4 })
+await windowWorker?.tick()
+ok('退避期内保持零额外发送', windowSent.length === 1)
+windowClock += 60_000
+await windowWorker?.tick()
+ok('共享及 QQ 额度都通过后原提醒发出一次', windowSent.length === 2 && winStore.get(budgetReply.replyId)?.status === 'sent')
+ok('一次发送恰好结算一条共享主动消息', sentBudgetCount() === (consumptionBefore ?? 0) + 1)
+await windowWorker?.stop()
 await worker?.stop()
 await opened.close?.()
 try {

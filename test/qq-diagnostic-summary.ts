@@ -89,19 +89,19 @@ test('DG-02 一个数据源抛异常时，其余七类仍正常返回', () => {
   )
 })
 
-test('DG-03 额度按能力口径逐项标注', () => {
+test('DG-03 额度汇总只显示可核验的小时限额与抑制计数', () => {
   const rows = quotaCapabilityRows({ maxPerHour: 20, suppressed: 4 })
   const text = rows.map((row) => `${row.label}=${row.value}`).join(' | ')
   assert.match(text, /每小时发言限制=已启用，上限 20 条\/小时/)
-  assert.match(text, /每分钟发言限制=未实现（QQ-UI-4）/)
-  assert.match(text, /每日发言限制=未实现（QQ-UI-4）/)
-  assert.match(text, /持久化额度=待 QQ-UI-4/)
-  assert.match(text, /原子预占与重启恢复=待 QQ-UI-4/)
+  assert.equal(rows.length, 2)
   assert.match(text, /已抑制条数=4/)
   // 没配小时限额：写「未配置（基础能力已具备）」，不是「未启用」也不是 0。
   const unset = quotaCapabilityRows({ maxPerHour: null, suppressed: null })
   assert.match(unset[0].value, /未配置（基础能力已具备）/)
-  assert.equal(unset[5].value, '未接入')
+  assert.equal(unset[1].value, '未接入')
+  const unverified = quotaCapabilityRows({ maxPerHour: 20, suppressed: 4, trusted: false })
+  assert.equal(unverified[0].value, '运行时未核验')
+  assert.equal(unverified[1].value, '未接入')
 })
 
 test('DG-04 只读：反复取数结果稳定，且不修改入参', () => {

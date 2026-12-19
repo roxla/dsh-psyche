@@ -25,12 +25,15 @@ class QuietSocket {
 interface Faults {
   beginThrows?: boolean
   commitThrows?: boolean
+  loadThrows?: boolean
   loadPendingThrows?: boolean
+  saveOnly?: boolean
   initialPending?: Map<string, number>
+  initialEpochs?: Map<string, number>
 }
 
 function harness(faults: Faults = {}) {
-  const epochs = new Map<string, number>()
+  const epochs = new Map<string, number>(faults.initialEpochs)
   const pending = new Map<string, number>(faults.initialPending ?? [])
   const calls = { begin: 0, commit: 0 }
   const bridge = new QqBridge(
@@ -59,8 +62,12 @@ function harness(faults: Faults = {}) {
       allowLegacyAgentCreate: true,
       isSessionBound: () => true,
       accessEpochStore: {
-        load: () => epochs,
+        load: () => {
+          if (faults.loadThrows) throw new Error('load failed')
+          return epochs
+        },
         save: (next) => {
+          if (faults.saveOnly && faults.commitThrows) throw new Error('save failed')
           for (const [k, v] of next) epochs.set(k, v)
         },
         begin: (targets) => {
@@ -68,7 +75,7 @@ function harness(faults: Faults = {}) {
           if (faults.beginThrows === true) throw new Error('begin failed')
           for (const [k, v] of targets) pending.set(k, v)
         },
-        commit: (next) => {
+        commit: faults.saveOnly ? undefined : (next) => {
           calls.commit += 1
           if (faults.commitThrows === true) throw new Error('commit failed')
           for (const [k, v] of next) epochs.set(k, v)
@@ -121,6 +128,40 @@ async function main(): Promise<void> {
     await bridge.stop()
   }
 
+  {
+    const faults = { commitThrows: true, beginThrows: false }
+    const { bridge, pending } = harness(faults)
+    await bridge.start()
+    const ownerOnly = { owner: '10001', extra: [] }
+    const unrelated = { owner: '10001', extra: ['10003'] }
+    bridge.applyAccess(ownerOnly)
+    bridge.applyAccess(ownerOnly)
+    eq('F11 重复保存未提交的名单仍然暂停', bridge.accessEpochPersistFailed(), true)
+    faults.beginThrows = true
+    let refused = false
+    try { bridge.applyAccess(unrelated) } catch { refused = true }
+    eq('F11 新变更准备失败保留上一次提交失败', [refused, bridge.accessEpochPersistFailed()], [true, true])
+    faults.beginThrows = false
+    faults.commitThrows = false
+    bridge.applyAccess(unrelated)
+    eq('F11 其他对象提交成功仍显示原故障', bridge.adminSnapshot().protocol.access, { state: 'commit-failed', pending: 1 })
+    eq('F11 发送仍受暂停约束', (await bridge.sendOutgoingText({ kind: 'private', userId: '10003' }, 'x',
+      { accessEpoch: 1, isActive: () => false })).error, 'access-pending')
+    eq('F11 显式恢复原待确认对象', bridge.reapplyAccess(), { ok: true, peers: ['private:10002'] })
+    eq('F11 全部提交后恢复', [pending.size, bridge.accessEpochPersistFailed()], [0, false])
+    await bridge.stop()
+  }
+
+  {
+    const faults = { saveOnly: true, commitThrows: true }
+    const { bridge, epochs } = harness(faults)
+    bridge.applyAccess({ owner: '10001', extra: [] })
+    eq('F12 旧存储写入失败期间重试不能解除暂停', bridge.reapplyAccess().ok, false)
+    faults.commitThrows = false
+    eq('F12 写入成功后才能恢复', bridge.reapplyAccess().ok, true)
+    eq('F12 旧存储读回当前代次', epochs.get('private:10002'), bridge.accessEpochOf(b))
+  }
+
   // 故障点 3：重启时读 pending 失败 → 保守地全部暂停。
   {
     const { bridge } = harness({ loadPendingThrows: true })
@@ -171,6 +212,60 @@ async function main(): Promise<void> {
       (await bridge.sendOutgoingText(b, 'x', { accessEpoch: 2, isActive: () => false })).error,
       'inactive-before-send',
     )
+    await bridge.stop()
+  }
+
+  {
+    const key = 'private:10002'
+    const { bridge, pending, epochs } = harness({
+      initialPending: new Map([[key, 9]]), initialEpochs: new Map([[key, 4]]),
+    })
+    bridge.applyAccess({ owner: '10001', extra: ['10002', '10003'] })
+    eq('F6 其他联系人变更保留原待恢复代次', pending.get(key), 9)
+    eq('F6 重新确认后超过原待恢复代次', bridge.reapplyAccess().ok && epochs.get(key), 10)
+  }
+  {
+    const faults = { commitThrows: true }
+    const { bridge, epochs } = harness(faults)
+    bridge.applyBlocked({ private: ['10002'], groups: [] })
+    eq('F7 提交失败的诊断', bridge.adminSnapshot().protocol.access, { state: 'commit-failed', pending: 1 })
+    eq('F7 黑名单换代落库失败标记', bridge.accessEpochPersistFailed(), true)
+    faults.commitThrows = false
+    eq('F7 恢复未确认的黑名单换代', bridge.reapplyAccess(), { ok: true, peers: ['private:10002'] })
+    eq('F7 确认后落库且解除暂停', [epochs.get('private:10002'), bridge.accessEpochPersistFailed()], [2, false])
+  }
+
+  {
+    const key = 'private:10002'
+    const { bridge, epochs, pending } = harness({
+      initialPending: new Map([[key, 9]]), initialEpochs: new Map([[key, 4]]),
+    })
+    bridge.beginAccessChange({ owner: '10001', extra: [] })
+    eq('F8 同一联系人变更时超过原目标', pending.get(key), 10)
+    bridge.applyAccess({ owner: '10001', extra: [] })
+    eq('F8 恢复中再次准备时继续递增，最终内存和落库一致', [epochs.get(key), bridge.accessEpochOf(b), pending.size], [11, 11, 0])
+  }
+  {
+    const key = 'private:10002'
+    const { bridge, epochs } = harness({
+      initialPending: new Map([[key, 9]]), initialEpochs: new Map([[key, 4]]),
+    })
+    bridge.applyRevoked({ private: ['10002'], groups: [] })
+    eq('F9 撤权超过原目标', [epochs.get(key), bridge.accessEpochOf(b)], [10, 10])
+  }
+
+  {
+    const faults = { loadThrows: true, initialEpochs: new Map([['private:10002', 12]]) }
+    const { bridge } = harness(faults)
+    await bridge.start()
+    eq('F10 读取失败的诊断', bridge.adminSnapshot().protocol.access, { state: 'read-failed', pending: 0 })
+    eq('F10 发送能力暂停', bridge.capabilities().privateSend.reason, 'access-paused')
+    eq('F10 代次加载失败暂停派遣', (await bridge.sendOutgoingText(b, 'x', { accessEpoch: 0 })).error, 'access-pending')
+    eq('F10 读取失败时无法提前解除暂停', bridge.reapplyAccess().ok, false)
+    faults.loadThrows = false
+    eq('F10 重新读取持久代次后恢复', [bridge.reapplyAccess().ok, bridge.accessEpochOf(b)], [true, 12])
+    eq('F10 诊断同步恢复', bridge.adminSnapshot().protocol.access, { state: 'ready', pending: 0 })
+    eq('F10 旧代次任务恢复后仍被拒绝', (await bridge.sendOutgoingText(b, 'x', { accessEpoch: 0 })).error, 'access-superseded')
     await bridge.stop()
   }
 

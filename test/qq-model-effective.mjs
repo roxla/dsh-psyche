@@ -4,6 +4,7 @@
 // 数据来自 service 层，这里验的是「页面有没有把两件事分开写、有没有在覆盖时给出待应用提示」。
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
+import { openRunningQqPanel } from './helpers/running-panel.mjs'
 
 let passed = 0
 const failures = []
@@ -51,7 +52,8 @@ function createPage() {
   }
   vm.runInNewContext(readFileSync('dist/client/index.js', 'utf8'), context)
   plugin.apply({ slots: { inject(_name, cb) { return cb() }, register(meta, component) { if (meta.name === 'main') Page = component; return () => {} } } })
-  const child = Page({}).props.children[0]
+  const unwrapHost = el => { let node = el; while (node && node.type?.prototype?.render) node = Array.isArray(node.props.children) ? node.props.children[0] : node.props.children; return node }
+  const child = unwrapHost(Page({}).props.children[0])
   const page = mount(child.type)
   const open = id => { find(page.render(), n => n.props?.id === 'lb-tab-' + id).props.onClick(); page.render() }
   const settle = async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); page.render() }
@@ -66,7 +68,7 @@ const baseAnswer = (modelView) => (url) => {
   if (url.includes('/qq/admin/blocked')) return { ok: true, available: true, counts: { private: 0, groups: 0 }, items: [] }
   if (url.includes('/qq/admin/diagnostics')) return { ok: true, available: true, items: [] }
   if (url.includes('/qq/admin/snowluma')) return { ok: true, available: true, dir: 'D:/SnowLuma' }
-  if (url.includes('/qq/workspace')) return { ok: true, available: true, state: 'ready' }
+  if (url.includes('/qq/workspace') || url.includes('/qq/admin/workspace')) return { ok: true, available: true, state: 'ready' }
   if (url.includes('/api/psyche/qq')) {
     return {
       ok: true, enabled: true, connection: 'connected',
@@ -83,7 +85,7 @@ const baseAnswer = (modelView) => (url) => {
 
 const harness = async (modelView) => {
   const p = createPage()
-  p.open('qq')
+  await openRunningQqPanel(p)
   const node = find(p.page.render(), n => n.type?.name === 'QqAdminTab')
   if (!node) throw new Error('QqAdminTab not mounted')
   const qq = mount(node.type, node.props)

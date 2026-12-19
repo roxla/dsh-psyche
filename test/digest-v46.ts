@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { migrate, openDatabase, SCHEMA_VERSION } from '../packages/core/dist/index.js'
+import { openHistoricalDb } from './helpers/historical-db.ts'
 import {
   claimDigestJob,
   completeDigestJob,
@@ -181,21 +182,12 @@ console.log('[digest-v46] W6 字段语义验收')
 
 // ── W6c：v45 → v46 保留历史混写值，不自动回填
 {
-  const { db } = await setup()
-  // 还原成 v45 的形状：拆掉 v46 的触发器、删掉 v46 的列、抹掉迁移登记。
-  db.run('DROP TRIGGER IF EXISTS trg_bindings_committed_to_seq_frozen')
-  db.run('DROP TRIGGER IF EXISTS trg_bindings_committed_to_seq_no_replace')
-  db.run('ALTER TABLE project_session_bindings DROP COLUMN handoff_seq')
-  db.run('DELETE FROM schema_migrations WHERE version IN (46, 47, 48)')
-  // v47 的额度账本两张表也要撤掉，否则重放迁移会撞「已存在」。
-  db.run('DROP TABLE IF EXISTS qq_quota_reservations')
-  db.run('DROP TABLE IF EXISTS qq_quota_meta')
-  db.run('PRAGMA user_version = 45')
+  const db = openHistoricalDb(join(dir, 'digest-v45.sqlite3'), 45, quiet)
   ensureProject(db, { projectId: 'p_w6c', canonicalName: 'W6C' })
   bindSession(db, { bindingId: 'b_w6c', projectId: 'p_w6c', platform: 'desktop', sessionRef: 's_w6c', grantGeneration: 'g1' })
   // v45 时代这个列是两件事混写的：这里写一个「不可解释的 7」。
   db.run(`UPDATE project_session_bindings SET committed_to_seq = 7 WHERE binding_id = 'b_w6c'`)
-  eq('W6c 已倒回 v45', Number(db.get<{ user_version?: number }>('PRAGMA user_version')?.user_version ?? 0), 45)
+  eq('W6c 历史库为 v45', Number(db.get<{ user_version?: number }>('PRAGMA user_version')?.user_version ?? 0), 45)
 
   await migrate(db, quiet)
   eq('W6c 重新迁移到 v46', Number(db.get<{ user_version?: number }>('PRAGMA user_version')?.user_version ?? 0), SCHEMA_VERSION)

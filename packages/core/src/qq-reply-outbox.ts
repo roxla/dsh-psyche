@@ -11,17 +11,9 @@ import { CODE, PsycheError, invalid } from './errors.js'
 import type { ChatSendResult } from './chat-transport.js'
 import { writeReminderOutcome } from './reminders.js'
 
-export const QQ_REPLY_STATUSES = [
-  'pending',
-  'dispatching',
-  'sent',
-  'failed',
-  'unknown',
-  'expired',
-  'cancelled',
-] as const
-
-export type QqReplyStatus = (typeof QQ_REPLY_STATUSES)[number]
+import { QQ_REPLY_STATUSES, type QqReplyStatus, type QqReplyOutboxRow, type QqReplyEnqueueInput, type QqReplyEnqueueResult } from 'dsh-psyche-contract'
+export { QQ_REPLY_STATUSES } from 'dsh-psyche-contract'
+export type { QqReplyStatus, QqReplyOutboxRow, QqReplyEnqueueInput, QqReplyEnqueueResult } from 'dsh-psyche-contract'
 
 export const QQ_REPLY_TTL_MS = 30 * 60 * 1000
 export const QQ_REPLY_TTL_MIN_MS = 5 * 60 * 1000
@@ -45,44 +37,6 @@ export const QQ_REPLY_ERROR = Object.freeze({
   ownerMismatch: 'E_REPLY_OUTBOX_OWNER_MISMATCH',
 })
 
-export interface QqReplyOutboxRow {
-  readonly replyId: string
-  readonly personaId: string
-  readonly contactId: string
-  readonly platform: string
-  readonly stableUserId: string
-  readonly sessionId: string
-  readonly sessionSeq: number
-  readonly turn: number | null
-  readonly step: number | null
-  readonly transportId: string
-  readonly targetKind: 'private'
-  readonly payloadText: string
-  readonly textHash: string
-  readonly quoteMessageId: string | null
-  readonly status: QqReplyStatus
-  readonly attempts: number
-  readonly lastErrorCode: string | null
-  readonly receipt: string | null
-  readonly createdAt: string
-  readonly expiresAt: string
-  readonly retryAt: string | null
-  readonly dispatchStartedAt: string | null
-  readonly sentAt: string | null
-  readonly terminalAt: string | null
-  readonly updatedAt: string
-  /**
-   * 12a：入队时刻的授权代次。`null` 表示这条是迁移 35 之前写入的、没有快照——
-   * 派发前必须按「缺少授权快照」停止，不能拿当前代次补上。
-   */
-  readonly accessEpoch: number | null
-  /**
-   * 第 53 轮外部评审 P1-A：这条队列若来自提醒，记住提醒身份。
-   * worker 领取与发送前按它复核提醒是否仍待投递；终态也回写提醒。
-   */
-  readonly reminderId: string | null
-}
-
 interface QqReplyDbRow {
   reply_id: string
   persona_id: string
@@ -96,6 +50,7 @@ interface QqReplyDbRow {
   transport_id: string
   target_kind: 'private'
   payload_text: string
+  prefer_voice?: number
   text_hash: string
   quote_message_id: string | null
   status: QqReplyStatus
@@ -184,6 +139,7 @@ export function toQqReplyRow(row: QqReplyDbRow): QqReplyOutboxRow {
     transportId: row.transport_id,
     targetKind: row.target_kind,
     payloadText: row.payload_text,
+    ...(row.prefer_voice === 1 ? { preferVoice: true } : {}),
     textHash: row.text_hash,
     quoteMessageId: row.quote_message_id,
     status: row.status,
@@ -202,30 +158,6 @@ export function toQqReplyRow(row: QqReplyDbRow): QqReplyOutboxRow {
   }
 }
 
-export interface QqReplyEnqueueInput {
-  readonly personaId: string
-  readonly contactId: string
-  readonly stableUserId: string
-  readonly sessionId: string
-  readonly sessionSeq: number
-  readonly turn?: number | null
-  readonly step?: number | null
-  readonly transportId: string
-  readonly payloadText: string
-  readonly quoteMessageId?: string | null
-  readonly ttlMs?: number
-  readonly now?: string
-  /** 12a：入队时刻的授权代次；不给就是「没有快照」，派发前会被停止。 */
-  readonly accessEpoch?: number | null
-  /** 第 53 轮 P1-A：来自提醒时带上提醒身份，worker 据此复核取消与回写终态。 */
-  readonly reminderId?: string | null
-}
-
-export interface QqReplyEnqueueResult {
-  readonly row: QqReplyOutboxRow
-  readonly duplicate: boolean
-}
-
 /** 发送前复核：返回稳定原因码则取消该条；返回 null 表示可发送。 */
 export type QqReplyAuthorization = (row: QqReplyOutboxRow) => string | null
 
@@ -233,6 +165,7 @@ export interface QqReplyClaimInput {
   readonly limit: number
   readonly authorization: QqReplyAuthorization
   readonly transportCheck: (row: QqReplyOutboxRow) => boolean
+  readonly routeMatches?: (row: QqReplyOutboxRow) => boolean
   readonly now?: string
 }
 
@@ -303,6 +236,7 @@ export function refreshDeferredReplies(input: RefreshDeferredRepliesInput): numb
   const horizon = input.db.all<QqReplyDbRow>(
     `SELECT * FROM qq_reply_outbox
       WHERE reminder_id IS NOT NULL AND status = 'pending' AND retry_at IS NOT NULL
+        AND last_error_code IS NOT 'activity-budget-wait'
         AND retry_at > ?
       ORDER BY created_at ASC, reply_id ASC`,
     [input.now],
@@ -404,6 +338,7 @@ export class QqReplyOutboxStore {
     const sessionSeq = positiveInt(input.sessionSeq, 'sessionSeq')
     const transportId = text(input.transportId, 'transportId', 120)
     const payloadText = text(input.payloadText, 'payloadText', 8000)
+    const preferVoice = input.preferVoice === true && !input.reminderId
     const quoteMessageId = optionalText(input.quoteMessageId, 'quoteMessageId', 120)
     const ttl = typeof input.ttlMs === 'number' && Number.isFinite(input.ttlMs)
       ? Math.min(QQ_REPLY_TTL_MAX_MS, Math.max(QQ_REPLY_TTL_MIN_MS, Math.floor(input.ttlMs)))
@@ -425,6 +360,7 @@ export class QqReplyOutboxStore {
           || existing.textHash !== textHash
           || existing.transportId !== transportId
           || existing.quoteMessageId !== quoteMessageId
+          || (existing.preferVoice === true) !== preferVoice
         ) {
           throw fail(QQ_REPLY_ERROR.conflict, '同一 session_seq 已存在不同内容的回复')
         }
@@ -444,8 +380,8 @@ export class QqReplyOutboxStore {
         `INSERT INTO qq_reply_outbox (
            reply_id, persona_id, contact_id, platform, stable_user_id, session_id, session_seq,
            turn, step, transport_id, target_kind, payload_text, text_hash, quote_message_id,
-           status, attempts, created_at, expires_at, updated_at, access_epoch, reminder_id
-         ) VALUES (?, ?, ?, 'qq', ?, ?, ?, ?, ?, ?, 'private', ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)
+           status, attempts, created_at, expires_at, updated_at, access_epoch, reminder_id, prefer_voice
+         ) VALUES (?, ?, ?, 'qq', ?, ?, ?, ?, ?, ?, 'private', ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(persona_id, contact_id, session_id, session_seq) DO NOTHING`,
         [
           replyId,
@@ -465,6 +401,7 @@ export class QqReplyOutboxStore {
           now,
           typeof input.accessEpoch === 'number' ? input.accessEpoch : null,
           typeof input.reminderId === 'string' && input.reminderId.length > 0 ? input.reminderId : null,
+          preferVoice ? 1 : 0,
         ],
       )
       if (inserted.changes === 0) {
@@ -475,6 +412,7 @@ export class QqReplyOutboxStore {
           || again.textHash !== textHash
           || again.transportId !== transportId
           || again.quoteMessageId !== quoteMessageId
+          || (again.preferVoice === true) !== preferVoice
         ) {
           throw fail(QQ_REPLY_ERROR.conflict, '同一 session_seq 已存在不同内容的回复')
         }
@@ -600,6 +538,16 @@ export class QqReplyOutboxStore {
     })
   }
 
+  deferForActivityBudget(replyId: string, nowInput?: string): void {
+    const now = time(nowInput ?? this.now(), 'now')
+    const retryAt = new Date(Date.parse(now) + 60_000).toISOString()
+    this.db.run(`UPDATE qq_reply_outbox
+      SET status='pending', retry_at=?, expires_at=MAX(expires_at, ?), attempts=MAX(attempts-1, 0),
+          dispatch_started_at=NULL, last_error_code='activity-budget-wait', updated_at=?
+      WHERE reply_id=? AND reminder_id IS NOT NULL AND status='dispatching'`,
+    [retryAt, expiresFor(retryAt), now, replyId])
+  }
+
   /**
    * 逐条领取：同 Contact 单飞，unknown 阻塞同 Contact 后续；发送前复核失败的行直接取消。
    */
@@ -609,21 +557,6 @@ export class QqReplyOutboxStore {
     return this.db.transaction(() => {
       this.#expireDue(now)
 
-      const busy = new Set(
-        this.db
-          .all<{ contact_id: string }>(
-            `SELECT DISTINCT contact_id FROM qq_reply_outbox WHERE status = 'dispatching'`,
-          )
-          .map((row) => row.contact_id),
-      )
-      const unknown = new Set(
-        this.db
-          .all<{ contact_id: string }>(
-            `SELECT DISTINCT contact_id FROM qq_reply_outbox WHERE status = 'unknown'`,
-          )
-          .map((row) => row.contact_id),
-      )
-
       // FIFO 队首优先：先锁定每个 Contact 的最早未终结任务，再判断能否领取。
       // 队首仍在 dispatching/unknown，或 retry_at 尚未到期时，整个 Contact 阻塞；
       // 不能跳过队首去领取更晚的消息。
@@ -631,17 +564,19 @@ export class QqReplyOutboxStore {
         `SELECT * FROM qq_reply_outbox
           WHERE status IN ('pending','dispatching','unknown')
           ORDER BY created_at ASC, session_seq ASC, reply_id ASC`,
-      )
-      const heads = new Map<string, QqReplyDbRow>()
-      for (const raw of activeRows) {
-        if (!heads.has(raw.contact_id)) heads.set(raw.contact_id, raw)
+      ).map(toQqReplyRow).filter((row) => input.routeMatches?.(row) !== false)
+      const blocked = new Set(activeRows
+        .filter((row) => row.status === 'dispatching' || row.status === 'unknown')
+        .map((row) => row.contactId))
+      const heads = new Map<string, QqReplyOutboxRow>()
+      for (const row of activeRows) {
+        if (!heads.has(row.contactId)) heads.set(row.contactId, row)
       }
 
       const claimed: QqReplyOutboxRow[] = []
-      for (const raw of heads.values()) {
+      for (const row of heads.values()) {
         if (claimed.length >= limit) break
-        const row = toQqReplyRow(raw)
-        if (busy.has(row.contactId) || unknown.has(row.contactId)) continue
+        if (blocked.has(row.contactId)) continue
         if (row.status !== 'pending') continue
         if (row.retryAt !== null && row.retryAt > now) continue
 
@@ -863,6 +798,22 @@ export class QqReplyOutboxStore {
       [now, now, now],
     )
     return pending.changes + unknown.changes
+  }
+
+  /**
+   * 在**调用方已开的事务里**裁决（不自己开事务）。
+   *
+   * Owner 裁决片要把「队列行结论」和「额度行结论」写进同一个事务：任一侧失败就整体回滚。
+   * 这里只做裁决本身的校验与写入，事务边界由调用方负责；`#applyUnknownVerdict` 的
+   * 三条硬约束（关联成立、每条 UPDATE 恰好命中 1 行、裁决记录主键防并发相反裁决）一条不减。
+   */
+  applyUnknownVerdictWithinTransaction(
+    row: QqReplyOutboxRow,
+    verdict: 'received' | 'not-received',
+    by: string,
+    now?: string,
+  ): QqReplyOutboxRow | undefined {
+    return this.#applyUnknownVerdict(row, verdict, by, time(now ?? this.now(), 'now'))
   }
 
   /**

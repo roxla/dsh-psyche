@@ -273,7 +273,12 @@ export interface RememberMessageInput {
 export async function rememberAssistantMessage(
   deps: RememberButtonDeps,
   input: RememberMessageInput,
+  authorize: () => boolean = () => true,
 ): Promise<RememberButtonResult> {
+  const requireCurrent = () => {
+    if (!authorize()) throw new RememberButtonError('E_OWNER_RESULT_EXPIRED', 'Owner 会话已失效')
+  }
+  requireCurrent()
   const sessionId = requireId(input.sessionId, SESSION_PATTERN, 'sessionId')
   const assistantMessageId = requireId(input.assistantMessageId, MESSAGE_PATTERN, 'assistantMessageId')
   const binding = deps.runtimeInputs.read(sessionId)
@@ -305,6 +310,7 @@ export async function rememberAssistantMessage(
       // 读句柄关不掉不影响结果。
     }
   }
+  requireCurrent()
   const assistantIndex = findAssistantIndex(events, assistantMessageId)
   if (assistantIndex < 0) {
     const assistantEvents = events.filter((event) => event?.type === 'assistant/message')
@@ -343,6 +349,7 @@ export async function rememberAssistantMessage(
   // 收窄成 fact 才符合 Core 的晋升规则（fact 1 条证据即可）。
   const kind = 'fact' as const
   const core = await deps.core()
+  requireCurrent()
   const db = core.db
   const captureKey = typeof userEvent.seq === 'number' ? String(userEvent.seq) : null
   if (captureKey === null) {
@@ -370,6 +377,7 @@ export async function rememberAssistantMessage(
     }
     source = findSource(db, binding.platform, sessionId, captureKey)
   }
+  requireCurrent()
   if (source === null) {
     throw new RememberButtonError('E_SOURCE_MISSING', '这条对话还没有被采集，先等一轮再点')
   }

@@ -70,6 +70,7 @@ export interface InitClaim {
   /** 自定义人格的显示名（预设人格为 null；旧 claim 没有这个字段）。 */
   presetName?: string | null
   pendingIdentityHash: string | null
+  preserveIdentity?: boolean
 }
 
 /** `persona.json` 里的初始化记录（字段与 §39.4 一致）。 */
@@ -495,11 +496,19 @@ export function initializePersona(
     presetId?: PresetId | string
     presetDir?: string | URL
     custom?: CustomPersonaInput
+    adoptExistingIdentity?: boolean
   } & InitDeps,
 ): InitializeResult {
   const deps = resolveDeps(options)
   const paths = initPathsOf(options.dataDir)
-  const custom = options.custom ? normaliseCustomPersona(options.custom) : null
+  const before = inspectInitialization(options)
+  const adopt = options.adoptExistingIdentity === true
+  if (adopt && (!before.files.identity || before.files.persona || before.files.claim)) {
+    throw new PsycheError(CODE.initState, '只有存在原文且尚无人格记录时才能补全')
+  }
+  const legacy = adopt ? deps.fs.readFileSync(paths.identity, 'utf8') : null
+  const customInput = legacy === null ? options.custom : { identity: legacy, name: '现有人格' }
+  const custom = customInput ? normaliseCustomPersona(customInput) : null
   if (!custom && (typeof options.presetId !== 'string' || !options.presetId)) {
     throw new PsycheError(CODE.validation, '初始化必须选一个预设，或提供自定义身份正文。')
   }
@@ -516,7 +525,6 @@ export function initializePersona(
     ? CUSTOM_DEFAULT_TENDENCIES.map((item) => ({ ...item }))
     : (preset?.tendencies ?? []).map((item) => ({ ...item }))
 
-  const before = inspectInitialization(options)
   if (before.state === 'locked') {
     throw new PsycheError(
       CODE.initLocked,
@@ -534,7 +542,7 @@ export function initializePersona(
       state: before.state,
     })
   }
-  if (before.state === 'damaged') {
+  if (before.state === 'damaged' && !adopt) {
     throw new PsycheError(CODE.initState, `目录状态不明确，不能初始化：${before.detail}`, { state: before.state })
   }
 
@@ -546,15 +554,28 @@ export function initializePersona(
     startedAt,
     presetId,
     presetName: custom ? custom.name : null,
-    pendingIdentityHash: null,
+    pendingIdentityHash: legacy === null ? null : sha256OfText(legacy),
+    ...(adopt ? { preserveIdentity: true } : {}),
   })
+
+  try {
+    if (deps.fs.existsSync(paths.persona)) throw new PsycheError(CODE.initRace, '人格记录已改变，请刷新状态')
+    if (!adopt && deps.fs.existsSync(paths.identity)) throw new PsycheError(CODE.initRace, '人格原文已改变，请刷新状态')
+    if (adopt && deps.fs.readFileSync(paths.identity, 'utf8') !== legacy) {
+      throw new PsycheError(CODE.initRace, '现有人格原文已改变，请刷新状态')
+    }
+  } catch (error) {
+    deps.fs.unlinkSync(paths.claim)
+    throw error
+  }
 
   let step = 1
   try {
     // 1–2. identity.md（原文；原子写）
     step = 2
-    writeAtomic(deps.fs, deps.pid, paths.identity, identitySource)
+    if (!adopt) writeAtomic(deps.fs, deps.pid, paths.identity, identitySource)
     const identityText = deps.fs.readFileSync(paths.identity, 'utf8')
+    if (adopt && identityText !== legacy) throw new PsycheError(CODE.initRace, '现有人格原文已改变，请刷新状态')
     const identityHash = sha256OfText(identityText)
     const identityBytes = deps.fs.statSync(paths.identity).size
 
@@ -821,7 +842,9 @@ export function abortInitialization(
   // 会把「刚写的 identity」误判成「历史文件」而留下残骸（persona-consistency 曾因此偶发失败）。
   const removed: string[] = []
 
-  for (const file of [paths.identity, paths.persona]) {
+  const claim = loadClaim(deps.fs, paths.claim).claim
+  const files = claim?.preserveIdentity ? [paths.persona] : [paths.identity, paths.persona]
+  for (const file of files) {
     if (!deps.fs.existsSync(file)) continue
     deps.fs.unlinkSync(file)
     removed.push(file)
@@ -1032,6 +1055,7 @@ function loadClaim(fs: InitFs, file: string): { claim: InitClaim | null; problem
       presetId: typeof record.presetId === 'string' ? record.presetId : null,
       presetName: typeof record.presetName === 'string' ? record.presetName : null,
       pendingIdentityHash: typeof record.pendingIdentityHash === 'string' ? record.pendingIdentityHash : null,
+      preserveIdentity: record.preserveIdentity === true,
     },
     problem: null,
   }

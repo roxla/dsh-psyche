@@ -1,0 +1,35 @@
+diff --git a/src/onebot/actions.js b/src/onebot/actions.js
+index 34f1995..a39f1d8 100644
+--- a/src/onebot/actions.js
++++ b/src/onebot/actions.js
+@@ -40,2 +40,3 @@ handlers.get_version_info = async () => {
+     app_full_name: `waylay v${VERSION}`,
++    psyche_source_id_version: 2,
+   };
+diff --git a/src/onebot/events.js b/src/onebot/events.js
+index aed5108..6472dac 100644
+--- a/src/onebot/events.js
++++ b/src/onebot/events.js
+@@ -314,2 +314,5 @@ class EventTranslator {
+       const base = {
++        ...(typeof msg.msgId === "string" && /^[1-9][0-9]{0,25}$/.test(msg.msgId)
++          ? { psyche_source_id: msg.msgId }
++          : {}),
+         time: parseInt(msg.msgTime) || Math.floor(Date.now() / 1000),
+diff --git a/src/onebot/message.js b/src/onebot/message.js
+index 3212f6e..454ae76 100644
+--- a/src/onebot/message.js
++++ b/src/onebot/message.js
+@@ -297,5 +297,11 @@ function convertElement(el, msg) {
+   if (el.replyElement) {
++    const recordId = el.replyElement.sourceMsgIdInRecords;
+     return {
+       type: "reply",
+-      data: { id: String(el.replyElement.sourceMsgIdInRecords || el.replyElement.replayMsgId || "0") },
++      data: {
++        id: String(recordId || el.replyElement.replayMsgId || "0"),
++        ...(typeof recordId === "string" && /^[1-9][0-9]{0,25}$/.test(recordId)
++          ? { psyche_source_id: recordId }
++          : {}),
++      },
+     };

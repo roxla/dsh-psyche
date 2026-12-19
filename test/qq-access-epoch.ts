@@ -56,6 +56,20 @@ async function main(): Promise<void> {
 
   eq('初始代次是 0', bridge.accessEpochOf(b), 0)
 
+  const changed = harness()
+  await changed.start()
+  changed.applyAccess({ owner: ' 10001 ', extra: [' 10002 ', '10002'] })
+  eq('空白与重复项不改变实际准入', changed.accessEpochOf(b), 0)
+  changed.applyAccess({ owner: '10001', extra: ['10002', '*'] })
+  eq('整份名单无效时原有对象同步换代', changed.accessEpochOf(b), 1)
+  eq('无效白名单无私聊能力', changed.capabilities().privateIntake.reason, 'disabled')
+  changed.applyAccess(null)
+  eq('恢复合法配置再换代', changed.accessEpochOf(b), 2)
+  eq('名单失效前的回复在恢复后仍拒绝',
+    (await changed.sendOutgoingText(b, 'x', { accessEpoch: 0, isActive: () => false })).error,
+    'access-superseded')
+  await changed.stop()
+
   bridge.applyAccess({ owner: '10001', extra: [] })
   eq('撤销后代次前进到 1', bridge.accessEpochOf(b), 1)
   eq(

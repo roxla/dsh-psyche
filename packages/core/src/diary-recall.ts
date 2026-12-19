@@ -3,17 +3,13 @@
 // 不建第二套检索：复用 fts_index 的 kind='diary' 行、同一套中文 bigram 查询分析与 MATCH 表达式，
 // 只是把「结果集」换成 diaries / diary_versions。Scope 过滤在 SQL 内、LIMIT 之前完成。
 //
-// 可见性规则（与 Recall 的 Scope 语义一致）：
-//   全局日记（contact_id 与 room_id 都为空）对所有范围可见；
-//   Contact 日记只对该 Contact 可见；Room 日记只对该 Room 可见。
-// 没有任何匹配时返回空数组（由调用方决定是否 abstain），绝不编造经历。
 import { analyzeFtsQuery, buildFtsQuery } from './fts.js'
 import type { Db } from './adapter.js'
+import { derivedAccessCurrent, type DerivedAccess } from './derived-access.js'
+import { diaryVisible } from './diary-visibility.js'
+import type { RecordedRecallRange } from './recall-query-expansion.js'
 
-export interface DiaryRecallScope {
-  contactId?: string | null
-  roomId?: string | null
-}
+export type DiaryRecallScope = DerivedAccess
 
 export interface DiaryHit {
   diaryId: string
@@ -37,7 +33,7 @@ function likePattern(value: string): string {
  *
  * 参数：
  *   - `query`：用户问题（与 Artifact 检索共用同一份分词）；
- *   - `scope`：当前可信 Contact / Room（缺失 = 只能看到全局日记）；
+ *   - `scope`：当前可信读取授权；缺失时返回空。
  *   - `limit`：最多返回几条（默认 8，上限 20）。
  *
  * 返回：按 BM25 分数降序、同分按 diary_id 升序的日记正文片段（含 head 版本）。
@@ -47,23 +43,17 @@ export function searchDiaryFts(
   query: string,
   scope: DiaryRecallScope = {},
   limit = 8,
+  recorded?: RecordedRecallRange,
 ): DiaryHit[] {
   const trimmed = String(query ?? '').trim()
-  if (trimmed === '') return []
+  if (trimmed === '' || !derivedAccessCurrent(scope)) return []
   if (Array.from(trimmed).length > MAX_QUERY_CHARS) return []
 
   const analysis = analyzeFtsQuery(trimmed)
-  const contact = typeof scope.contactId === 'string' ? scope.contactId.trim() : ''
-  const room = typeof scope.roomId === 'string' ? scope.roomId.trim() : ''
   const bounded = Math.max(1, Math.min(Math.trunc(limit), MAX_LIMIT))
-
-  // 可见性表达式：全局 OR 当前 Contact OR 当前 Room。参数恒有四项（空串当 NULL 用）。
-  const visible = `
-      AND (
-        (d.contact_id IS NULL AND d.room_id IS NULL)
-        OR (? <> '' AND d.contact_id = ?)
-        OR (? <> '' AND d.room_id = ?)
-      )`
+  const visible = diaryVisible(scope)
+  const between = recorded ? 'AND julianday(v.created_at)>=julianday(?) AND julianday(v.created_at)<julianday(?)' : ''
+  const times = recorded ? [recorded.from, recorded.until] : []
 
   if (analysis.mode === 'like') {
     const parts = analysis.likeSegments.map((segment) => segment.trim()).filter((item) => item.length > 0)
@@ -76,11 +66,12 @@ export function searchDiaryFts(
         JOIN diary_versions v ON v.diary_id = d.diary_id AND v.version = d.head_version
        WHERE 1 = 1
          ${conditions}
-         ${visible}
+         ${between}
+         AND (${visible.sql})
        ORDER BY d.local_date DESC, d.diary_id ASC
        LIMIT ?`
-    const params: Array<string | number> = [...parts.map(likePattern), contact, contact, room, room, bounded]
-    return db.all<DiaryHit>(sql, params)
+    const hits = db.all<DiaryHit>(sql, [...parts.map(likePattern), ...times, ...visible.params, bounded])
+    return derivedAccessCurrent(scope) ? hits : []
   }
 
   const expression = buildFtsQuery(analysis)
@@ -96,10 +87,10 @@ export function searchDiaryFts(
       JOIN diary_versions v ON v.diary_id = d.diary_id AND v.version = d.head_version
      WHERE fts_index MATCH ? AND f.kind = 'diary'
        ${likeConditions}
-       ${visible}
+       ${between}
+       AND (${visible.sql})
      ORDER BY score DESC, f.ref_id ASC
      LIMIT ?`
-  const params: Array<string | number> = [expression, ...analysis.likeSegments.map(likePattern)]
-  params.push(contact, contact, room, room, bounded)
-  return db.all<DiaryHit>(sql, params)
+  const hits = db.all<DiaryHit>(sql, [expression, ...analysis.likeSegments.map(likePattern), ...times, ...visible.params, bounded])
+  return derivedAccessCurrent(scope) ? hits : []
 }

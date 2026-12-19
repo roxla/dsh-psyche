@@ -1,4 +1,4 @@
-// 灵伴 · 浏览器半侧：共享工具（样式、UI 原语、格式化、取数钩子）
+// 心灵 · 浏览器半侧：共享工具（样式、UI 原语、格式化、取数钩子）
 //
 // 页签组件共同依赖的底座：PANEL_CSS 一次注入、ui*/card/row/pill 等原语、fmt* 格式化、
 // usePanel（20 秒轮询面板快照）与 useEndpoint（按 tick 重取只读路由）。
@@ -46,27 +46,27 @@ const PANEL_CSS = `
   .lb-panel,.lb-panel * { box-sizing:border-box }
   .lb-panel button,.lb-panel select { font:inherit }
   .lb-panel :focus-visible { outline:2px solid var(--lb-accent); outline-offset:3px }
-  .lb-header { flex:none; display:flex; flex-wrap:wrap; align-items:center; gap:12px; padding:20px 24px 16px; }
-  .lb-title-row { display:flex; align-items:center; gap:10px; min-width:0 }
-  .lb-header h1 { font-size:20px; font-weight:650; margin:0; line-height:1.3 }
   .lb-header-actions { margin-left:auto; display:flex; flex-wrap:wrap; align-items:center; gap:12px }
   .lb-updated,.lb-help { font-size:12px; color:var(--lb-muted) }
   .lb-tabs { display:flex; flex:none; gap:4px; padding:0 24px; overflow-x:auto; border-bottom:1px solid var(--lb-line); }
-  .lb-subnav { display:flex; flex:none; flex-wrap:wrap; gap:8px; padding:10px 24px 0; }
-  .lb-subnav button { padding:6px 10px; border:1px solid var(--lb-line); border-radius:8px; background:transparent; color:var(--lb-muted); cursor:pointer; font-size:12px }
-  .lb-subnav button:hover { color:var(--lb-text); border-color:var(--lb-accent) }
-  /* QQ 运行管理页（v29.65）：状态带 → 两列卡 → 数字条 → 日志 → 指南，都按效果图的排布走，
-     但只用宿主 token，不自绘深色与发光。窄屏靠容器查询折成一列，不靠 JS 测量。 */
+  /* QQ 运行管理基础容器，由工作台改写卡片和导航的主题语义。 */
   .lb-qq-ops { display:flex; flex-direction:column; gap:16px; min-width:0 }
   .lb-qq-band { display:flex; align-items:stretch; flex-wrap:wrap; border:1px solid var(--lb-line); border-radius:10px; background:var(--lb-panel); overflow:hidden }
   .lb-qq-band-main { flex:1 1 300px; display:flex; align-items:center; gap:12px; padding:18px 20px; min-width:0 }
   .lb-qq-band-flow { flex:0 0 auto; display:flex; align-items:center; gap:6px; padding:18px 20px; border-left:1px solid var(--lb-line) }
   .lb-qq-band-action { flex:0 0 auto; display:flex; align-items:center; padding:18px 20px; border-left:1px solid var(--lb-line) }
+  .lb-qq-provider-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr)); gap:12px }
+  .lb-qq-provider-fields > label { display:grid; gap:6px; min-width:0 }
+  .lb-qq-provider-fields .lb-input { width:100%; min-width:0; box-sizing:border-box }
   .lb-qq-pair { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; align-items:stretch }
   /* ── QQ-UI-3f：125% / 150% 缩放下三列折两列、再折单列。一律按容器宽度折，不做 JS 测量；
      缩放会等比例缩小容器宽度，所以同一条容器查询在 125% / 150% 下自然命中更窄的那一档。 */
-  .lb-obj-head { display:grid; grid-template-columns:1.3fr 0.8fr 1.5fr 1fr 1fr 0.6fr; gap:8px; align-items:baseline; font-size:11px; color:var(--lb-muted) }
-  .lb-obj-row { display:grid; grid-template-columns:1.3fr 0.8fr 1.5fr 1fr 1fr 0.6fr; gap:8px; align-items:baseline; font-size:12px; padding:5px 2px; border-bottom:1px dashed color-mix(in srgb,var(--lb-line) 70%,transparent) }
+  .lb-obj-head,.lb-obj-row { display:grid; grid-template-columns:minmax(130px,1.2fr) minmax(72px,.65fr) minmax(105px,1fr) minmax(115px,1fr) minmax(92px,.8fr) 76px; gap:12px; align-items:center; padding:9px 8px }
+  .lb-obj-head { font-size:12px; color:var(--lb-muted); background:var(--lb-soft); border-radius:8px }
+  .lb-obj-row { font-size:13px; border-bottom:1px solid var(--lb-line) }
+  .lb-obj-row > * { min-width:0 }
+  .lb-obj-name { white-space:nowrap; font-variant-numeric:tabular-nums }
+  .lb-obj-row > button { justify-self:start }
   .lb-obj-row:last-of-type { border-bottom:0 }
   .lb-obj-row[data-selected=true] { background:var(--lb-accent-soft) }
   /* 单列时每个值前面带上列名，否则六列折成一行行数字就看不出哪个是哪个。 */
@@ -77,7 +77,7 @@ const PANEL_CSS = `
   .lb-qq-stats { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); border:1px solid var(--lb-line); border-radius:10px; background:var(--lb-panel); overflow:hidden }
   .lb-qq-stat { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:14px 18px; border-left:1px solid var(--lb-line); min-width:0 }
   .lb-qq-stat:first-child { border-left:0 }
-  .lb-qq-stat-label { font-size:11px; color:var(--lb-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+  .lb-qq-stat-label { font-size:12px; color:var(--lb-muted) }
   .lb-qq-stat-value { font-size:22px; font-weight:600; line-height:1.2; font-variant-numeric:tabular-nums }
   .lb-qq-card { display:flex; flex-direction:column; border:1px solid var(--lb-line); border-radius:10px; background:var(--lb-panel); min-width:0 }
   .lb-qq-card-head { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:14px 18px; border-bottom:1px solid var(--lb-line) }
@@ -110,11 +110,13 @@ const PANEL_CSS = `
   .lb-memory-item { padding:8px 0; border-top:1px dashed rgba(127,127,127,0.2); }
   .lb-memory-head { display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; font-size:13px; }
   .lb-memory-statement { min-width:0; overflow-wrap:anywhere; }
+  .lb-history-times { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr)); gap:12px; }
+  .lb-history-times > label, .lb-history-times input { min-width:0; width:100%; box-sizing:border-box; }
   .lb-seg { display:inline-flex; gap:4px; flex-wrap:wrap; }
   .lb-seg button[aria-pressed=true] { border-color:var(--lb-accent); color:var(--lb-text); }
   .lb-radar-numbers { display:flex; flex-direction:column; gap:4px; }
   .lb-radar-row { display:flex; justify-content:space-between; gap:10px; font-size:12px; padding:3px 0; border-bottom:1px solid var(--lb-line); }
-  .lb-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; align-items:start; min-width:0; }
+  .lb-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; min-width:0; }
   .lb-grid > *, .lb-stack > * { min-width:0 }
   .lb-section { padding:20px; border:1px solid var(--lb-line); border-radius:10px; background:var(--lb-panel); overflow-wrap:anywhere; }
   .lb-section-head { display:flex; align-items:center; flex-wrap:wrap; justify-content:space-between; gap:8px; margin-bottom:16px; }
@@ -182,7 +184,6 @@ const PANEL_CSS = `
     .lb-obj-cell-label { display:inline }
     .lb-row { flex-direction:column; gap:12px }
     .lb-row-value { flex:auto; width:100%; text-align:left }
-    .lb-header { padding:16px; gap:10px }
     .lb-tabs { padding:0 16px }
     .lb-canvas { padding:16px }
     .lb-canvas-sea { padding:0 }
@@ -419,19 +420,228 @@ function validPrefs(value: any): value is PanelData['prefs'] {
 }
 
 /** 同一页面生命周期内保留逐项写状态；旧 panel/完整 POST 响应不能覆盖其他项。 */
+let psycheOwnerKey: CryptoKey | null = null
+const ownerSessions = new Map<string, { token: string; until: number }>()
+let ownerBusyUntil = 0
+
+let ownerRevision = 0
+let ownerRequests: AbortController | undefined
+let ownerLockReason: 'initial' | 'locking' | 'locked' | 'unconfirmed' | 'invalid' | 'host' = 'initial'
+const ownerSubscribers = new Set<() => void>()
+const memoryAccessSubscribers = new Set<() => void>()
+
+let memoryEpoch = 0
+let memoryChannel: BroadcastChannel | undefined
+
+function subscribeMemoryChanges(): () => void {
+  if (typeof browser.BroadcastChannel !== 'function') return () => {}
+  let channel: BroadcastChannel
+  try { channel = new browser.BroadcastChannel('dsh-psyche-memory-v1') }
+  catch { return () => {} }
+  memoryChannel = channel
+  channel.onmessage = event => {
+    if (event.data === 'invalidate') invalidateMemoryViews(false)
+    // A remote lock can only retire access. Keep any local signed logout running.
+    if (event.data === 'lock' && ownerLockReason !== 'locking') setPsycheOwnerKey(null)
+  }
+  return () => {
+    if (memoryChannel === channel) memoryChannel = undefined
+    channel.onmessage = null
+    channel.close()
+  }
+}
+
+function invalidateMemoryViews(broadcast = true, feedbackOnly = false): void {
+  if (!feedbackOnly) memoryEpoch++
+  if (broadcast) {
+    try { memoryChannel?.postMessage('invalidate') }
+    catch { /* Local invalidation must survive a closing window. */ }
+  }
+  clearMemoryReceipts()
+  for (const refresh of memoryAccessSubscribers) refresh()
+}
+function useOwnerRevision(): number {
+  const [revision, setRevision] = React.useState(ownerRevision)
+  React.useEffect(() => {
+    const refresh = () => setRevision(ownerRevision)
+    ownerSubscribers.add(refresh)
+    refresh()
+    return () => { ownerSubscribers.delete(refresh) }
+  }, [])
+  return revision
+}
+
+function setPsycheOwnerKey(key: CryptoKey | null, reason: typeof ownerLockReason = 'locked'): void {
+  ownerLockReason = key ? 'initial' : reason
+  clearMemoryReceipts()
+  psycheOwnerKey = key
+  ownerSessions.clear()
+  ownerBusyUntil = 0
+  notifyOwnerChange()
+}
+
+function notifyOwnerChange(): void {
+  ownerRevision++
+  ownerRequests?.abort()
+  ownerRequests = undefined
+  for (const refresh of ownerSubscribers) refresh()
+}
+
+async function lockOwnerPanel(): Promise<void> {
+  if (!psycheOwnerKey || ownerLockReason === 'locking') return
+  // Retire the previous UI generation before waiting for the signed logout.
+  ownerLockReason = 'locking'
+  try { memoryChannel?.postMessage('lock') }
+  catch { /* Continue the signed logout even if this window is closing. */ }
+  clearMemoryReceipts()
+  notifyOwnerChange()
+  const generation = ownerRevision
+  const controller = new browser.AbortController()
+  const timeout = browser.setTimeout(() => {
+    controller.abort()
+    if (ownerRevision === generation) setPsycheOwnerKey(null, 'unconfirmed')
+  }, 8000)
+  try {
+    const reply = await postLocalAdminJson('/api/psyche/owner/logout', {}, controller.signal)
+    if (ownerRevision === generation) setPsycheOwnerKey(null, reply?.ok === true ? 'locked' : 'unconfirmed')
+  } catch {
+    if (ownerRevision === generation) setPsycheOwnerKey(null, 'unconfirmed')
+  } finally {
+    browser.clearTimeout(timeout)
+  }
+}
+
+function ownerBase64Url(value: string): string {
+  return btoa(value).replace(/\+/gu, '-').replace(/\//gu, '_').replace(/=+$/u, '')
+}
+
+async function ownerProofFor(key: CryptoKey, request: { method: string; target: string; scope: string; body: unknown },
+  transport: (path: string, init?: any) => Promise<any>, signal?: AbortSignal): Promise<string> {
+  const response = await transport('/api/psyche/owner/challenge', { method: 'POST', body: '{}', signal,
+    headers: { 'content-type': 'application/json', 'x-psyche-admin-session': '1' } })
+  if (response.status === 401) throw new Error('HTTP 401')
+  const { epoch, deadline, error, fingerprint } = await response.json()
+  if (!response.ok || typeof epoch !== 'string' || typeof deadline !== 'number') throw new Error(error?.code ?? 'E_OWNER_CHALLENGE')
+  const expected = ownerKeyDigests.get(key)
+  if (expected && fingerprint !== undefined && fingerprint !== expected) throw new Error('E_OWNER_PROOF_REJECTED')
+  const nonce = globalThis.crypto.randomUUID()
+  const payload = new TextEncoder().encode(JSON.stringify(['psyche-ecosystem-owner/v1', epoch, deadline, nonce, request]))
+  const signed = new Uint8Array(await globalThis.crypto.subtle.sign('Ed25519', key, payload))
+  if (psycheOwnerKey !== key) throw new Error('E_OWNER_KEY_CHANGED')
+  const signature = ownerBase64Url(String.fromCharCode(...signed))
+  return ownerBase64Url(JSON.stringify({ epoch, deadline, nonce, signature }))
+}
+
+async function ownerHttpFetch(path: string, init: any = {},
+  transport: (path: string, init?: any) => Promise<any> = (target, options) => browser.fetch(target, options),
+  retried = false): Promise<any> {
+  const key = psycheOwnerKey
+  const revision = ownerRevision
+  // The backend rejects unsigned requests; the first panel response is how the UI discovers the gate.
+  if (ownerLockReason === 'locking' && path !== '/api/psyche/owner/logout' &&
+      path !== '/api/psyche/qq/admin/session') throw new Error('E_OWNER_KEY_CHANGED')
+  if (!key) return transport(path, init)
+  if (!path.startsWith('/api/psyche/') || path.includes('\\')) throw new Error('E_OWNER_ROUTE')
+  if (Date.now() < ownerBusyUntil) throw new Error('E_OWNER_BUSY')
+  const callerSignal = init.signal
+  if (typeof browser.AbortController === 'function') {
+    const generation = ownerRequests ??= new browser.AbortController()
+    if (!callerSignal) init = { ...init, signal: generation.signal }
+    else if (typeof browser.AbortSignal?.any === 'function') {
+      init = { ...init, signal: browser.AbortSignal.any([generation.signal, callerSignal]) }
+    }
+  }
+  const target = new URL(path, 'http://127.0.0.1')
+  const scopedPath = target.pathname
+  const method = String(init.method ?? 'GET').toUpperCase()
+  const session = scopedPath === '/api/psyche/qq/admin/session' || scopedPath === '/api/psyche/owner/bootstrap-session'
+  const bootstrap = scopedPath === '/api/psyche/owner/bootstrap-session' || /^\/api\/psyche\/(?:init|restore)(?:\/|$)/u.test(scopedPath)
+  const scope = bootstrap ? 'bootstrap' : 'owner'
+  let token = ownerSessions.get(scope)
+  if (!session && (!token || token.until <= Date.now())) {
+    const sessionPath = bootstrap ? '/api/psyche/owner/bootstrap-session' : '/api/psyche/qq/admin/session'
+    const response = await ownerHttpFetch(sessionPath, { method: 'POST', body: '{}', signal: init.signal }, transport)
+    const result = await response.json()
+    if (!response.ok || typeof result.token !== 'string' || result.scope !== scope) throw new Error(result.error?.code ?? 'E_OWNER_SESSION')
+    if (revision !== ownerRevision || psycheOwnerKey !== key) throw new Error('E_OWNER_KEY_CHANGED')
+    const lifetime = typeof result.expiresInMs === 'number' && Number.isFinite(result.expiresInMs)
+      ? Math.max(0, Math.min(600_000, result.expiresInMs) - 1_000) : 20_000
+    token = { token: result.token, until: Date.now() + lifetime }
+    ownerSessions.set(scope, token)
+  }
+  const body = method === 'GET' ? null : JSON.parse(typeof init.body === 'string' ? init.body : '{}')
+  let proof: string
+  try {
+    proof = await ownerProofFor(key, { method, target: scopedPath + target.search,
+      scope: `${scope}:${session ? 'session' : method === 'GET' ? 'read' : 'write'}`, body }, transport, init.signal)
+  } catch (error) {
+    const code = error instanceof Error ? error.message : ''
+    if (revision === ownerRevision && !init.signal?.aborted) {
+      if (code === 'HTTP 401' || code === 'E_OWNER_PEER_EXPIRED') setPsycheOwnerKey(null, 'host')
+      else if (code === 'E_OWNER_PROOF_REJECTED') setPsycheOwnerKey(null, 'invalid')
+    }
+    throw error
+  }
+  if (revision !== ownerRevision || init.signal?.aborted) throw new Error('E_OWNER_KEY_CHANGED')
+  const response = await transport(path, { ...init, method, ...(method === 'GET' ? {} : { body: JSON.stringify(body) }),
+    headers: { ...init.headers, 'content-type': 'application/json', 'x-psyche-owner-proof': proof,
+      ...(session ? { 'x-psyche-admin-session': '1' } : { 'x-psyche-admin': token?.token ?? '' }) } })
+  if (revision !== ownerRevision || psycheOwnerKey !== key) throw new Error('E_OWNER_KEY_CHANGED')
+  if (response.status === 401) {
+    setPsycheOwnerKey(null, 'host')
+    throw new Error('HTTP 401')
+  }
+  if (method === 'POST' && !session && response.ok &&
+      (/^\/api\/psyche\/(?:disclosure|qq\/admin|init|restore)\//u.test(scopedPath) ||
+       (scopedPath === '/api/psyche/prefs' && body?.sea === false) ||
+       (scopedPath === '/api/psyche/ops' && !['erase-status', 'erase-proof'].includes(body?.action)) ||
+       (scopedPath === '/api/psyche/ecosystem' &&
+        /(?:revoke|remove|delete|erase|forget|uninstall|memory-share|source-withdraw|share-memory|share-project|set-recall-use)/u.test(body?.action)))) {
+    invalidateMemoryViews(true, scopedPath === '/api/psyche/ecosystem' && body?.action === 'set-recall-use')
+  }
+  if (response.status === 429 || response.status === 403) {
+    const payload = await response.clone().json().catch(() => null)
+    const code = payload?.error?.code
+    if (revision !== ownerRevision || psycheOwnerKey !== key) throw new Error('E_OWNER_KEY_CHANGED')
+    if (response.status === 403 && code === 'E_OWNER_PEER_EXPIRED') {
+      setPsycheOwnerKey(null, 'host')
+      throw new Error(code)
+    }
+    if (response.status === 403 && (scopedPath === '/api/psyche/injection' ||
+        /^E_OWNER_(?:KEY|RESULT|SESSION|PROOF|PEER)/u.test(code) || code === 'E_ADMIN_token')) {
+      clearMemoryReceipts(callerSignal)
+    }
+    if (response.status === 429 && code === 'E_OWNER_BUSY') {
+      const seconds = Number(response.headers.get('retry-after'))
+      ownerBusyUntil = Math.max(ownerBusyUntil, Date.now() + Math.max(1, Math.min(60, seconds || 1)) * 1000)
+    }
+    if ((code === 'E_OWNER_SESSION_EXPIRED' || code === 'E_OWNER_RESULT_EXPIRED' || code === 'E_ADMIN_token') &&
+        token && ownerSessions.get(scope) === token) ownerSessions.delete(scope)
+    // 这两种 403 都发生在业务 handler 之前（管理会话校验阶段），只为 GET 换新会话重试一次。
+    // E_OWNER_RESULT_EXPIRED 是 handler 已经执行后的结果保护，不能自动重放（尤其 POST）。
+    if (!session && method === 'GET' && !retried && !init.signal?.aborted && token !== undefined && (code === 'E_OWNER_SESSION_EXPIRED' || code === 'E_ADMIN_token')) {
+      return ownerHttpFetch(path, { ...init, signal: callerSignal }, transport, true)
+    }
+  }
+  return response
+}
+
 function usePanel(): {
   data: PanelData | null; error: string | null; loading: boolean; updatedAt: number
+  authRequired: boolean
   prefs: Record<PrefKey, PrefState>; reload: () => void
   savePref: (key: PrefKey, value: boolean | null) => void
 } {
   const [data, setData] = React.useState(null as PanelData | null)
   const [error, setError] = React.useState(null as string | null)
+  const revision = useOwnerRevision()
+  const [authRequired, setAuthRequired] = React.useState(false)
   const [loading, setLoading] = React.useState(true)
   const [updatedAt, setUpdatedAt] = React.useState(0)
   const [tick, setTick] = React.useState(0)
   const [, redraw] = React.useState(0)
   const state = React.useRef({
-    data: null as PanelData | null, readable: false, generation: 0,
+    data: null as PanelData | null, readable: false, generation: 0, revision,
     versions: { sea: 0, promptSection: 0 },
     prefs: {
       sea: { pending: false, error: null, saved: false },
@@ -439,25 +649,48 @@ function usePanel(): {
     } as Record<PrefKey, PrefState>,
     controllers: new Set<any>(),
   }).current
+  React.useEffect(() => {
+    const clear = () => {
+      if (!psycheOwnerKey) return
+      if (state.data) publish({ ...state.data, salience: [], fold: null })
+      reload()
+    }
+    memoryAccessSubscribers.add(clear)
+    return () => { memoryAccessSubscribers.delete(clear) }
+  }, [])
   const publish = (next: PanelData): void => { state.data = next; setData(next) }
   const reload = (): void => setTick((n: number) => n + 1)
 
   React.useEffect(() => {
     state.generation++
+    state.revision = revision
+    state.data = null
+    state.readable = false
+    setData(null)
+    for (const key of PREF_KEYS) {
+      state.versions[key]++
+      state.prefs[key] = { pending: false, error: null, saved: false }
+    }
     return () => { state.generation++; for (const c of state.controllers) c.abort(); state.controllers.clear() }
-  }, [])
+  }, [revision])
   React.useEffect(() => {
+    if (ownerLockReason === 'locking') return
     let alive = true
     const controller = new browser.AbortController()
+    const generation = ownerRevision
+    const epoch = memoryEpoch
     const versions = { ...state.versions }
     state.controllers.add(controller)
     setLoading(true)
-    browser.fetch('/api/psyche/panel', { headers: { accept: 'application/json' }, cache: 'no-store', signal: controller.signal })
+    ownerHttpFetch('/api/psyche/panel', { headers: { accept: 'application/json' }, cache: 'no-store', signal: controller.signal })
       .then(async (response: any) => {
-        if (!response.ok) throw new Error('HTTP ' + response.status)
+        if (!response.ok) {
+          const result = await response.json().catch(() => null)
+          throw new Error(result?.error?.code ?? 'HTTP ' + response.status)
+        }
         const body = await response.json()
         if (!validPrefs(body?.prefs)) throw new Error('PREFS_UNAVAILABLE')
-        if (!alive) return
+        if (!alive || generation !== ownerRevision || epoch !== memoryEpoch) return
         const prefs = { ...body.prefs }
         for (const key of PREF_KEYS) {
           if (state.data && (state.prefs[key].pending || versions[key] !== state.versions[key])) {
@@ -465,16 +698,41 @@ function usePanel(): {
           }
         }
         publish({ ...body, prefs }); state.readable = true
-        setUpdatedAt(Date.now()); setError(null)
+        setUpdatedAt(Date.now()); setError(null); setAuthRequired(false)
       })
       .catch((cause: any) => {
-        if (!alive) return
+        if (!alive || generation !== ownerRevision) return
+        if (cause?.message === 'E_OWNER_BUSY') {
+          setError('本机会话请求较多，请稍后刷新。')
+          return
+        }
         state.readable = false
+        if (/^E_OWNER_/u.test(String(cause?.message)) || cause?.message === 'HTTP 401') {
+          const hostExpired = cause.message === 'HTTP 401' || cause.message === 'E_OWNER_PEER_EXPIRED'
+          if (psycheOwnerKey && (hostExpired || /^E_OWNER_(KEY|PROOF)/u.test(cause.message))) {
+            setPsycheOwnerKey(null, hostExpired ? 'host' : 'invalid')
+          }
+          state.data = null
+          setData(null)
+          setAuthRequired(true)
+          const hints: Record<string, string> = {
+            'HTTP 401': '请重新登录 DSH 后再验证 Owner。',
+            E_OWNER_PEER_EXPIRED: '宿主登录已失效，请重新登录 DSH。',
+            E_OWNER_KEY_CONFLICT: '宿主配置和环境变量中的 Owner 公钥不一致。请统一后重载插件。',
+            E_OWNER_KEY_INVALID: 'Owner 公钥格式错误。请核对 Ed25519 公钥并重载插件。',
+            E_OWNER_KEY_REQUIRED: '尚未绑定 Owner。请创建加密凭据，或使用已有凭据的公钥配置宿主。',
+            E_OWNER_PROOF_REJECTED: '凭据与本机 Owner 不匹配或验证已过期。',
+          }
+          // 失效密钥触发锁定后会立即发起未签名读取，保留首次拒绝的原因供用户排查。
+          setError((previous: string | null) => cause.message === 'E_OWNER_PROOF_REQUIRED' &&
+            (ownerLockReason === 'invalid' || ownerLockReason === 'host') ? previous : hints[cause.message] ?? null)
+          return
+        }
         setError(/^HTTP \d+$|^PREFS_UNAVAILABLE$/.test(cause?.message) ? cause.message : '连接失败，请重试')
       })
       .finally(() => { state.controllers.delete(controller); if (alive) setLoading(false) })
     return () => { alive = false; controller.abort(); state.controllers.delete(controller) }
-  }, [tick])
+  }, [tick, revision])
   React.useEffect(() => {
     const timer = browser.setInterval(reload, POLL_MS)
     return () => browser.clearInterval(timer)
@@ -490,7 +748,7 @@ function usePanel(): {
     const controller = new browser.AbortController()
     state.controllers.add(controller)
     const timeout = browser.setTimeout(() => controller.abort(), 15000)
-    browser.fetch('/api/psyche/prefs', {
+    ownerHttpFetch('/api/psyche/prefs', {
       method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
       body: JSON.stringify({ [key]: value }), signal: controller.signal,
     }).then(async (response: any) => {
@@ -515,7 +773,8 @@ function usePanel(): {
       redraw((n: number) => n + 1)
     })
   }
-  return { data, error, loading, updatedAt, prefs: state.prefs, reload, savePref }
+  const locked = ownerLockReason === 'locking' || state.revision !== revision || revision !== ownerRevision || (ownerRevision > 0 && !psycheOwnerKey)
+  return { data: locked ? null : data, error, loading, updatedAt, authRequired: locked || authRequired, prefs: state.prefs, reload, savePref }
 }
 
 // ── 读数：任意只读接口 ────────────────────────────────────────
@@ -532,8 +791,7 @@ function useEndpoint<T>(path: string, tick: number): { data: T | null; error: st
   React.useEffect(() => {
     // 和 usePanel 同样的 alive 守卫：这个 hook 没有定时器，只需防这一处。
     let alive = true
-    browser
-      .fetch(path, { headers: { accept: 'application/json' } })
+    ownerHttpFetch(path, { headers: { accept: 'application/json' } })
       .then((response: any) => {
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
         return response.json()
@@ -562,10 +820,11 @@ function useEndpoint<T>(path: string, tick: number): { data: T | null; error: st
  * 失败时抛 Error，调用方负责把 message 显示出来——不要静默吞掉，
  * 恢复流程的每一步都必须让用户看见成功还是失败。
  */
-async function postJson(path: string, body: unknown): Promise<any> {
-  const response = await browser.fetch(path, {
+async function postJson(path: string, body: unknown, headers: Record<string, string> = {}, signal?: AbortSignal): Promise<any> {
+  const response = await ownerHttpFetch(path, {
+    ...(signal ? { signal } : {}),
     method: 'POST',
-    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    headers: { 'content-type': 'application/json', accept: 'application/json', ...headers },
     body: JSON.stringify(body ?? {}),
   })
   let payload: any = null
@@ -575,10 +834,24 @@ async function postJson(path: string, body: unknown): Promise<any> {
     payload = null
   }
   if (!response.ok || (payload && payload.ok === false)) {
-    const message = payload && (payload.error || payload.message)
+    const message = payload?.error?.message ?? payload?.message ?? payload?.error
     throw new Error(message ? String(message) : `HTTP ${response.status}`)
   }
   return payload
+}
+
+async function requestLocalAdminToken(): Promise<string> {
+  const session = await postJson('/api/psyche/qq/admin/session', {}, { 'x-psyche-admin-session': '1' })
+  if (typeof session?.token !== 'string' || session.token === '') throw new Error('本机管理会话不可用')
+  return session.token
+}
+
+function ownerActivityCommand(operation: 'status' | 'execute' | 'schedule' | 'cancel' | 'trace' | 'reflection-export', input: Record<string, unknown> | null) {
+  return { action: 'activity', protocol: { apiVersion: 'activity.psyche/v1alpha1', kind: 'Activity' }, operation, input }
+}
+
+async function postLocalAdminJson(path: string, body: unknown, signal?: AbortSignal): Promise<any> {
+  return postJson(path, body, {}, signal)
 }
 
 /** 恢复状态（`GET /api/psyche/restore/status`）：是否有待恢复任务 + 当前数据是空还是非空。 */
@@ -594,6 +867,7 @@ interface RestoreStatusView {
         stagingPath: string
         oldPath: string
         preRestoreArchive: string
+        privacyImpact?: { forgotten: number; withdrawn: number; erasures: number; stoppedTopics?: number; fingerprint: string }
         mode: 'adopt' | 'overwrite'
         requestedAt: string
       }
@@ -614,6 +888,7 @@ interface UsageCostView {
   peak: number
   off: number
   estimatedCount: number
+  pricedCalls?: number
 }
 /** 单个会话的累计用量。label 由服务端给，可能只是 id 的前缀。 */
 interface UsageSessionView {
@@ -640,6 +915,7 @@ interface UsageHourView {
   tokens: number
   cost: number
   calls: number
+  pricedCalls?: number
   tier: 'peak' | 'off'
 }
 /**
@@ -648,6 +924,19 @@ interface UsageHourView {
  */
 interface UsageView {
   ok: boolean
+  unavailableCalls?: number
+  unpricedCalls?: number
+  ledger?: {
+    unconfirmedDispatches?: number
+    pendingReceipts?: number
+    legacyCachedCalls?: number
+    retention?: { limit: number; earliest: number | null; possiblyIncomplete: boolean }
+    categories: { category: string; calls: number; tokens: number; unavailable: number; unpriced: number
+      pricedTotals?: { currency: string; symbol: string; total: number }[] }[]
+    outstanding?: { category: string; pendingReceipts: number; unconfirmedDispatches: number }[]
+    choices: { models: string[]; providers: string[]; sessions: string[]; accounts: string[]; jobs?: string[]; runs?: string[] }
+    pricedTotals: { currency: string; symbol: string; total: number }[]
+  }
   at: number
   windowHours: number
   priceTable: {
@@ -762,6 +1051,10 @@ interface AssemblyInspectItemView {
   warnings: string[]
   recall: { count: number; sessionRef: string | null; skipped: string | null }
   project: { checkpointId: string | null; revision: number | null }
+  snapshot?: { scope: 'personal' | 'private' | 'group' | 'none'; personaRevision: string; moodAvailable: boolean;
+    affectAvailable: boolean; contactBound?: boolean; projectBound?: boolean; confirmedGrowthCount?: number | null;
+    intentionAvailable?: boolean; capabilities: number | null; budget?: { maxChars: number; maxTokens: number };
+    activity: { active: boolean; used: number; limit: number; scheduled?: 'scheduled' | 'waiting' | 'running' | null } | null }
 }
 
 interface AssemblyInspectView {
@@ -806,6 +1099,7 @@ interface ArchivesView {
 function moneyText(value: any, symbol?: string): string {
   const unit = symbol || '¥'
   const n = Number(value) || 0
+  if (n > 0 && n < 0.01) return `<${unit}0.01`
   return `${unit}${n.toFixed(2)}`
 }
 

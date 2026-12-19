@@ -12,7 +12,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openDatabase } from '../dist/lib/adapter.js'
-import { SCHEMA_VERSION } from '../dist/lib/schema.js'
+import { SCHEMA_VERSION, EXPECTED_TABLE_COUNT } from '../dist/lib/schema.js'
 
 let passed = 0
 let failed = 0
@@ -59,7 +59,7 @@ console.log('\n[2] 空文件：视为新建库，迁移到当前版本')
   writeFileSync(file, Buffer.alloc(0))
   const opened = await openDatabase({ file, driverPreference: 'auto', logger: log })
   eq('空文件迁移到当前版本', opened.db.userVersion(), SCHEMA_VERSION)
-  eq('空文件建出当前 70 张业务表', opened.applied >= 1 || opened.db.userVersion() === SCHEMA_VERSION, true)
+  eq('空文件建出当前业务表', opened.db.tableCount(), EXPECTED_TABLE_COUNT)
   opened.db.close()
 }
 
@@ -111,7 +111,7 @@ console.log('\n[5] 重复打开：不重复迁移、不重复建表')
       `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'fts_index_%'`,
     )
     .map((row) => row.name)
-  eq('表数仍是当前 85', tables.filter((name) => name !== 'fts_index').length, 85)
+  eq('重开后业务表数与独立预期一致', tables.filter((name) => name !== 'fts_index').length, EXPECTED_TABLE_COUNT)
   second.db.close()
 }
 

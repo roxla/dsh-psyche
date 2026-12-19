@@ -5,6 +5,8 @@ export interface GroupProofData {
   batchId: string; epoch: number; sessionId: string; messageId: string
   turn: number; step: number; attemptId: string; provider: string; model: string
   requestHash: string; projectionHash: string; full: boolean
+  /** 第 223 轮①：模型实际收到的正文 = 投影 + 注入黑话时，注入后正文的 hash。 */
+  modelTextHash?: string
   finish?: string; endSeq?: number; flush?: boolean; persistenceHash?: string
   assistantMessageId?: string; replyHash?: string
   inputSeq?:number

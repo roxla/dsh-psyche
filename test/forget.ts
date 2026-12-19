@@ -12,6 +12,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openDatabase, migrate } from '../dist/lib/adapter.js'
+import { buildConversationRecall, conversationRecallEvidenceCurrent } from '../dist/lib/conversation-recall.js'
 import { Core, forgottenStateFor } from '../dist/lib/store.js'
 import { rebuildFtsIndex, searchFts, verifyFtsIndex } from '../dist/lib/fts.js'
 
@@ -93,6 +94,9 @@ ok('belief 升格成功', Boolean(beliefId), belief)
 ok('对照 fact 升格成功', Boolean(other.artifactId), other)
 
 // ── FORGET-01：fact 标记 forgotten，普通检索不再召回 ────────────────────
+const originalScope = { personaId: 'main', platform: 'dsh', allowedSessionRefs: ['forget-a'] }
+const rawRecall = () => buildConversationRecall({ db, ...originalScope, query: '花生过敏' })
+ok('停用前可召回原话', rawRecall().text?.includes('花生'))
 const forgotten = await core.forget({ artifactId: factId })
 eq('fact → forgotten', forgotten.state, 'forgotten')
 eq('追加新 revision', forgotten.revision, 2)
@@ -139,6 +143,66 @@ const fetched = await core.fetch([factId])
 eq('fetch 仍能取到（遗忘不是删除）', fetched.items[0]?.type, 'artifact')
 eq('fetch 的状态是 forgotten', fetched.items[0]?.state, 'forgotten')
 
+const replayedCounts = () => db.get(`SELECT
+  (SELECT count(*) FROM artifacts) AS artifacts, (SELECT count(*) FROM events) AS events`)
+const beforeReplay = replayedCounts()
+for (const statement of ['用户对花生过敏。', '用户对花生过敏｡']) {
+  let code = null
+  try {
+    await core.remember({ kind: 'fact', statement, sourceIds: [factSrcA], disclosure: 'public' })
+  } catch (error) {
+    code = error && typeof error === 'object' ? error.code : null
+  }
+  eq('重新引用旧证据无法建立相同结论', code, 'E_STATE')
+}
+let paraphraseCode = null
+try {
+  await core.remember({ kind: 'fact', statement: '用户吃花生会过敏。', sourceIds: [factSrcA], disclosure: 'public' })
+} catch (error) {
+  paraphraseCode = error && typeof error === 'object' ? error.code : null
+}
+eq('旧证据的明显中文改写不能重建已遗忘结论', paraphraseCode, 'E_STATE')
+const cited = await core.capture({
+  platform: 'dsh', channel: 'desktop', sessionRef: 'forget-a', origin: 'user',
+  kind: 'message', text: '引述旧记录', quotedSourceRefs: [factSrcA],
+})
+const nested = await core.capture({
+  platform: 'dsh', channel: 'desktop', sessionRef: 'forget-a', origin: 'user',
+  kind: 'message', text: '二次转述花生过敏', quotedSourceRefs: [cited.sourceId],
+})
+eq('遗忘后原话及嵌套引文不再参与日常召回', rawRecall().text, null)
+for (const id of [factSrcA, cited.sourceId, nested.sourceId]) {
+  eq('已组装的原话在调用前复核遗忘状态', conversationRecallEvidenceCurrent(db, originalScope, [id]), false)
+}
+for (const [label, write] of [
+  ['跨类型改写', () => core.remember({
+    kind: 'belief', statement: '记录：用户对花生过敏！', sourceIds: [factSrcA, factSrcB],
+  })],
+  ['引文重放', () => core.remember({
+    kind: 'fact', statement: '用户 对花生\u200b过敏', sourceIds: [cited.sourceId],
+  })],
+  ['事件取代', () => core.revise({
+    supersedes: fact.eventId, refs: [fact.eventId], statement: '用户对花生过敏。',
+  })],
+  ['复核恢复', () => core.review({
+    artifactId: factId, verdict: 'revised', statement: '用户吃花生会过敏。', sourceIds: [factSrcB],
+  })],
+]) {
+  let code = null
+  try { await write() } catch (error) { code = error.code }
+  eq(label + '不能使停用结论生效', code, 'E_STATE')
+}
+eq('拒绝重放没有追加 Event 或重新建 Artifact', replayedCounts(), beforeReplay)
+const otherClaim = await core.remember({
+  kind: 'fact', statement: '此前记录过皮肤症状。', sourceIds: [factSrcA], disclosure: 'public',
+})
+ok('同一证据仍可支持内容不同的结论', Boolean(otherClaim.artifactId))
+const freshEvidence = await source('forget-e', '用户在新的就诊记录中独立确认了花生过敏。')
+const freshClaim = await core.remember({
+  kind: 'fact', statement: '用户对花生过敏。', sourceIds: [freshEvidence], disclosure: 'public',
+})
+ok('新来源可以独立支持同一事实', Boolean(freshClaim.artifactId && freshClaim.artifactId !== factId))
+
 // ── FORGET-05：休眠态 revise 必须显式 restore ───────────────────────────
 let noRestoreCode = null
 try {
@@ -157,6 +221,7 @@ const restored = await core.revise({
 })
 eq('显式恢复回到 active', restored.state, 'active')
 eq('恢复是第 3 版', restored.revision, 3)
+ok('显式恢复后同会话二级引文恢复读取', conversationRecallEvidenceCurrent(db, originalScope, [nested.sourceId]))
 const states = db
   .all(`SELECT revision, state FROM artifact_revisions WHERE artifact_id = ? ORDER BY revision`, [factId])
   .map((row) => row.state)

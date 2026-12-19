@@ -55,11 +55,11 @@ migrate(db, log)
 
 console.log('\n[Tension Store] schema v16')
 
-eq('schema 版本是 48', Number((db.get('PRAGMA user_version') as { user_version?: number }).user_version ?? 0), 48)
+eq('schema 版本是 66', Number((db.get('PRAGMA user_version') as { user_version?: number }).user_version ?? 0), 66)
 const tables = db.all<{ name: string }>(
   `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'fts_index%' AND name NOT LIKE 'sqlite_%'`,
 )
-eq('表数 85（含 project handoff 七张、提醒与授权代次、裁决证据、额度账本两张）', tables.length, 85)
+eq('当前 101 张业务表齐全，包含网页预约', tables.length, 101)
 ok('tension_versions 存在', tables.some((t) => t.name === 'tension_versions'))
 
 const left: TensionCandidateItem = {

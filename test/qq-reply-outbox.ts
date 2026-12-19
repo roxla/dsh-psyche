@@ -322,7 +322,7 @@ const passTransport = (): boolean => true
   const counts = db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM contacts`)?.n ?? 0
   ok('K1 contacts 保留', counts >= 3)
   const version = db.get<{ v: number }>(`SELECT user_version AS v FROM pragma_user_version`)?.v
-  eq('K2 schema v48', version, 48)
+  eq('K2 schema v66', version, 66)
 }
 
 // ---- L. BL-05 落库反证：撤权拒绝的行不许写回发送结果、不许消耗尝试额度 ----
@@ -381,6 +381,23 @@ const passTransport = (): boolean => true
     [after?.status, after?.receipt, after?.attempts], ['cancelled', null, 0])
   eq('L10 它不会回到待发队列',
     store.list('pending', 500).filter((candidate) => candidate.contactId === E.contactId).length, 0)
+}
+
+{
+  const scoped = (account: string, transportId: string, seq: number) => store.enqueue({
+    ...base(C.contactId, seq), sessionId: `qq-private-${account}-20003`, transportId, accessEpoch: 4,
+  }).row
+  const original = scoped('80001', 'qq-onebot', 100)
+  const originalRoute = (row: typeof original) => row.transportId === 'qq-onebot' && row.sessionId === original.sessionId
+  const claim = (routeMatches: typeof originalRoute) => store.claim({ limit: 1, authorization: allow, transportCheck: passTransport, routeMatches })
+  eq('M1 原账号领取自己的行', claim(originalRoute)[0]?.replyId, original.replyId)
+  store.applyResult(original.replyId, { outcome: 'unknown' })
+  const otherAccount = scoped('80002', 'qq-onebot', 101)
+  const otherProvider = scoped('80002', 'qq-onebot:waylay:fixture', 102)
+  const newRoute = (row: typeof original) => row.transportId === otherProvider.transportId && row.sessionId === otherProvider.sessionId
+  eq('M2 新接入端只领取匹配账号和来源的行', claim(newRoute)[0]?.replyId, otherProvider.replyId)
+  eq('M3 相同联系人在其他账号留下的 unknown 保持原状态', store.get(original.replyId)?.status, 'unknown')
+  eq('M4 相同账号的其他接入端行仍可在原接入端领取', store.get(otherAccount.replyId)?.status, 'pending')
 }
 
 console.log(`\n[qq-reply-outbox] ${passed} 通过 ${failed} 失败`)

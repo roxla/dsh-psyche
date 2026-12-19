@@ -1,3 +1,4 @@
+import { openHistoricalDb } from './helpers/historical-db.ts'
 // G1-A：项目交接存储（schema v32）——迁移、绑定、保存、重放、CAS、归档。
 //
 // 只验证 core 模块契约，不证明 Host 已接线，也不证明 UI 已交付。
@@ -91,7 +92,7 @@ await test('迁移到 v48，七张新表都在，表数 85', async () => {
   try {
     const version = f.db.get<{ user_version: number }>('PRAGMA user_version')
     assert.equal(Number(version?.user_version), SCHEMA_VERSION)
-    assert.equal(SCHEMA_VERSION, 48)
+    assert.equal(SCHEMA_VERSION, 66)
     const tables = f.db.all<{ name: string }>(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'project%' OR name IN ('digest_jobs','session_digests','checkpoint_revisions','checkpoint_references')",
     )
@@ -107,7 +108,7 @@ await test('迁移到 v48，七张新表都在，表数 85', async () => {
     ]) {
       assert.ok(names.includes(expected), `缺少 ${expected}`)
     }
-    assert.equal(EXPECTED_TABLE_COUNT, 85)
+    assert.equal(EXPECTED_TABLE_COUNT, 101)
   } finally {
     f.close()
   }
@@ -116,10 +117,10 @@ await test('迁移到 v48，七张新表都在，表数 85', async () => {
 await test('建项目幂等：同 projectId 第二次返回同一行', async () => {
   const f = await setup()
   try {
-    const first = ensureProject(f.db, { projectId: 'p1', canonicalName: '灵伴', workspaceKey: 'ws-a', deps: { now: () => NOW } })
-    const second = ensureProject(f.db, { projectId: 'p1', canonicalName: '灵伴改名', workspaceKey: 'ws-a' })
+    const first = ensureProject(f.db, { projectId: 'p1', canonicalName: '心灵', workspaceKey: 'ws-a', deps: { now: () => NOW } })
+    const second = ensureProject(f.db, { projectId: 'p1', canonicalName: '心灵改名', workspaceKey: 'ws-a' })
     assert.equal(first.projectId, 'p1')
-    assert.equal(second.canonicalName, '灵伴')
+    assert.equal(second.canonicalName, '心灵')
     assert.equal(countRows(f.db, 'projects'), 1)
   } finally {
     f.close()
@@ -541,61 +542,7 @@ await test('迁移中途被强杀：整笔回滚，库仍是 v31，重跑才到 
   const dir = mkdtempSync(join(tmpdir(), 'psyche-v32-crash-'))
   const file = join(dir, 'memory.sqlite3')
   try {
-    // 造一个等效 v31 库：正常迁到 32，再把 v32 的七张表与登记行撤掉、版本退回 31。
-    // 之后所有检查都用 better-sqlite3 直读，避免 openDatabase 的自动迁移掩盖问题。
-    const seed = await openDatabase({ file, driverPreference: 'auto', logger })
-    migrate(seed.db, logger)
-    seed.db.exec(`
-DROP TRIGGER IF EXISTS trg_checkpoint_references_no_update;
-DROP TRIGGER IF EXISTS trg_checkpoint_references_no_delete;
-DROP TRIGGER IF EXISTS trg_checkpoint_revisions_no_update;
-DROP TRIGGER IF EXISTS trg_checkpoint_revisions_no_delete;
-DROP TABLE IF EXISTS checkpoint_references;
-DROP TABLE IF EXISTS checkpoint_revisions;
-DROP TABLE IF EXISTS project_checkpoints;
-DROP TABLE IF EXISTS session_digests;
-DROP TRIGGER IF EXISTS trg_digest_job_inputs_no_update;
-DROP TRIGGER IF EXISTS trg_digest_job_inputs_no_delete;
-DROP TABLE IF EXISTS digest_job_inputs;
-DROP TABLE IF EXISTS digest_turn_seq;
-DROP TABLE IF EXISTS digest_jobs;
-DROP TABLE IF EXISTS project_session_bindings;
-DROP TABLE IF EXISTS projects;
-DROP TABLE IF EXISTS reminders;
-DROP TABLE IF EXISTS access_epochs;
-DROP TABLE IF EXISTS access_epoch_pending;
-`)
-    // 迁移 35 给 qq_reply_outbox 加了一列；这个夹具要把它也退回去，
-    // 否则重跑迁移会撞 duplicate column name: access_epoch。
-    if (seed.db.all("PRAGMA table_info('qq_reply_outbox')").some((c) => (c as { name?: string }).name === 'access_epoch')) {
-      seed.db.exec('ALTER TABLE qq_reply_outbox DROP COLUMN access_epoch')
-    }
-    // 迁移 38 又给 sources 加了 turn_id；同理要退回去。
-    // SQLite 不允许「索引还引用着某列时删列」，所以先把迁移建的索引也撤掉。
-    if (seed.db.all("PRAGMA table_info('sources')").some((c) => (c as { name?: string }).name === 'turn_id')) {
-      seed.db.exec('DROP INDEX IF EXISTS idx_sources_turn')
-      seed.db.exec('ALTER TABLE sources DROP COLUMN turn_id')
-    }
-    // 迁移 40 给 qq_reply_outbox 加了 reminder_id（带部分唯一索引），也要退回去。
-    if (seed.db.all("PRAGMA table_info('qq_reply_outbox')").some((c) => (c as { name?: string }).name === 'reminder_id')) {
-      seed.db.exec('DROP INDEX IF EXISTS idx_qq_reply_outbox_reminder')
-      seed.db.exec('ALTER TABLE qq_reply_outbox DROP COLUMN reminder_id')
-    }
-    // 迁移 40/41 给 reminders 加了 delivery_result 与 next_attempt_at，同样退回。
-    const reminderColumns = seed.db.all("PRAGMA table_info('reminders')") as { name?: string }[]
-    if (reminderColumns.some((c) => c.name === 'delivery_result')) {
-      seed.db.exec('ALTER TABLE reminders DROP COLUMN delivery_result')
-    }
-    if (reminderColumns.some((c) => c.name === 'next_attempt_at')) {
-      seed.db.exec('ALTER TABLE reminders DROP COLUMN next_attempt_at')
-    }
-    // 迁移 42 新建了裁决证据表；不删掉的话重跑迁移会撞「table already exists」。
-    seed.db.exec('DROP TABLE IF EXISTS qq_reply_verdicts')
-    // 迁移 47 新建了额度账本两张表；同样要先撤掉，否则重跑会撞「table already exists」。
-    seed.db.exec('DROP TABLE IF EXISTS qq_quota_reservations; DROP TABLE IF EXISTS qq_quota_meta')
-    seed.db.run('DELETE FROM schema_migrations WHERE version IN (32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48)')
-    seed.db.exec('PRAGMA user_version = 31')
-    seed.db.close()
+    openHistoricalDb(file, 31, logger).close()
 
     const peek = (): { version: number; integrity: string; tables: string[]; recorded: number } => {
       const probe = new Database(file, { readonly: true })

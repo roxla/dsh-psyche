@@ -11,7 +11,12 @@
  * 「自动模式」开关属于 AM-1，本批尚未落到配置上；调用方显式传入，默认按开启处理，
  * 开关落地时只改调用点。
  */
-import { resumeDigestBacklog, type DigestDb, type ResumeDigestResult } from './store.js'
+import {
+  resumeDigestBacklog,
+  type DigestDb,
+  type ResumeDigestBindingScope,
+  type ResumeDigestResult,
+} from './store.js'
 
 export interface StartupDigestResumeInput {
   /** 已打开且已迁移完成的主库。 */
@@ -22,6 +27,12 @@ export interface StartupDigestResumeInput {
   readonly autoEnabled?: boolean
   /** 诊断输出；传 null 表示不记录。 */
   readonly log?: ((line: string) => void) | null
+  /**
+   * 生产入口条件（第 37 轮评审第 2 条）：启动恢复也是一条「新建作业」的路径，
+   * 群会话必须与采集后入口走同一组条件（群仍允许 + 账号一致 + 路由可用）。
+   * 不传表示不过滤；回调抛错按「不允许」处理。
+   */
+  readonly allowBinding?: ((binding: ResumeDigestBindingScope) => boolean) | null
 }
 
 /**
@@ -35,6 +46,7 @@ export function resumeDigestOnStartup(input: StartupDigestResumeInput): ResumeDi
       db: input.db,
       now: input.now ?? new Date(),
       autoEnabled: input.autoEnabled ?? true,
+      allowBinding: input.allowBinding ?? null,
     })
     if (resumed.quarantined > 0 && log !== null) {
       // 冻结要显式说出来：这条绑定此后不再规划新批次，只靠「任务变少」是看不出来的。
@@ -69,6 +81,12 @@ export function resumeDigestOnStartup(input: StartupDigestResumeInput): ResumeDi
     }
     if (resumed.planned > 0 && log !== null) {
       log(`[psyche] 摘要积压恢复：补出 ${resumed.planned} 条（扫描 ${resumed.scanned} 个活动绑定）`)
+    }
+    if ((resumed.skippedByScope ?? 0) > 0 && log !== null) {
+      // 跳过要显式说出来：否则「扫描 3 个绑定却只补出 1 条」看不出是闸门还是没素材。
+      log(
+        `[psyche] 摘要积压恢复：${resumed.skippedByScope} 个绑定因群条件不满足跳过（群已撤权/账号不符/无路由）`,
+      )
     }
     return resumed
   } catch (error) {

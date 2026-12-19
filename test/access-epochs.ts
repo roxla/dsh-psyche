@@ -6,6 +6,7 @@
 //
 // 六个断言分别守住：读回、只增不减、重复保存不写库、撤销也保留记录、未知 peer 返回
 // null（不是 0）、跨重启真的能接着数。
+import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -115,6 +116,26 @@ await test('P3 崩在中途：pending 留着，重启后这个对象必须暂停
   eq('重启后仍能看见未完成变更', pending.get('private:444'), 2)
   // 桥接拿到这份 pending 会暂停 private:444；不能用 target_epoch 当现值放行。
   eq('代次没有被偷偷写成 2', accessEpochOf(db, 'main', 'private:444'), null)
+})
+
+await test('P4 双连接交错时拒绝迟到准备和提交，整批回滚', async () => {
+  const other = await openDatabase({ file, driverPreference: 'auto', logger: quiet })
+  try {
+    const peer = 'private:444'
+    const older = new Map([[peer, 2]])
+    const newer = new Map([[peer, 3]])
+    beginAccessEpochChange({ db: other.db, personaId: 'main', targets: newer, now })
+    assert.throws(() => beginAccessEpochChange({ db, personaId: 'main', targets: older, now }), /QQ_EPOCH_STALE/)
+    const batch = new Map([['group:555', 1], ...older])
+    assert.throws(() => commitAccessEpochChange({ db, personaId: 'main', epochs: batch, now }), /QQ_EPOCH_STALE/)
+    eq('同批其他群未写入', accessEpochOf(db, 'main', 'group:555'), null)
+    eq('新目标仍在', loadPendingEpochs(db, 'main').get(peer), 3)
+    eq('原目标正常确认', commitAccessEpochChange({ db: other.db, personaId: 'main', epochs: newer, now }), 1)
+    assert.throws(() => commitAccessEpochChange({ db, personaId: 'main', epochs: older, now }), /QQ_EPOCH_STALE/)
+    eq('重复确认幂等', commitAccessEpochChange({ db, personaId: 'main', epochs: newer, now }), 0)
+  } finally {
+    other.db.close()
+  }
 })
 
 console.log(`\n[access-epochs] ${passed} 通过 ${failed} 失败`)

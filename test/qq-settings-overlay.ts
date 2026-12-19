@@ -153,6 +153,34 @@ async function expectRejects(fn: () => Promise<unknown>, code: string): Promise<
     assert.equal(snapshot.hasModelOverride, true, 'model 组不该被连带清掉')
     assert.deepEqual(snapshot.modelSelection, { provider: 'p', model: 'm', reasoningEffort: 'high' })
   })
+  await test('恢复各组默认值时保留额度、撤权记录及采集下界', async () => {
+    let revision = overlay.read().revision
+    revision = await overlay.saveBlocked({ private: ['20011', '20012'], groups: [] }, revision)
+    const floor = new Date('2026-01-01T08:00:00Z')
+    revision = await overlay.releaseRevoked([{ kind: 'private', id: '20011' }], revision, floor)
+    revision = await overlay.saveQuota({ kind: 'private', id: '20013' }, { maxPerHour: 3, maxPerMinute: 1 }, revision)
+    revision = await overlay.saveQuotaDefaults({ maxPerDay: 12, timeZone: 'Asia/Shanghai' }, revision)
+    const expected = overlay.read()
+    assert.deepEqual(expected.captureNotBefore, { 'private:20011': floor.toISOString() })
+    for (const clear of [overlay.clearAccess, overlay.clearModelSelection, overlay.clearBlocked]) {
+      revision = await clear.call(overlay, revision)
+      const current = overlay.read()
+      for (const field of ['revoked', 'captureNotBefore', 'contactLimits', 'quotaLimits', 'quotaDefaults'] as const) {
+        assert.deepEqual(current[field], expected[field])
+      }
+    }
+  })
+  await test('保存排队期间 Owner 失效，没有配置写入或两阶段权限准备', async () => {
+    const before = overlay.read()
+    let current = true
+    let prepared = 0
+    const operation = overlay.withWriteAuthority(() => current, () =>
+      overlay.saveAccess({ owner: '33333', extra: [] }, before.revision, () => { prepared += 1 }))
+    current = false
+    await assert.rejects(operation, /E_OWNER_RESULT_EXPIRED/u)
+    assert.equal(prepared, 0)
+    assert.deepEqual(overlay.read(), before)
+  })
   rmSync(dir, { recursive: true, force: true })
 }
 

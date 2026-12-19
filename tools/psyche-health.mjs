@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // ─────────────────────────────────────────────────────────────────────────────
-// 灵伴健康检查命令行（P2 Health / Integrity 阶段 0）。
+// 心灵健康检查命令行（P2 Health / Integrity 阶段 0）。
 //
 // 回答一个问题：**当前这个库能不能跑起来？**
 // 它只读（readOnly + query_only），不迁移、不建表、不修复、不重建 FTS、不建备份。
@@ -22,7 +22,7 @@ const ROOT = resolve(HERE, '..')
 const CORE_DIST = join(ROOT, 'packages', 'core', 'dist')
 
 function usage() {
-  console.log(`灵伴健康检查（只读，不修复）
+  console.log(`心灵健康检查（只读，不修复）
 
 用法：
   node tools/psyche-health.mjs --data <数据目录> [--file <库文件>] [--json] [--quiet]
@@ -59,7 +59,7 @@ function parseArgs(argv) {
 
 function printHuman(report) {
   const lines = []
-  lines.push(`灵伴健康检查（只读）`)
+  lines.push(`心灵健康检查（只读）`)
   lines.push(`  状态        ${report.status}`)
   lines.push(`  schema 版本 ${report.schemaVersion ?? '(未知)'} / 期望 ${report.expectedSchemaVersion}`)
   lines.push(`  库文件      ${report.facts?.tableCount ?? '?'} 张业务表、${report.facts?.triggerCount ?? '?'} 个触发器`)

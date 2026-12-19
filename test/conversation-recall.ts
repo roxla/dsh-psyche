@@ -13,6 +13,7 @@ import { join } from 'node:path'
 import { migrate, openDatabase } from '../dist/lib/adapter.js'
 import {
   buildConversationRecall,
+  conversationRecallEvidenceCurrent,
   keywordsOf,
 } from '../dist/lib/conversation-recall.js'
 
@@ -82,6 +83,37 @@ function seed(db: Db, options: SeedOptions): void {
   )
 }
 
+await test('明确改口时原话只引用肯定主题，不带出同轮被排除的名字', async () => {
+  const sample = await setup()
+  try {
+    const input = { db: sample.db as never, personaId: 'main', platform: 'desktop', now: NOW,
+      query: '我问的不是海盐计划，是琥珀航线。' }
+    const add = (id: string, text: string) => seed(sample.db, {
+      id, kind: 'message', text, sessionRef: id, at: '2026-02-01T09:00:00.000Z',
+    })
+    add('src_old', '海盐计划需要保留日志。')
+    add('src_mixed', '海盐计划和琥珀航线一起讨论。')
+    assert.equal(buildConversationRecall(input).text, null)
+    add('src_new', '琥珀航线明天上线。')
+    for (const query of ['海盐计划，这条已失效。', '海盐计划；别提了', '别再提海盐计划了', '海盐计划，刚刚说错了',
+      '海盐计划这条不算了', '海盐计划，刚才那条当我没说', '海盐计划先别提了', '海盐计划以后不要再提啦',
+      '海盐计划：这条撤回吧', '海盐计划？算了', '海盐计划，我刚才说错啦']) {
+      assert.equal(buildConversationRecall({ ...input, query }).text, null, query)
+    }
+    for (const query of ['海盐计划之前是怎么说的？', '海盐计划这条什么时候作废的？', '海盐计划撤回了吗？']) {
+      assert.ok(buildConversationRecall({ ...input, query }).text, query)
+    }
+    const excerpt = buildConversationRecall(input).text
+    assert.ok(excerpt?.includes('明天上线'))
+    assert.ok(!excerpt.includes('海盐计划'))
+    for (const query of ['我想问的不是「海盐计划」，而是《琥珀航线》。', '不是“海盐计划”，我问的是"琥珀航线"']) {
+      const quoted = buildConversationRecall({ ...input, query }).text
+      assert.ok(quoted?.includes('明天上线'))
+      assert.ok(!quoted.includes('海盐计划'))
+    }
+  } finally { sample.close() }
+})
+
 const f = await setup()
 
 await test('关键词命中：跨会话也能找回「青屿」这一轮', () => {
@@ -119,6 +151,44 @@ await test('只有当前会话时没有可召回内容', () => {
   // 库里只有 session-A 自己的对话，而它正是当前会话 → 排除后没有可召回内容。
   assert.equal(result.skipped, 'no-match')
   assert.equal(result.text, null)
+})
+
+await test('独立问候或已耗尽共享预算时不查询原话', () => {
+  const db = { all() { throw new Error('unneeded recall query') }, get() { throw new Error('unneeded recall query') } }
+  const input = { db, personaId: 'main', platform: 'desktop', now: NOW }
+  assert.equal(buildConversationRecall({ ...input, query: '下午好！' }).skipped, 'greeting')
+  assert.equal(buildConversationRecall({ ...input, query: '接着上次说', maxBodyChars: 0 }).skipped, 'budget')
+})
+
+await test('原话不超出结构化记忆剩余的正文预算', () => {
+  const input = { db: f.db, personaId: 'main', platform: 'desktop', currentSessionRef: 'session-B', now: NOW }
+  const tooFewTokens = buildConversationRecall({ ...input, query: '接着上次说', maxTokens: 15 })
+  assert.equal(tooFewTokens.skipped, 'budget')
+  const blocked = buildConversationRecall({ ...input, query: '接着上次说', maxBodyChars: 3 })
+  assert.equal(blocked.skipped, 'budget')
+  assert.deepEqual(blocked.items, [])
+  const scoped = buildConversationRecall({ ...input, query: '你好，青屿', maxBodyChars: 60 })
+  assert.equal(scoped.skipped, null)
+  assert.ok(scoped.text?.includes('青屿'))
+  assert.ok(scoped.items.reduce((sum, row) => sum + row.userText.length + (row.assistantText?.length ?? 0), 0) <= 60)
+})
+
+await test('实际模型消费前，桌面来源重新复核隔离，QQ 账号不能代读桌面来源', () => {
+  const scope = { personaId: 'main', platform: 'desktop' }
+  const sourceIds = ['src_a1', 'src_a2']
+  assert.ok(conversationRecallEvidenceCurrent(f.db, scope, sourceIds))
+  assert.equal(conversationRecallEvidenceCurrent(f.db, {
+    ...scope, platform: 'qq', sourceChannel: 'private', allowedContactId: 'ct_owner',
+    qqScope: { surface: 'private', qqAccountId: '10001', contactId: 'ct_owner' },
+  }, sourceIds), false)
+  f.db.run('INSERT INTO quarantined_sources(source_id,reason,quarantined_at) VALUES (?,?,?)',
+    [sourceIds[1], 'runtime-injection', NOW])
+  try {
+    assert.equal(conversationRecallEvidenceCurrent(f.db, scope, sourceIds), false)
+    assert.ok(conversationRecallEvidenceCurrent(f.db, scope, [sourceIds[0]]))
+  } finally {
+    f.db.run('DELETE FROM quarantined_sources WHERE source_id=?', [sourceIds[1]])
+  }
 })
 
 await test('另一个会话的对话可被召回', () => {

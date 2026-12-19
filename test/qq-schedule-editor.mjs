@@ -2,6 +2,7 @@
 // 只驱动 dist/client/index.js 的公开入口（与 client-ui-preferences.mjs 同一套装置），不改生产源码。
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
+import { openRunningQqPanel } from './helpers/running-panel.mjs'
 
 let passed = 0
 const failures = []
@@ -55,7 +56,8 @@ function createPage() {
   }
   vm.runInNewContext(readFileSync('dist/client/index.js', 'utf8'), context)
   plugin.apply({ slots: { inject(_name, cb) { return cb() }, register(meta, component) { if (meta.name === 'main') Page = component; return () => {} } } })
-  const child = Page({}).props.children[0]
+  const unwrapHost = el => { let node = el; while (node && node.type?.prototype?.render) node = Array.isArray(node.props.children) ? node.props.children[0] : node.props.children; return node }
+  const child = unwrapHost(Page({}).props.children[0])
   const page = mount(child.type)
   const open = id => { find(page.render(), n => n.props?.id === 'lb-tab-' + id).props.onClick(); page.render() }
   const settle = async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); page.render() }
@@ -77,7 +79,7 @@ const answer = url => {
   if (url.includes('/qq/admin/diagnostics')) return { ok: true, available: true, items: [] }
   if (url.includes('/qq/diagnostics')) return { ok: true, available: true, items: [], total: 0 }
   if (url.includes('/qq/admin/snowluma')) return { ok: true, available: true, dir: 'D:/SnowLuma' }
-  if (url.includes('/qq/workspace')) return { ok: true, available: true, state: 'ready' }
+  if (url.includes('/qq/workspace') || url.includes('/qq/admin/workspace')) return { ok: true, available: true, state: 'ready' }
   if (url.includes('/qq/diagnostics/export')) return { ok: true }
   if (url.includes('/api/psyche/qq')) {
     return {
@@ -103,7 +105,7 @@ const flush = async ({ p }) => {
 const target = env => find(env.qq.render(), n => n.type === 'select' && collect(n, x => x.type === 'option' && x.props?.value === ITEM.key).length > 0)
 const harness = async () => {
   const p = createPage()
-  p.open('qq')
+  await openRunningQqPanel(p)
   const node = find(p.page.render(), n => n.type?.name === 'QqAdminTab')
   if (!node) throw new Error('QqAdminTab not mounted')
   const qq = mount(node.type, node.props)

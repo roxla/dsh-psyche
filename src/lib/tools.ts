@@ -1,4 +1,4 @@
-// 灵伴的工具定义（设计 §9.1）：五个写、五个只读，v14 又补了 psyche_context，现共十一个。
+// 心灵的工具定义（设计 §9.1）：五个写、五个只读，v14 又补了 psyche_context，现共十一个。
 //
 // 职责：把 Core 的方法包装成宿主认识的 ToolDefinition——parameter/description 写给模型看，
 //   render 把结构化结果翻成人话文本，execute 只做转发。这里不做业务判断。
@@ -15,6 +15,7 @@ import { formatDateTime } from './time.js'
 import { NO_REPLY_WINDOW_AT } from './reminder-delivery.js'
 import { INTERACTION_TYPES, KIND_STATES } from './store.js'
 import { looksSensitive } from './sensitive.js'
+import { memoryAccessDenied, type MemoryAccess } from './qq-memory-access.js'
 import type {
   ArtifactKind,
   ClashInput,
@@ -273,6 +274,28 @@ function asArgs<T>(args: unknown): T {
 }
 
 /**
+ * 把「模型自己带的来源」归一成数组。
+ *
+ * Core 接受 `sourceIds` / `source_ids` 两种写法，字符串按逗号分隔。
+ * 只在这里做形状归一，不做存在性校验（那是 Core 的事）。
+ * 用途：判断模型有没有显式给来源——没给时宿主才补当前通道的入站来源。
+ */
+function sourceIdsOf(value: unknown): string[] {
+  if (typeof value === 'string') {
+    return value
+      .split(',')
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0)
+  }
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => (typeof item === 'string' ? item.trim() : ''))
+      .filter((item) => item.length > 0)
+  }
+  return []
+}
+
+/**
  * 统一出口：清成无损 JSON（宿主会校验），失败则摊平成错误载荷。
  * 参数 fn：真正的 Core 调用，入参已按形状断言过。
  * 返回：成功时是 Core 结果的 JSON 安全副本；失败时是 ErrorPayload（ok:false）。
@@ -281,11 +304,13 @@ function asArgs<T>(args: unknown): T {
  * 注意：错误分支的返回值与成功分支共用 output.schema（type: json），
  * 所以类型上按成功结果标注，运行时分流交给下面的 failed()。
  */
-function wrap<Result>(fn: (args: unknown) => Promise<Result>): (args: unknown) => Promise<Result> {
-  return async (args: unknown): Promise<Result> => {
+function wrap<Result>(
+  fn: (args: unknown, exec?: unknown) => Promise<Result>,
+): (args: unknown, exec?: unknown) => Promise<Result> {
+  return async (args: unknown, exec?: unknown): Promise<Result> => {
     try {
       // jsonSafe 会剥掉 undefined/函数/循环引用：宿主对 tool 返回值做结构校验，脏值会被整轮拒掉。
-      return jsonSafe(await fn(asArgs(args))) as Result
+      return jsonSafe(await fn(asArgs(args), exec)) as Result
     } catch (error) {
       // 这里不 rethrow：PsycheError 的 code/detail 是给模型看的纠错线索，
       // 抛出去反而只剩一句宿主侧的通用错误。render 靠 ok:false 识别错误分支。
@@ -322,7 +347,7 @@ function failed(value: unknown): ContentBlock[] | null {
         : JSON.stringify(error ?? null)
   // detail 只在存在时拼：undefined 会被 JSON.stringify 成 "undefined" 之外的怪串（null），干脆省掉。
   const detail = record.detail === undefined ? '' : `\n${JSON.stringify(record.detail)}`
-  return [{ type: 'text', text: `灵伴没有完成（${code}）：${message}${detail}` }]
+  return [{ type: 'text', text: `心灵没有完成（${code}）：${message}${detail}` }]
 }
 
 // 宿主里 defineTool 是运行时注入的；在宿主外（单测、类型检查）解析不到这个包，
@@ -347,7 +372,46 @@ function defineTool<T>(definition: ToolDefinition<T>): ToolDefinition<T> {
 }
 
 /**
- * 构造灵伴全部 11 个工具定义。
+ * 取宿主工具执行上下文里的可信会话 id。
+ *
+ * 为什么需要：Contact/Room 只区分「对端/群」，不区分本机登录的是哪个机器人账号；
+ * 同一个对端/群在两个账号下 contactId/roomId 相同（session_ref 才带账号）。
+ * exec.agent.id 就是 RuntimeInputStore 的绑定键，与 index.ts 的 recallScope 同源，
+ * 不是模型能填的参数。取不到时返回空串（不追加这条限制，交给 contact/room 规则）。
+ */
+function trustedSessionRefOf(exec: unknown): string {
+  const agent = (exec as { agent?: { id?: string; session?: { id?: string } } } | undefined)?.agent
+  const direct = typeof agent?.id === 'string' ? agent.id.trim() : ''
+  if (direct.length > 0) return direct
+  return typeof agent?.session?.id === 'string' ? agent.session.id.trim() : ''
+}
+
+/**
+ * 把宿主注入的 Scope 补上账号化会话 id。
+ *
+ * 只在 QQ 私聊/群表面追加：个人表面没有「另一个登录账号」问题，贸然追加会按
+ * session_ref 误伤桌面历史。没有可信身份（recallScope 返回空对象）时不追加。
+ */
+function scopedRecall(options: { recallScope?: (exec: unknown) => RecallScope }, exec: unknown): RecallScope {
+  const base = options.recallScope?.(exec) ?? {}
+  if (base.surface !== 'private' && base.surface !== 'group') return base
+  return { ...base, sessionRef: trustedSessionRefOf(exec) || null }
+}
+
+/**
+ * 判定这次执行是不是 QQ 会话（私聊/群），返回表面名或 null。
+ *
+ * 与 scopedRecall 同源：只看宿主注入的 Recall Scope，模型参数进不来。
+ * 桌面/网页/系统表面一律返回 null——它们的显式来源行为不能被收紧。
+ */
+function qqSurfaceOf(options: { recallScope?: (exec: unknown) => RecallScope }, exec: unknown): 'private' | 'group' | null {
+  const base = options.recallScope?.(exec) ?? {}
+  if (base.surface === 'private' || base.surface === 'group') return base.surface
+  return null
+}
+
+/**
+ * 构造心灵全部 11 个工具定义。
  * 参数 core：Core 的桥接对象（index.ts 传「先 await ready」的版本）。
  * 参数 options.recallScope：从宿主工具执行上下文里取**可信** Recall Scope（R3）。
  *   只允许读 RuntimeInputStore 的会话绑定；模型传参一律进不到这里。
@@ -359,10 +423,27 @@ export function buildTools(
   core: ToolsCore,
   options: {
     recallScope?: (exec: unknown) => RecallScope
+    memoryAccess?: (exec: unknown) => MemoryAccess | null
+    qqRememberEvidence?: (access: Extract<MemoryAccess, { kind: 'qq' }>, explicit: readonly string[]) =>
+      { sourceIds: string[]; roomId?: string | null } | null
     /** G5：提醒的接收者，同样只来自宿主会话绑定，模型参数进不到这里。 */
     reminderScope?: (exec: unknown) => ReminderScope | null
+    /**
+     * QQ 会话的自动证据：模型在私聊/群里说「记一下」时不会知道来源 id，
+     * 于是这条结论只有一条自述来源，落成 personal/unknown 域，事后在同一个
+     * 私聊里 recall 不到（真机 #274/#280/#288 三轮 abstain）。
+     * 这里由宿主补上「当前通道最近一条入站来源」，让结论落在该联系人的 private 域。
+     * 只在模型自己没带来源时补，绝不覆盖显式来源。
+     */
+    rememberEvidence?: (exec: unknown) => { sourceIds: string[]; roomId?: string | null } | null
   } = {},
 ): unknown[] {
+  const accessFor = (exec: unknown): MemoryAccess | null => {
+    if (options.memoryAccess === undefined) return null
+    const access = options.memoryAccess(exec)
+    if (access === null || !access.isCurrent()) throw memoryAccessDenied()
+    return access
+  }
   // 先按名字挂到中间对象上再按固定顺序返回：这样上面定义顺序可以自由排（写完再写读），
   // 而工具表顺序仍由最后那个数组决定，两者不互相绑架。
   const tools: Record<string, unknown> = {}
@@ -374,7 +455,7 @@ export function buildTools(
   tools.remember = defineTool<RememberResult>({
     name: 'psyche_remember',
     description:
-      '把一件值得长期保留的事写进灵伴的记忆。先落一条 Event（互动记录），再按门下规则决定要不要升成 Artifact（结论）。' +
+      '把一件值得长期保留的事写进心灵的记忆。先落一条 Event（互动记录），再按门下规则决定要不要升成 Artifact（结论）。' +
       '用户说了明确事实 → eventType=conversation、kind=fact；用户表达偏好/立场 → kind=belief 或 stance（别当事实）；' +
       '约定与承诺 → eventType=commitment；一致意见 → eventType=agreement。' +
       '门槛不够时会返回 promotion.ok=false，这是正常的：同一件事再有独立来源时再调一次即可。' +
@@ -429,9 +510,69 @@ export function buildTools(
         return [{ type: 'text', text: lines.join('') }]
       },
     },
-    execute: wrap((args) => {
+    execute: wrap((args, exec) => {
       const input = asArgs<RememberInput>(args)
-      return core.remember({ ...input, disclosure: disclosureOf(args, input.statement) })
+      const explicit = sourceIdsOf(input.sourceIds ?? input.source_ids)
+      const access = accessFor(exec)
+      if (access?.kind === 'qq') {
+        const hasSources = input.sourceIds !== undefined || input.source_ids !== undefined
+        if (hasSources) {
+          const requested = input.sourceIds ?? input.source_ids
+          const parts = typeof requested === 'string' ? requested.split(',') : requested
+          if (!Array.isArray(parts) || parts.length === 0 || parts.some((id) => typeof id !== 'string' || !/^src_[A-Za-z0-9_:-]+$/.test(id.trim())) ||
+              (input.sourceIds !== undefined && input.source_ids !== undefined)) throw memoryAccessDenied()
+        }
+        const evidence = options.qqRememberEvidence?.(access, explicit) ?? null
+        if (evidence === null || evidence.sourceIds.length === 0) throw memoryAccessDenied()
+        // Ownership and policy fields come from the host, including when legacy aliases are present.
+        const checked: RememberInput = {
+          text: input.text, statement: input.statement, kind: input.kind,
+          eventType: input.eventType ?? input.event_type, confidence: input.confidence, opId: input.opId,
+          disclosure: disclosureOf(args, input.statement),
+          sessionRef: access.scope.sessionRef ?? undefined, platform: 'qq', channel: access.scope.surface,
+          subjectRefs: access.scope.contactId ? [access.scope.contactId] : [],
+          sourceIds: evidence.sourceIds, roomId: evidence.roomId ?? null,
+        }
+        return core.remember(checked, () => {
+          const current = options.qqRememberEvidence?.(access, explicit)
+          if (!access.isCurrent() || !current || current.roomId !== evidence.roomId ||
+              current.sourceIds.length !== evidence.sourceIds.length ||
+              current.sourceIds.some((id, index) => id !== evidence.sourceIds[index])) throw memoryAccessDenied()
+        })
+      }
+      if (access?.kind === 'personal') {
+        return core.remember({ ...input, disclosure: disclosureOf(args, input.statement) }, () => {
+          if (!access.isCurrent()) throw memoryAccessDenied()
+        })
+      }
+      // v29.200（外部评审裁定）：QQ 会话里的写入必须收紧，不能只靠读侧隔离。
+      // 模型在私聊/群里自己编的 sourceIds 一律不采信——只认宿主按当前会话补的那条；
+      // 桌面端行为不变（显式来源照旧优先），否则会改掉既有的桌面记忆习惯。
+      const qq = qqSurfaceOf(options, exec)
+      if (qq !== null) {
+        const auto = options.rememberEvidence?.(exec) ?? null
+        const evidence =
+          auto !== null && auto.sourceIds.length > 0
+            ? { sourceIds: auto.sourceIds, ...(auto.roomId ? { roomId: auto.roomId } : {}) }
+            : null
+        if (evidence === null || explicit.some((id) => !evidence.sourceIds.includes(id))) throw memoryAccessDenied()
+        return core.remember({
+          text: input.text, statement: input.statement, kind: input.kind,
+          eventType: input.eventType ?? input.event_type, confidence: input.confidence, opId: input.opId,
+          ...evidence,
+          disclosure: disclosureOf(args, input.statement),
+        })
+      }
+      const auto = explicit.length === 0 ? options.rememberEvidence?.(exec) ?? null : null
+      const evidence =
+        auto !== null && auto.sourceIds.length > 0
+          ? { sourceIds: auto.sourceIds, ...(auto.roomId ? { roomId: auto.roomId } : {}) }
+          : {}
+      return core.remember({
+        ...input,
+        ...evidence,
+        disclosure: disclosureOf(args, input.statement),
+      })
     }),
   })
 
@@ -611,7 +752,7 @@ export function buildTools(
   tools.propose = defineTool<ProposeResult>({
     name: 'psyche_propose',
     description:
-      '提一个改动灵伴自身设定的建议（人格语气、习惯、偏好这类 life 参数）。提案只是排队，等人批准才生效——你不能自己改。' +
+      '提一个改动心灵自身设定的建议（人格语气、习惯、偏好这类 life 参数）。提案只是排队，等人批准才生效——你不能自己改。' +
       '关系参数（好感/信任）和安全参数属于别人才能动的分区，提了也会被拒；不要尝试。',
     parameters: {
       partition: { type: 'string', enum: PARTITION_LIST, description: '参数分区，只有 life 可提' },
@@ -644,7 +785,7 @@ export function buildTools(
   tools.stances = defineTool<StancesResult>({
     name: 'psyche_stances',
     description:
-      '看灵伴现在对某些事持什么立场（stance）以及别的活着的结论。默认只看 stance；要别的类型就传 kind。' +
+      '看心灵现在对某些事持什么立场（stance）以及别的活着的结论。默认只看 stance；要别的类型就传 kind。' +
       '用户问「你怎么看…」「我们之前定的…」时用它，不要凭印象编。',
     parameters: {
       kind: { type: 'string', enum: KIND_LIST, description: '结论类型，默认 stance' },
@@ -675,7 +816,7 @@ export function buildTools(
   tools.state = defineTool<StateResult>({
     name: 'psyche_state',
     description:
-      '看灵伴自己的状态：人格配置、当前自我认知、成长阶段，以及库里的规模（事件/结论/操作/待批提案/QQ 待处理）。' +
+      '看心灵自己的状态：人格配置、当前自我认知、成长阶段，以及库里的规模（事件/结论/操作/待批提案/QQ 待处理）。' +
       '开场想确认「我在什么阶段」或者排查「怎么没记住」时用。',
     parameters: {},
     output: {
@@ -750,7 +891,7 @@ export function buildTools(
   tools.relationship = defineTool<RelationshipResult>({
     name: 'psyche_relationship',
     description:
-      '看灵伴和某个人的关系：亲近档位、信任结论、最近的信号与情绪维度。' +
+      '看心灵和某个人的关系：亲近档位、信任结论、最近的信号与情绪维度。' +
       '好感只以档位表达（不报具体分数、不对外念分数）；要自然地说「我们挺熟的」，不要报数字。',
     parameters: {
       contactId: { type: 'string', description: 'Contact id（ct_ 开头）' },
@@ -790,13 +931,21 @@ export function buildTools(
     description:
       '按线索找回旧事：记下了什么（结论）+ 关联事件摘要（只给类型和时间，不返回原文）。' +
       '用户说「还记得…吗」「上次那个…」时用。用具体词（人名、项目名、术语）查，比泛泛的关键词准。' +
-      '结论带支持证据数与争议标记；要原话再用 psyche_fetch 按 id 取。' +
+    '结论带支持证据数与争议标记；历史版本附当时已知的证据按关系汇总。要原话再用 psyche_fetch 按 id 取。' +
       '没有可用记忆时返回 abstained=true 和固定提示——不要据此编造「记得」。',
     parameters: {
       text: { type: 'string', description: '线索词：人名/项目/术语' },
       kind: { type: 'string', enum: KIND_LIST, description: '只查某类结论' },
       subject: { type: 'string', description: '按 subjectRefs 精确过滤（不是子串）' },
       limit: { type: 'number', description: '结论条数，默认 8，最多 20' },
+      matching: { type: 'string', enum: ['expanded', 'adaptive'], description: '可选。expanded 按规范化、已配置别名及独立分句查找。adaptive 另在追问或分句覆盖不足时查关联线索。若查询记录时间，可在文本中写“昨天记录：主题”或“最近 3 天记录的主题”。' },
+      ranking: { type: 'string', enum: ['diverse'], description: '可选。减少权限范围内近重复结论占用结果。' },
+      related: { type: 'boolean', description: '可选。沿经授权的真实记录取少量关联线索，最多两跳。' },
+      history: { type: 'object', additionalProperties: false,
+        description: '指定 artifactId 查一条记忆，或传 browse=true 按记录时间倒序浏览。knownAt 为当时已知时间，validAt 为事实有效时间，至少传一项。历史查询仅可搭配外层 limit。',
+        properties: { artifactId: { type: 'string' }, browse: { type: 'boolean' },
+          knownAt: { type: 'string', description: '带显式时区的 ISO 时间' },
+          validAt: { type: 'string', description: '带显式时区的 ISO 时间' } } },
     },
     output: {
       schema: { type: 'json' },
@@ -814,7 +963,9 @@ export function buildTools(
             // challenged 必须把争议带出来：只在自动注入时处理争议，等于让主动回忆把猜测当事实。
             const note = item.statusNote ? `（${item.statusNote}）` : ''
             const evidence = item.supportEvidenceCount > 0 ? `，支持证据 ${item.supportEvidenceCount}` : ''
-            out.push(`- [${item.artifactId} r${item.revision} ${item.kind}/${item.state}] ${item.statement}${note}${evidence}`)
+            const recorded = item.history ? `（历史版本，记录于 ${item.history.recordedAt}）` : ''
+            const related = item.relatedMatch ? `（${item.relatedMatch.distance} 跳关联线索）` : ''
+            out.push(`- [${item.artifactId} r${item.revision} ${item.kind}/${item.state}] ${item.statement}${note}${evidence}${recorded}${related}`)
           }
         }
         // 事件只给「类型 + 时间」：R3 收窄为关联摘要，原文由 fetch 按 id 取。
@@ -833,8 +984,11 @@ export function buildTools(
     execute: async (args: unknown, exec?: unknown) => {
       // Scope 只来自宿主：exec.agent → RuntimeInputStore 的会话绑定；取不到就只给全局记忆。
       try {
-        const scope = options.recallScope?.(exec) ?? {}
-        return jsonSafe(await core.recall(asArgs<RecallQuery>(args), scope)) as unknown as RecallResult
+        const access = accessFor(exec)
+        const scope = access ? { ...access.scope, isCurrent: access.isCurrent } : scopedRecall(options, exec)
+        const result = await core.recall(asArgs<RecallQuery>(args), scope)
+        if (access && !access.isCurrent()) throw memoryAccessDenied()
+        return jsonSafe(result) as unknown as RecallResult
       } catch (error) {
         return { ...toErrorPayload(error) } as unknown as RecallResult
       }
@@ -874,7 +1028,8 @@ export function buildTools(
       // 以前会退化成「不设准入」，等于把整库原话交给模型。现在直接拒绝，并说清缺什么。
       try {
         const input = asArgs<{ ids?: string; budget?: number }>(args)
-        const scope = options.recallScope?.(exec) ?? null
+        const access = accessFor(exec)
+        const scope = access?.scope ?? options.recallScope?.(exec) ?? null
         if (scope === null) {
           // 不 throw：工具输出统一走 { ok:false, code, error }，render 里的 failed() 会把它渲染成一句人话。
           return {
@@ -883,7 +1038,10 @@ export function buildTools(
             error: '没有可信的会话受众（宿主未提供联系人/群绑定），已拒绝读取原文',
           } as unknown as FetchResult
         }
-        return jsonSafe(await core.fetch(input.ids, input.budget, scope)) as unknown as FetchResult
+        // 账号化会话 id 与 recall 同源：没有它，同一个私聊对端在两个登录账号下会互相取到原文。
+        const result = await core.fetch(input.ids, input.budget, access?.scope ?? scopedRecall(options, exec))
+        if (access && !access.isCurrent()) throw memoryAccessDenied()
+        return jsonSafe(result) as unknown as FetchResult
       } catch (error) {
         return { ...toErrorPayload(error) } as unknown as FetchResult
       }
@@ -998,7 +1156,7 @@ export function buildTools(
     description:
       '裁决一条「结果不确定」的提醒：消息到底发出去没有，只有这一次人工确认能定。' +
       'received = 确认已经发出；not-received = 确认没有发出。两种裁决都不会重发，也不改变原定时间。' +
-      '只有主人能裁决；普通联系人的提醒不能由灵伴自己裁决，也不该替用户猜。',
+      '只有主人能裁决；普通联系人的提醒不能由心灵自己裁决，也不该替用户猜。',
     parameters: {
       reminder_id: { type: 'string', description: 'psyche_list_reminders 里显示「结果不确定（待裁决）」的 reminderId' },
       verdict: {
@@ -1092,7 +1250,7 @@ export function buildTools(
   tools.growthCandidates = defineTool<GrowthCandidatesResult>({
     name: 'psyche_growth_candidates',
     description:
-      '看看灵伴这段时间从经历里总结出的成长候选——还没被确认的。' +
+      '看看心灵这段时间从经历里总结出的成长候选——还没被确认的。' +
       '每条带 candidateId 和 hash；确认或拒绝时要原样带回来，内容变了会被拒。' +
       '只在用户主动问「你最近对我有什么新的理解」或需要澄清时用，不要自己念给用户听。',
     parameters: {
@@ -1123,7 +1281,7 @@ export function buildTools(
   tools.growthDecide = defineTool<GrowthDecideResult>({
     name: 'psyche_growth_decide',
     description:
-      '对一条成长候选做出决定：confirm（确认它成立，之后会影响灵伴对自己的描述）/ reject（不成立）/ withdraw（撤回之前确认过的）。' +
+      '对一条成长候选做出决定：confirm（确认它成立，之后会影响心灵对自己的描述）/ reject（不成立）/ withdraw（撤回之前确认过的）。' +
       '必须带上 hash——那是用户看到的版本，内容变了就要重新看一遍再决定。' +
       '确认是不可逆的，除非用户明确说要收下，否则不要自己确认。',
     parameters: {
@@ -1137,9 +1295,9 @@ export function buildTools(
         const fail = failed(value)
         if (fail) return fail
         if (value.idempotent) return [{ type: 'text', text: '这条决定之前已经记下了，没有重复写入。' }]
-        if (value.decision === 'confirm') return [{ type: 'text', text: '已确认。之后灵伴对自己会多这一条。' }]
+        if (value.decision === 'confirm') return [{ type: 'text', text: '已确认。之后心灵对自己会多这一条。' }]
         if (value.decision === 'reject') return [{ type: 'text', text: '已拒绝，不会再提这条。' }]
-        return [{ type: 'text', text: '已撤回，这条不再影响灵伴对自己的描述。' }]
+        return [{ type: 'text', text: '已撤回，这条不再影响心灵对自己的描述。' }]
       },
     },
     execute: async (args: unknown) => {

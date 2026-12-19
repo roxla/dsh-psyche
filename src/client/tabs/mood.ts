@@ -1,4 +1,4 @@
-// 灵伴 · 浏览器半侧：情绪页（雷达卡、趋势图、维度切换）
+// 心灵 · 浏览器半侧：情绪页（雷达卡、趋势图、维度切换）
 //
 // 图表能力由 assets/echarts.min.js 提供，这里只负责按主题组装 option。
 
@@ -19,14 +19,14 @@ function ensureEcharts(): Promise<any> {
       return
     }
     const script = doc.createElement('script')
-    script.src = '/psyche/echarts.js'
+    script.src = '/api/psyche/assets/echarts.js'
     script.async = true
     script.onload = () => {
       const loaded = win ? win.echarts : null
       if (loaded) resolveChart(loaded)
       else rejectChart(new Error('echarts 已加载但没有挂到 window'))
     }
-    script.onerror = () => rejectChart(new Error('加载 /psyche/echarts.js 失败'))
+    script.onerror = () => rejectChart(new Error('无法加载本地图表资源'))
     doc.head.appendChild(script)
   })
   return echartsLoader
@@ -127,7 +127,7 @@ function EChartBox(props: { option: any; height?: number; hint?: string }): any 
               color: SET_FAINT,
             },
           },
-          '图表加载失败（宿主没有出 /psyche/echarts.js）',
+          '图表加载失败，无法读取本地资源。',
         )
       : h('div', { ref, style: { width: '100%', height: `${props.height ?? 180}px` } }),
     props.hint

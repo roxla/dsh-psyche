@@ -14,6 +14,8 @@ import { join } from 'node:path'
 import { openDatabase, migrate } from '../dist/lib/adapter.js'
 import { generateDiary } from '../dist/lib/diary-generation.js'
 import { getDecision, listDecisions } from '../dist/lib/decision-store.js'
+import { Core } from '../dist/lib/store.js'
+import { attachDiaryEvidence } from './helpers/diary-evidence.ts'
 
 let passed = 0
 let failed = 0
@@ -39,13 +41,14 @@ function makeDb(): { dir: string; db: Awaited<ReturnType<typeof openDatabase>>['
 
 const now = '2026-11-09T12:00:00.000Z'
 const day = '2026-11-09'
-const scope = { contactId: 'ct_dw' }
+const scope = { contactId: 'ct_dw', platform: 'desktop', surface: 'personal' } as const
 
 async function run(): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'psyche-diary-wiring-'))
   const opened = await openDatabase({ file: join(dir, 'memory.sqlite3'), driverPreference: 'auto', logger: log })
   const db = opened.db
   migrate(db, log)
+  const core = new Core({ db, dataDir: dir, logger: log })
 
   db.run(
     `INSERT INTO events (event_id, persona_id, kind, type, at, text, subject_refs, created_at)
@@ -63,6 +66,7 @@ async function run(): Promise<void> {
     [now, now],
   )
 
+  await attachDiaryEvidence(core, db, { text: '一起喝茶，用户喜欢乌龙茶', at: now, eventId: 'evt_dw_1', artifactId: 'art_dw_1' })
   console.log('\n[Diary Wiring] 生成后留下回执')
 
   const first = await generateDiary(db, { scope, date: day, now: new Date(now) })
@@ -88,6 +92,7 @@ async function run(): Promise<void> {
      VALUES ('evt_dw_2', 'main', 'interaction', 'conversation', ?, '聊了茶具', '["ct_dw"]', ?)`,
     ['2026-11-09T13:00:00.000Z', '2026-11-09T13:00:00.000Z'],
   )
+  await attachDiaryEvidence(core, db, { text: '聊了茶具', at: '2026-11-09T13:00:00.000Z', eventId: 'evt_dw_2' })
   const second = await generateDiary(db, { scope, date: day, now: new Date(now) })
   eq('新内容产生版本 2', [second.created, second.updated, second.version], [false, true, 2])
   eq('版本 2 也留一条新回执', listDecisions(db, { kind: 'diary' }).length, 2)

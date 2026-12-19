@@ -1,9 +1,8 @@
 {
   "name": "dsh-psyche-web",
-  "version": "0.0.1",
-  "private": true,
+  "version": "0.0.2",
   "type": "module",
-  "description": "灵伴浏览能力：只读地看网页/视频，把结果作为 Source 交给 Core。P1-1 骨架。",
+  "description": "心灵的公开网页读取和本地字幕解析能力。",
   "license": "MIT",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -13,10 +12,11 @@
       "import": "./dist/index.js",
       "default": "./dist/index.js"
     },
+    "./plugin": { "types": "./dist/plugin.d.ts", "default": "./dist/plugin.js" },
     "./package.json": "./package.json"
   },
   "files": [
-    "dist"
+    "dist", "cordis.patch.yml"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
@@ -24,7 +24,9 @@
     "test": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "dsh-psyche-contract": "workspace:*",
-    "dsh-psyche-core": "workspace:*"
-  }
+    "parse5": "7.3.0",
+    "dsh-psyche-contract": "workspace:*"
+  },
+  "engines": { "node": ">=24.9.0" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
 }

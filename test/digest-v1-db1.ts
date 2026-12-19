@@ -13,6 +13,7 @@ import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { openHistoricalDb } from './helpers/historical-db.ts'
 
 import { migrate, openDatabase } from '../packages/core/dist/adapter.js'
 import { planDigestJob, verifySealedJobInputs } from '../packages/core/dist/index.js'
@@ -94,8 +95,10 @@ function appliedVersions(db: Db): number[] {
 function downgradeTo(db: Db, target: 43 | 44 | 45): void {
   // v47：额度账本两张表也要先撤掉，否则前向迁移会撞「已存在」/ 唯一约束。
   db.exec('DROP TABLE IF EXISTS qq_quota_reservations')
-  db.exec('DROP TABLE IF EXISTS qq_quota_meta')
-  db.run('DELETE FROM schema_migrations WHERE version IN (47, 48)')
+  db.exec('DROP TABLE IF EXISTS qq_quota_meta');
+  db.exec('DROP TABLE IF EXISTS slang_evidence');
+  db.exec('DROP TABLE IF EXISTS slang_entries')
+  db.run('DELETE FROM schema_migrations WHERE version IN (47, 48, 49)')
   if (target < 46) {
     db.exec('DROP TRIGGER IF EXISTS trg_bindings_committed_to_seq_frozen')
     db.exec('DROP TRIGGER IF EXISTS trg_bindings_committed_to_seq_no_replace')
@@ -134,9 +137,9 @@ async function openFresh(name: string): Promise<{ db: Db; file: string }> {
   const dir = mkdtempSync(join(tmpdir(), `psyche-v1-db1-${name}-`))
   dirs.push(dir)
   const file = join(dir, 'memory.sqlite3')
-  const handle = await openDatabase({ file, driverPreference: 'auto', logger: quiet })
-  handles.push(handle.db)
-  return { db: handle.db, file }
+  const db = openHistoricalDb(file, 49, quiet)
+  handles.push(db)
+  return { db, file }
 }
 
 function closeAll(): void {
@@ -157,7 +160,7 @@ try {
     const bindingId = `b_v1_${target}`
     const sessionRef = `s_v1_${target}`
     const { db, file } = await openFresh(`m${target}`)
-    eq(`V1 v${target} 起点确实是 v46（拆解前）`, db.userVersion(), SCHEMA_VERSION)
+    eq(`V1 v${target} 起点确实是 v49（拆解前）`, db.userVersion(), 49)
     seed(db, bindingId, `p_v1_${target}`, sessionRef)
     const planned = plan(db, bindingId, sessionRef)
     eq(`V1 v${target} 夹具规划出可封存任务`, planned.status, 'ready')
@@ -193,7 +196,7 @@ try {
       Array.from({ length: SCHEMA_VERSION - target }, (_, index) => target + 1 + index).join(','),
     )
     eq(`V1 v${target}→v46 后 user_version`, upgraded.userVersion(), SCHEMA_VERSION)
-    eq(`V1 v${target}→v46 后触发器数仍是 55`, triggerCount(upgraded), 55)
+    eq(`V1 v${target}→v${SCHEMA_VERSION} 后触发器数是 70`, triggerCount(upgraded), 70)
     check(
       `V1 v${target}→v46 后 schema_migrations 连续`,
       appliedVersions(upgraded).at(-1) === SCHEMA_VERSION,
@@ -268,7 +271,7 @@ try {
       String(restored.db.get<{ d?: string | null }>(`SELECT input_digest AS d FROM digest_jobs WHERE job_id = ?`, [jobId])?.d ?? ''),
       snapshot.digest,
     )
-    eq('DB1 恢复后再次升级只补 v46、v47、v48 三条', restored.applied.map((m) => m.version).join(','), '46,47,48')
+    eq('DB1 恢复后再次升级只补 v46 至 v66', restored.applied.map((m) => m.version).join(','), '46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66')
     eq('DB1 恢复再升级后封存校验仍通过', verifySealedJobInputs(restored.db, jobId).ok, true)
   }
 
@@ -277,12 +280,13 @@ try {
     const { db, file } = await openFresh('readonly')
     seed(db, 'b_ro', 'p_ro', 's_ro')
     plan(db, 'b_ro', 's_ro')
+    migrate(db, quiet)
     const v46File = file
     closeAll()
 
     const readNew = new DatabaseSync(v46File, { readOnly: true })
     try {
-      eq('DB1 只读打开 v48 库的 user_version', Number(readNew.prepare('PRAGMA user_version').get()?.user_version ?? 0), 48)
+      eq('DB1 只读打开 v66 库的 user_version', Number(readNew.prepare('PRAGMA user_version').get()?.user_version ?? 0), 66)
       const jobs = Number(readNew.prepare('SELECT COUNT(*) AS n FROM digest_jobs').get()?.n ?? 0)
       check('DB1 只读读 v46 库的摘要任务行', jobs >= 1, { jobs })
       const handoff = readNew.prepare('SELECT handoff_seq FROM project_session_bindings LIMIT 1').get()
@@ -292,10 +296,12 @@ try {
     }
 
     // 老库：把同一个文件拆回 v45，再只读打开
-    const oldHandle = await openDatabase({ file: v46File, driverPreference: 'auto', logger: quiet })
-    downgradeTo(oldHandle.db, 45)
+    const old = await openFresh('readonly-old')
+    seed(old.db, 'b_ro', 'p_ro', 's_ro')
+    plan(old.db, 'b_ro', 's_ro')
+    downgradeTo(old.db, 45)
     closeAll()
-    const readOld = new DatabaseSync(v46File, { readOnly: true })
+    const readOld = new DatabaseSync(old.file, { readOnly: true })
     try {
       eq('DB1 只读打开 v45 老库的 user_version', Number(readOld.prepare('PRAGMA user_version').get()?.user_version ?? 0), 45)
       const jobs = Number(readOld.prepare('SELECT COUNT(*) AS n FROM digest_jobs').get()?.n ?? 0)

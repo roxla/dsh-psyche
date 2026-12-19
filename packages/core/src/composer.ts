@@ -9,7 +9,7 @@
  * 两层都要有，不能互相替代。
  */
 import type { Db } from './adapter.js'
-import {isArtifactSubjectAllowedInScope,isArtifactVisibleInScope,type RecallSurface} from './fts.js'
+import {isArtifactSubjectAllowedInScope,isArtifactVisibleInScope,type FtsScope} from './fts.js'
 
 export type ComposerRejectReason = 'missing' | 'stale' | 'state' | 'disclosure' | 'scope'
 
@@ -27,20 +27,17 @@ export interface ComposerCandidate {
   claimedStatement?: string | null
 }
 
-export interface ComposerScope {
+export interface ComposerScope extends FtsScope {
   personaId?: string
-  /** 当前 RuntimeInput 的 Contact；为空表示没有联系人上下文 */
-  contactId?: string | null
   /** 当前 RuntimeInput 的渠道（desktop / qq / web / pet） */
   channel?: string | null
-  /** Trusted Room/surface supplied by the injection path, never by a candidate. */
-  roomId?: string | null
-  surface?: RecallSurface
 }
 
 export interface ComposeOptions {
   maxItems?: number
   maxChars?: number
+  /** Called only after visibility checks, on the exact items about to be serialized. */
+  fitsRequest?: (items: ComposedItem[]) => boolean
   /** 状态准入集合，默认 active/challenged */
   allowedStates?: string[]
   /** 注入块标题，默认「记忆」 */
@@ -85,6 +82,8 @@ export interface ComposedStats {
 
 export interface ComposedInjection {
   text: string
+  /** Characters charged against the body budget, excluding the heading. */
+  usedChars: number
   items: ComposedItem[]
   rejections: ComposedRejection[]
   stats: ComposedStats
@@ -186,8 +185,12 @@ export function composeInjection(
     // 全局记忆（没有 ct_ 绑定）可跨渠道，但不能在 Contact 私有记忆上豁免。
     const boundContact = firstContactRef(head.subject_refs)
     const groupScope = scope.surface === 'group'
-    if (groupScope && (!normalise(scope.roomId) || !isArtifactSubjectAllowedInScope(db,head.artifact_id,head.revision,scope) || !isArtifactVisibleInScope(db,head.artifact_id,head.revision,scope))) {
-      reject('scope',head.revision)
+    if ((groupScope || scope.qqAccountId !== undefined) && (
+      (groupScope && !normalise(scope.roomId)) ||
+      !isArtifactSubjectAllowedInScope(db, head.artifact_id, head.revision, scope) ||
+      !isArtifactVisibleInScope(db, head.artifact_id, head.revision, scope)
+    )) {
+      reject('scope', head.revision)
       continue
     }
     if (boundContact !== null && boundContact !== scopeContact && !groupScope) {
@@ -214,7 +217,7 @@ export function composeInjection(
     const nextChars = usedChars + line.length + 1
     if (nextChars > maxChars) break
 
-    items.push({
+    const item: ComposedItem = {
       artifactId: head.artifact_id,
       revision: head.revision,
       kind: head.kind,
@@ -225,7 +228,9 @@ export function composeInjection(
       blockType,
       // 文本来自库，不是候选的 claimedStatement
       text: head.statement,
-    })
+    }
+    if (options.fitsRequest && !options.fitsRequest([...items, item])) continue
+    items.push(item)
     usedChars = nextChars
   }
 
@@ -247,7 +252,7 @@ export function composeInjection(
 
   const text = items.length === 0 ? '' : `【${label}】\n${items.map((item) => `- ${item.text.trim()}`).join('\n')}`
 
-  return { text, items, rejections, stats }
+  return { text, usedChars, items, rejections, stats }
 }
 
 function normalise(value: string | null | undefined): string | null {

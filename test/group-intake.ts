@@ -45,9 +45,11 @@ eq('all模式保留普通消息',[all.retained,all.roomSeq],[true,3])
 const telegram=await core.resolveContact({platform:'telegram',stableUserId:'31001',channel:'group',externalRoomId:'41001'})
 eq('同外部群号不同平台不合并',db.get("SELECT room_id FROM rooms WHERE platform='telegram' AND external_room_id='41001'").room_id!==first.roomId,true)
 eq('跨平台Contact不合并',telegram.contactId!==source.sender_contact_id,true)
-await core.capture({platform:'qq',channel:'group',roomId:first.roomId,messageId:'self-msg',origin:'self',text:'SELF-REPLY',at:T})
+await core.capture({platform:'qq',channel:'group',roomId:first.roomId,messageId:'self-msg',origin:'self',text:'SELF-REPLY',at:T,
+  sessionRef:'qq-group-39999-41001',metadata:{qqAccountId:'39999'}})
 const quoted=await core.ingestGroupMessage(input('quote',{replyToMessageId:'self-msg',text:'QUOTE-REPLY'}))
 eq('同Room真实self回复可选择',quoted.retained,true)
+eq('同Room其他账号不能引用真实self回复',(await core.ingestGroupMessage(input('foreign-account-quote',{selfId:'40000',replyToMessageId:'self-msg'}))).retained,false)
 const foreignQuote=await core.ingestGroupMessage(input('foreign-quote',{externalRoomId:'41002',replyToMessageId:'self-msg'}))
 eq('他群self消息不能选择正文',foreignQuote.retained,false)
 const beforeAtomic=[count('sources'),count('events'),count('room_message_seq'),db.get('SELECT last_seq FROM room_participation_state WHERE room_id=?',[first.roomId]).last_seq]

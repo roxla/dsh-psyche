@@ -184,14 +184,17 @@ interface QqDiagReason {
 const QQ_DIAG_REASONS: Record<string, QqDiagReason> = {
   'not-connected': { category: '连接', label: '桥接未连接', outcome: '未发送' },
   'bridge-stopped': { category: '连接', label: '桥接已停止', outcome: '未发送' },
-  'timeout': { category: '连接', label: '请求超时', outcome: '发送失败' },
-  'send-timeout': { category: '连接', label: '发送超时', outcome: '发送失败' },
+  'disconnected': { category: '连接', label: '等回执时连接中断', outcome: '发送结果未知' },
+  'protocol-result-unknown': { category: '连接', label: '发送结果无法确认', outcome: '发送结果未知' },
+  'timeout': { category: '连接', label: '请求超时', outcome: '发送结果未知' },
+  'send-timeout': { category: '连接', label: '发送超时', outcome: '发送结果未知' },
   'send-exception': { category: '连接', label: '发送异常', outcome: '发送失败' },
   'transport_offline_before_send': { category: '连接', label: '发送前传输离线', outcome: '未发送' },
   'unclassified_retryable': { category: '连接', label: '未归类失败（可重试）', outcome: '发送失败' },
   'access-revoked': { category: '权限', label: '权限已撤销', outcome: '未发送' },
   'access-superseded': { category: '权限', label: '授权代次已过期', outcome: '未发送' },
   'access-pending': { category: '权限', label: '权限待生效', outcome: '未发送' },
+  'qq-tool-guard-unavailable': { category: '权限', label: '宿主工具守卫不可用', outcome: '已暂停回复' },
   'outside-reply-window': { category: '策略', label: '当前不在回复时段', outcome: '已跳过' },
   'config-corrupt': { category: '策略', label: '配置损坏，无法判定', outcome: '未发送' },
   'rate_limited': { category: '额度', label: '触发限频', outcome: '未发送' },
@@ -244,8 +247,127 @@ function qqDiagSummary(item: any): string {
  * QQ 只读管理页：连接/账号/授权/计数/活动/日志。
  * 全部数据来自 GET /api/psyche/qq；本页不发任何写请求，「清屏」也只清本地显示。
  */
+function QqSubpage(props: { children?: any }): any {
+  return h(React.Fragment, null, props.children)
+}
+
+function QqCardError(props: { error: unknown }): never { throw props.error }
+
+function buildQqCard(render: () => any): any {
+  try { return render() } catch (error) { return h(QqCardError, { error }) }
+}
+
+function qqField(label: string, control: any): any {
+  return h('label', { className: 'lb-qq-field' }, h('span', null, label), control)
+}
+
+function qqCard(title: string, body: any, extra?: any, foot?: any): any {
+  return h('section', { className: 'lb-qq-card' },
+    h('div', { className: 'lb-qq-card-head' }, h('h3', null, title), extra ?? null),
+    h('div', { className: 'lb-qq-card-body' }, body),
+    foot ? h('div', { className: 'lb-qq-card-foot' }, foot) : null)
+}
+
+function QqProviderSettings(props: { view: QqProviderSwitchView; refresh: () => void }): any {
+  const { view, refresh } = props
+  const [draftRevision, setDraftRevision] = React.useState(null as number | null)
+  const editing = draftRevision !== null
+  const stale = editing && draftRevision !== view.revision
+  const [clearToken, setClearToken] = React.useState(false)
+  const request = React.useRef(0)
+  const [provider, setProvider] = React.useState(view.saved?.provider ?? 'snowluma')
+  const [endpoint, setEndpoint] = React.useState('')
+  const [account, setAccount] = React.useState('')
+  const [token, setToken] = React.useState('')
+  const [busy, setBusy] = React.useState(false)
+  const [error, setError] = React.useState(null as string | null)
+  const labels: Record<QqProviderName, string> = { snowluma: 'SnowLuma', onebot11: 'OneBot 11', napcat: 'NapCat', waylay: 'Waylay' }
+  const phases: Record<QqProviderSwitchView['phase'], string> = { idle: '可操作', stopping: '正在关闭旧连接', verifying: '正在核验候选账号', stopped: '安全停止' }
+  const failures: Record<string, string> = {
+    paused: '已安全停止',
+    'login-account-mismatch': '候选接入端登录账号不符', 'account-offline': '账号离线',
+    'source-identity-unavailable': '候选接入端缺少来源身份能力', 'verification-timeout': '候选接入端核验超时',
+    'configuration-unreadable': '本地接入配置无法读取', interrupted: '上次切换未完成', 'switch-cancelled': '切换已停止',
+    QQ_PROVIDER_ACCOUNT_CHANGED: '连接或账号已变化，请重新核验',
+    QQ_PROVIDER_AUTHORIZATION_EXPIRED: '授权已过期，请重新登录',
+    QQ_PROVIDER_RUNTIME_UNAVAILABLE: '请先在设置中启用并授权 QQ 组件',
+    QQ_PROVIDER_REVISION_CONFLICT: '设置已更新，请核对后重试', QQ_PROVIDER_ENDPOINT_INVALID: '请检查地址、令牌和预期账号',
+  }
+  const inProgress = view.phase === 'stopping' || view.phase === 'verifying'
+  React.useEffect(() => {
+    if (!busy && !inProgress) return undefined
+    const timer = browser.setInterval(refresh, 750)
+    return () => browser.clearInterval(timer)
+  }, [busy, inProgress])
+  const describe = (value: QqSavedProvider | null): string => value
+    ? [labels[value.provider], value.endpoint, value.account].filter(Boolean).join(' · ') : '—'
+  const resetToken = () => {
+    setClearToken(false)
+    setToken('')
+  }
+  const edit = (open: boolean) => {
+    setDraftRevision(open ? view.revision : null)
+    setProvider(view.saved?.provider ?? 'snowluma')
+    setEndpoint('')
+    setAccount('')
+    resetToken()
+    setError(null)
+  }
+  const run = (action: 'save' | 'apply' | 'resume' | 'stop'): void => {
+    if (action === 'save' && (!editing || stale)) return
+    const id = ++request.current
+    if (action === 'stop') edit(false)
+    setBusy(true)
+    setError(null)
+    postLocalAdminJson('/api/psyche/qq/admin/provider', {
+      action, revision: action === 'save' ? draftRevision : view.revision,
+      ...(action === 'save' ? { provider, wsUrl: endpoint, account, token, clearToken } : {}),
+    }).then(() => {
+      if (request.current === id && action === 'save') edit(false)
+    }).catch((cause: unknown) => {
+      if (request.current === id) setError(cause instanceof Error ? cause.message : '接入操作未完成')
+    }).finally(() => {
+      if (request.current === id) setBusy(false)
+      refresh()
+    })
+  }
+  return qqCard('接入端', h('div', { className: 'lb-stack' },
+    consoleRow('已保存', describe(view.saved)),
+    view.saved?.tokenConfigured === undefined ? null :
+      consoleRow('已保存的令牌', view.saved.tokenConfigured ? '已配置' : '未保存'),
+    view.pending ? consoleRow('待应用', describe(view.pending)) : null,
+    consoleRow('生效配置', describe(view.effective)),
+    h('div', { role: 'status' }, view.failure ? failures[view.failure] ?? view.failure : phases[view.phase]),
+    error ? h('div', { className: 'lb-help', role: 'alert' }, error) : null,
+    stale ? h('div', { className: 'lb-help', role: 'alert' }, '编辑期间配置已更新，请取消编辑后重新核对。') : null,
+    editing ? h('div', { className: 'lb-stack' },
+      h('div', { className: 'lb-qq-provider-fields' },
+      h('label', null, '接入类型', h('select', { className: 'lb-input', value: provider, disabled: busy || stale,
+        onChange: (event: any) => { resetToken(); setProvider(event.target.value) } },
+      Object.entries(labels).map(([id, label]) => h('option', { key: id, value: id }, label)))),
+      h('label', null, 'OneBot 地址', h('input', { className: 'lb-input', value: endpoint, disabled: busy || stale,
+        onChange: (event: any) => { resetToken(); setEndpoint(event.target.value) } })),
+      h('label', null, '预期登录 QQ 号', h('input', { className: 'lb-input', value: account, disabled: busy || stale, inputMode: 'numeric',
+        onChange: (event: any) => { resetToken(); setAccount(event.target.value) } })),
+      h('label', null, '访问令牌', h('input', { className: 'lb-input', type: 'password', autoComplete: 'off',
+        disabled: busy || stale || clearToken, value: token, onChange: (event: any) => setToken(event.target.value) }))),
+      h('div', { className: 'lb-help' }, '请填写完整地址和登录账号。类型、地址和账号均相同时，令牌留空可沿用已保存值。'),
+      provider === 'snowluma' && view.saved?.tokenConfigured ? h('label', null,
+        h('input', { type: 'checkbox', checked: clearToken, disabled: busy || stale,
+          onChange: (event: any) => { setToken(''); setClearToken(event.target.checked) } }),
+        '清除已保存的令牌，允许从匹配的 SnowLuma 配置读取') : null) : null,
+    h('div', { className: 'lb-qq-actions' },
+      editing ? uiButton('保存配置', () => run('save'), { disabled: busy || inProgress || stale })
+        : uiButton('编辑配置', () => edit(true), { disabled: busy || inProgress }),
+      editing ? uiButton('取消编辑', () => edit(false), { disabled: busy }) : null,
+      !editing && view.pending && !inProgress ? uiButton('应用配置', () => run('apply'), { disabled: busy }) : null,
+      !editing && view.phase === 'stopped' ? uiButton('核验并恢复连接', () => run('resume'), { disabled: busy }) : null,
+      inProgress || view.phase !== 'stopped' ? uiButton('安全停止', () => run('stop')) : null)),
+    null, null)
+}
+
 function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }): any {
-  const BAD = '#f0a0a0'
+  const BAD = 'var(--lb-error)'
   const OK = SET_GREEN
   const MUTED = SET_FAINT
   const FAINT = SET_FAINT
@@ -253,18 +375,8 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
   const card = consoleCard
   const row = consoleRow
   const pill = darkPill
-  // 第 45 轮之后的布局收整：卡片统一成「头 / 体 / 底」三段，头的右侧放状态胶囊或「查看全部」，
-  // 底部只放动作按钮——这样两列卡等高、行首尾对齐，不再是「按钮混在数据行里」。
-  const qqCard = (title: string, body: any, extra?: any, foot?: any): any =>
-    h(
-      'section',
-      { className: 'lb-qq-card' },
-      h('div', { className: 'lb-qq-card-head' }, h('h3', null, title), extra ?? null),
-      h('div', { className: 'lb-qq-card-body' }, body),
-      foot ? h('div', { className: 'lb-qq-card-foot' }, foot) : null,
-    )
-
-  const { data, error } = useEndpoint<QqAdminView>('/api/psyche/qq', props.stamp)
+  const [providerRevision, rereadProvider] = React.useState(0)
+  const { data, error } = useEndpoint<QqAdminView>('/api/psyche/qq', props.stamp + providerRevision)
   // 暂停只冻结「显示」；数据仍在后台轮询，继续时不丢这段日志。
   const [paused, setPaused] = React.useState(false)
   const [frozen, setFrozen] = React.useState(null as QqAdminView['logs'] | null)
@@ -298,18 +410,8 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
   const objectDrawerIndex = React.useRef(-1)
   const ensureAdminToken = async (): Promise<string> => {
     if (adminToken.current !== '') return adminToken.current
-    const response: any = await browser.fetch('/api/psyche/qq/admin/session', {
-      method: 'POST',
-      // 自定义头 = 非简单请求：跨站页面发不出去，也读不回响应。
-      headers: { 'content-type': 'application/json', 'x-psyche-admin-session': '1' },
-      body: '{}',
-    })
-    const body = await response.json().catch(() => null)
-    if (!response.ok || !body || typeof body.token !== 'string' || body.token === '') {
-      throw new Error(errorMessageOf(body, `HTTP ${response.status}`))
-    }
-    adminToken.current = body.token
-    return body.token
+    adminToken.current = await requestLocalAdminToken()
+    return adminToken.current
   }
 
   /**
@@ -322,7 +424,7 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
    */
   const adminJson = async (path: string, method: 'GET' | 'POST', body?: any): Promise<any> => {
     const token = await ensureAdminToken()
-    const response: any = await browser.fetch(path, {
+    const response: any = await ownerHttpFetch(path, {
       method,
       headers: {
         accept: 'application/json',
@@ -353,6 +455,9 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
     null as null | { revision: number; owner: string; extra: string; groups: string; source: string; hasOverride: boolean },
   )
   const [accessNote, setAccessNote] = React.useState('')
+  // 用户 m01351：输入框里刚加的号码会在自动刷新时被服务端值覆盖掉。
+  // 有未保存的修改时就不再自动回填，宁可让他在看到「未保存」后自己决定。
+  const [accessDirty, setAccessDirty] = React.useState(false)
   const [accessBusy, setAccessBusy] = React.useState(false)
   const accessLoadedAt = React.useRef(0)
 
@@ -364,6 +469,36 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
   const [limitNote, setLimitNote] = React.useState('')
   const [limitBusy, setLimitBusy] = React.useState(false)
   const limitLoadedAt = React.useRef(0)
+  // QQ-UI-4 C1（第 213/214 轮）：分钟/每日额度。默认值与按对象覆盖分开保存，
+  // 视图每档带「有效值 + 来源」，保存后必须回读核对——页面不能只显示「已保存」。
+  const [quotaView, setQuotaView] = React.useState(null as any)
+  const [quotaNote, setQuotaNote] = React.useState('')
+  const [quotaBusy, setQuotaBusy] = React.useState(false)
+  const quotaLoadedAt = React.useRef(0)
+  const [minuteDraft, setMinuteDraft] = React.useState('')
+  const [dayDraft, setDayDraft] = React.useState('')
+  const [defaultMinuteDraft, setDefaultMinuteDraft] = React.useState('')
+  const [defaultDayDraft, setDefaultDayDraft] = React.useState('')
+  // 第 216 轮 C2：自然日按哪个时区算。留空 = 跟随桥的默认时区。
+  const [defaultZoneDraft, setDefaultZoneDraft] = React.useState('')
+  // v29.200：默认额度三个草稿以前从不从服务端回填，保存时又三个字段一起提交——
+  // 只改「每分钟」也会把「每日」按空串提交成 null（=不限），读起来就是「改一个清掉另一个」。
+  // 现在只提交用户真正动过的字段；未动过的保持服务端值，界面也不再显示成空。
+  const quotaDirtyRef = React.useRef({ minute: false, day: false, zone: false })
+  const markQuotaDirty = (field: 'minute' | 'day' | 'zone'): void => {
+    quotaDirtyRef.current = { ...quotaDirtyRef.current, [field]: true }
+  }
+  // QQ-UI-5（第 220 轮契约）：黑话词库按「登录账号 + 对象键」归属，候选不进 prompt。
+  const [slangObject, setSlangObject] = React.useState('')
+  const [slangQuery, setSlangQuery] = React.useState('')
+  const [slangView, setSlangView] = React.useState(null as any)
+  const [slangNote, setSlangNote] = React.useState('')
+  const [slangBusy, setSlangBusy] = React.useState(false)
+  const [slangTerm, setSlangTerm] = React.useState('')
+  const [slangMeaning, setSlangMeaning] = React.useState('')
+  // 第 224 轮：页面要能把词面和释义都改掉（改的是同一条 entry，证据引用不搬家）。
+  const [slangEdit, setSlangEdit] = React.useState(null as null | { entryId: string; term: string; meaning: string })
+  const slangSeq = React.useRef(0)
   const [scheduleTarget, setScheduleTarget] = React.useState('')
   // 用户 m17011：时段卡只有「编辑当前对象」，没有地方新建一个对象的时段。
   // 这个输入框就是那个入口：输 QQ 号 / 群号 / 完整对象键，直接按对象打开抽屉。
@@ -384,6 +519,22 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
   const [scheduleNote, setScheduleNote] = React.useState('')
   const [scheduleBusy, setScheduleBusy] = React.useState(false)
   const scheduleLoadedAt = React.useRef(0)
+  const accessSeq = React.useRef(0)
+  const accessWriting = React.useRef(false)
+  const accessDraft = React.useRef(false)
+  React.useEffect(() => () => {
+    accessSeq.current += 1
+    accessWriting.current = false
+  }, [])
+
+  const editAccess = (field: 'owner' | 'extra' | 'groups', value: string): void => {
+    if (accessWriting.current) return
+    accessSeq.current += 1
+    accessDraft.current = true
+    setAccessDirty(true)
+    setAccessForm((form: any) => form === null ? form : { ...form, [field]: value })
+  }
+
   const applyAccessView = (view: any): void => {
     if (!view || view.available === false) {
       setAccessForm(null)
@@ -403,80 +554,146 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
       source: typeof view.source === 'string' ? view.source : '',
       hasOverride: view.hasOverride === true,
     })
-    setAccessNote('')
+    accessDraft.current = false
+    setAccessDirty(false)
+    setAccessNote(view.applyStatus === 'failed' ? '名单已保存，运行时应用失败。' :
+      view.applyStatus === 'pending' || view.applyStatus === 'unknown' ? '名单已保存，等待桥接确认生效。' : '')
   }
 
   const loadAccess = async (force?: boolean): Promise<void> => {
     const now = Date.now()
+    if (accessWriting.current) return
     if (force !== true && accessForm !== null && now - accessLoadedAt.current < 15000) return
+    // 用户 m01351 第 2 条：刚加进输入框、还没保存的号码不能被这次回填吞掉。
+    if (force !== true && accessDraft.current) return
+    const seq = ++accessSeq.current
     try {
       const view = await adminJson('/api/psyche/qq/admin/access', 'GET')
+      if (seq !== accessSeq.current) return
       accessLoadedAt.current = now
       applyAccessView(view)
     } catch (cause: any) {
-      setAccessNote(cause && cause.message ? cause.message : String(cause))
+      if (seq === accessSeq.current) setAccessNote(cause && cause.message ? cause.message : String(cause))
     }
   }
 
   const saveAccess = async (): Promise<void> => {
-    if (accessForm === null) return
+    if (accessForm === null || accessWriting.current) return
+    const seq = ++accessSeq.current
+    accessWriting.current = true
     setAccessBusy(true)
+    const owner = accessForm.owner.trim()
+    const extraList = splitAccessList(accessForm.extra)
+    const groupList = splitAccessList(accessForm.groups)
+    // 用户 m01351 第 2 条：服务端会跳过「等于 Owner」和重复的号码，以前是静默跳过，
+    // 界面上就只剩第一个号码，看起来像「我加的那个没保存」。先把会跳过哪些算出来，保存后一并说明。
+    const skipped: string[] = []
+    const seenExtra = new Set<string>()
+    for (const id of extraList) {
+      if (id === owner) skipped.push(`${id}（与 Owner 相同，私聊名单里不用重复写）`)
+      else if (seenExtra.has(id)) skipped.push(`${id}（私聊名单里重复）`)
+      else seenExtra.add(id)
+    }
+    const seenGroups = new Set<string>()
+    for (const id of groupList) {
+      if (seenGroups.has(id)) skipped.push(`${id}（群名单里重复）`)
+      else seenGroups.add(id)
+    }
     try {
       const view = await adminJson('/api/psyche/qq/admin/access', 'POST', {
         revision: accessForm.revision,
-        owner: accessForm.owner.trim(),
+        owner,
         // 用户 m16579 第 1 条：多号码用英文逗号分隔也要吃进去。换行仍然可以，两种混用也认。
-        extra: splitAccessList(accessForm.extra),
+        extra: extraList,
         // QQ-UI-2d：群白名单必须一起提交。省略 = 服务端保留当前值；显式空数组才是清空。
-        groups: splitAccessList(accessForm.groups),
+        groups: groupList,
       })
+      if (seq !== accessSeq.current) return
       applyAccessView(view)
       accessLoadedAt.current = Date.now()
-      setAccessNote('已保存，桥接已按新名单热更新。')
+      const note = view.applyStatus === 'applied' ? '已保存，桥接已按新名单热更新。' : '已保存，等待桥接确认生效。'
+      setAccessNote(skipped.length === 0 ? note : `${note}下面这些没写进名单：${skipped.join('；')}。`)
+      // 名单变了，对象清单跟着变：让「运行管理」下一次进入时立刻重读，而不是等 10 秒节流。
+      workspaceFetchedAt.current = 0
+      void refreshWorkspace()
     } catch (cause: any) {
+      if (seq !== accessSeq.current) return
       const body = cause && cause.body ? cause.body : null
       if (body && body.error === 'apply-failed') {
+        if (typeof body.revision === 'number') {
+          setAccessForm((form: any) => form === null ? form : { ...form, revision: body.revision })
+        }
         // 磁盘已写成新配置、运行时没接上：不能提示「没保存」，否则用户会拿旧修订号重试得到 409。
         setAccessNote(
           `已保存（修订 ${body.revision}），但应用失败：${body.message ?? '原因未知'}。再点一次「保存名单」会重试应用；如需确认，请重新读取后查看应用状态。`,
         )
         accessLoadedAt.current = 0
+        void refreshWorkspace()
       } else {
         setAccessNote(cause && cause.message ? cause.message : String(cause))
       }
     } finally {
-      setAccessBusy(false)
+      if (seq === accessSeq.current) {
+        rereadProvider((current: number) => current + 1)
+        accessWriting.current = false
+        setAccessBusy(false)
+      }
     }
   }
 
   const clearAccess = async (): Promise<void> => {
-    if (accessForm === null) return
+    if (accessForm === null || accessWriting.current) return
+    const seq = ++accessSeq.current
+    accessWriting.current = true
     setAccessBusy(true)
     try {
       const view = await adminJson('/api/psyche/qq/admin/access/clear', 'POST', {
         revision: accessForm.revision,
       })
+      if (seq !== accessSeq.current) return
       applyAccessView(view)
       accessLoadedAt.current = Date.now()
-      setAccessNote('已恢复宿主配置（本机覆盖已删除）。')
+      setAccessNote(view.applyStatus === 'applied' ? '已恢复宿主配置（本机名单覆盖已删除）。' :
+        '本机名单覆盖已清除，等待桥接确认生效。')
+      void refreshWorkspace()
     } catch (cause: any) {
-      setAccessNote(cause && cause.message ? cause.message : String(cause))
+      if (seq !== accessSeq.current) return
+      const body = cause?.body
+      if (body?.error === 'apply-failed' && typeof body.revision === 'number') {
+        setAccessForm((form: any) => form === null ? form : { ...form, revision: body.revision })
+        accessLoadedAt.current = 0
+        setAccessNote('本机名单覆盖已清除，但运行时应用失败。请重新读取。')
+        void refreshWorkspace()
+      } else setAccessNote(cause && cause.message ? cause.message : String(cause))
     } finally {
-      setAccessBusy(false)
+      if (seq === accessSeq.current) {
+        rereadProvider((current: number) => current + 1)
+        accessWriting.current = false
+        setAccessBusy(false)
+      }
     }
   }
 
   const reapplyAccess = async (): Promise<void> => {
-    if (accessForm === null) return
+    if (accessForm === null || accessWriting.current) return
+    const seq = ++accessSeq.current
+    accessWriting.current = true
     setAccessBusy(true)
     try {
       const result = await adminJson('/api/psyche/qq/admin/access/reapply', 'POST', {})
+      if (seq !== accessSeq.current) return
       const peers = Array.isArray(result?.peers) ? result.peers.length : 0
-      setAccessNote(result?.ok === false ? '重新校验失败：' + String(result?.error ?? '原因未知') : `已重新校验并换代（${peers} 个连接视图）。`)
+      setAccessNote(result?.ok === false ? '重新校验失败，请检查授权记录。'
+        : peers ? `已重新校验 ${peers} 个对象的授权。` : '已重新校验，当前没有待确认的对象。')
+      void refreshWorkspace()
     } catch (cause: any) {
-      setAccessNote(cause && cause.message ? cause.message : String(cause))
+      if (seq === accessSeq.current) setAccessNote(cause && cause.message ? cause.message : String(cause))
     } finally {
-      setAccessBusy(false)
+      if (seq === accessSeq.current) {
+        rereadProvider((current: number) => current + 1)
+        accessWriting.current = false
+        setAccessBusy(false)
+      }
     }
   }
 
@@ -561,12 +778,9 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
 
   const limitEntry = (key: string): any => (Array.isArray(limitView?.items) ? limitView.items : []).find((entry: any) => entry.key === key)
 
-  /**
-   * 额度列的口径：群没有小时上限（判定路径只对私聊限流），如实写「未接入」；
-   * 私聊分「独立」与「继承」两种来源，不能把继承值显示成自己设的。
-   */
+  // 小时额度读回来自私聊联系人接口。群对象可在抽屉内查看可用的额度配置。
   const objectLimitText = (item: any): string => {
-    if (item.kind !== 'private') return '群额度未接入（QQ-UI-4）'
+    if (item.kind !== 'private') return '—（不适用）'
     // 读取失败不能显示成「未设上限」——那会被读成「不限」。
     if (limitView === null) return limitNote === '' ? '上限读取中' : '上限读取失败'
     const entry = limitEntry(item.key)
@@ -599,6 +813,180 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
       setLimitNote(cause && cause.message ? cause.message : String(cause))
     } finally {
       setLimitBusy(false)
+    }
+  }
+
+  // v29.200：对象额度草稿（每分钟/每日）以前是全局的——先看 A 再切 B 会把 A 的草稿带过去，
+  // 一保存就成了「给 B 写 A 的值」。现在按对象重建：换对象就重建；同一对象在服务端数据回来后、
+  // 只要用户没在改（草稿干净），也重建一次，避免「先空着打开、数据到了却填不进去」。
+  const objectQuotaKey = React.useRef('')
+  const objectQuotaDirty = React.useRef(false)
+  React.useEffect(() => {
+    if (objectDrawer === '') return
+    const entry = quotaEntry(objectDrawer)
+    // 读对象自己的值：item 里的 `own` 才是「这个对象设过什么」，`value` 是「含继承后的生效值」。
+    // 抽屉保存的是对象级覆盖，所以继承来的每日额度必须读成空（= 继续继承），不能读成 7。
+    const read = (cell: any): string => {
+      if (cell === null || cell === undefined) return ''
+      if (typeof cell === 'object') {
+        const raw = 'own' in cell ? cell.own : cell.value
+        return raw === null || raw === undefined ? '' : String(raw)
+      }
+      return String(cell)
+    }
+    if (objectDrawer === objectQuotaKey.current && objectQuotaDirty.current) return
+    objectQuotaKey.current = objectDrawer
+    objectQuotaDirty.current = false
+    setMinuteDraft(read(entry && entry.maxPerMinute))
+    setDayDraft(read(entry && entry.maxPerDay))
+  }, [objectDrawer, quotaView])
+
+  /**
+   * 把服务端的默认额度回填进草稿（v29.200）。
+   *
+   * 只回填「用户没动过」的字段：动过的不覆盖，否则用户在输入时刷新一次就把刚敲的值抹了。
+   * 服务端给 null（=不限）时草稿是空串——空格子正是「不限」的表示法，不是「没读到」。
+   */
+  const applyQuotaDefaults = (view: any): void => {
+    const defaults = view && typeof view === 'object' ? view.defaults : null
+    if (defaults === null || defaults === undefined) return
+    const read = (cell: any): string => {
+      const value = cell && typeof cell === 'object' ? cell.value : undefined
+      return value === null || value === undefined ? '' : String(value)
+    }
+    const dirty = quotaDirtyRef.current
+    if (!dirty.minute) setDefaultMinuteDraft(read(defaults.maxPerMinute))
+    if (!dirty.day) setDefaultDayDraft(read(defaults.maxPerDay))
+    if (!dirty.zone) setDefaultZoneDraft(read(defaults.timeZone))
+  }
+
+  const loadQuota = async (force?: boolean): Promise<void> => {
+    const now = Date.now()
+    if (force !== true && quotaView !== null && now - quotaLoadedAt.current < 15000) return
+    try {
+      const view = await adminJson('/api/psyche/qq/admin/quota', 'GET')
+      quotaLoadedAt.current = now
+      setQuotaView(view)
+      applyQuotaDefaults(view)
+    } catch (cause: any) {
+      setQuotaNote(cause && cause.message ? cause.message : String(cause))
+    }
+  }
+
+  const quotaEntry = (key: string): any => (Array.isArray(quotaView?.items) ? quotaView.items : []).find((entry: any) => entry.key === key)
+
+  /**
+   * 四种状态各写一句话（第 214/8 轮）：不能把「桥缺能力」「读回失败」「桥落后」都糊成「未生效」。
+   *
+   * 每档还要写出**来源**（第 215/8 轮）：对象自己设的写「此对象设置」，从默认值继承的写「继承默认」。
+   * 否则「每分钟 1 条」到底是自己设的还是碰巧等于默认值，页面读不出来。
+   */
+  const quotaStatusText = (entry: any): string => {
+    if (entry === undefined) return '未设额度'
+    const describe = (cell: any, unit: string): string => {
+      const value = cell?.value ?? null
+      if (value === null) return unit === '分钟' ? '每分钟不限' : '每日不限'
+      const suffix = cell?.source === 'default' ? '继承默认' : cell?.source === 'host' ? '宿主配置' : '此对象设置'
+      return `${unit === '分钟' ? '每分钟' : '每日'} ${value} 条（${suffix}）`
+    }
+    const parts: string[] = entry.unlimited === true
+      ? ['三档不限（此对象设置）']
+      : [describe(entry.maxPerMinute, '分钟'), describe(entry.maxPerDay, '每日')]
+    const reason = entry.appliedReason
+    if (reason === 'bridge-unsupported') return `${parts.join('，')}（已保存，当前桥不支持应用此配置）`
+    if (reason === 'readback-missing') return `${parts.join('，')}（运行时未核验）`
+    if (reason === 'bridge-behind') return `${parts.join('，')}（已保存，运行时额度与配置不一致）`
+    return parts.join('，')
+  }
+
+  /** 保存对象额度：三档一次提交，小时沿用既有输入（不改就不传）。 */
+  const saveObjectQuota = async (key: string, patch: any): Promise<void> => {
+    if (quotaView === null) return
+    setQuotaBusy(true)
+    setQuotaNote('')
+    try {
+      const [kind, id] = key.split(':')
+      const view = await adminJson('/api/psyche/qq/admin/quota', 'POST', {
+        revision: quotaView.revision,
+        target: { kind, id },
+        ...patch,
+      })
+      quotaLoadedAt.current = Date.now()
+      setQuotaView(view)
+      void loadLimits(true)
+      setQuotaNote('已保存。')
+    } catch (cause: any) {
+      // 第 215/8 轮第 ①条：保存已经落盘、但应用抛错时，后端回 `apply-failed` + `saved:true` + 新 revision。
+      // 页面必须当场认下这个新 revision，并明说「已保存、应用失败」——否则用户会拿旧 revision 重试，
+      // 而这时的实际额度是旧的，读起来像「保存成功但没生效」。
+      const body = cause && cause.body
+      if (body && body.saved === true) {
+        const revision = typeof body.revision === 'number' ? body.revision : quotaView.revision
+        setQuotaView((current: any) => (current === null ? current : { ...current, revision }))
+        setQuotaNote('已保存，额度应用失败；下面显示的是运行时核对结果。')
+        void loadQuota(true)
+      } else {
+        setQuotaNote(cause && cause.message ? cause.message : String(cause))
+      }
+    } finally {
+      setQuotaBusy(false)
+    }
+  }
+
+  const saveQuotaDefaults = async (): Promise<void> => {
+    if (quotaView === null) return
+    const dirty = quotaDirtyRef.current
+    if (!dirty.minute && !dirty.day && !dirty.zone) {
+      setQuotaNote('没有修改：先把要改的那一格填上，再点保存。')
+      return
+    }
+    // 只提交动过的字段。省略的字段服务端按「保留」处理，这正是「只改分钟不动每日」的语义。
+    const defaults: { maxPerMinute?: number | null; maxPerDay?: number | null; timeZone?: string } = {}
+    if (dirty.minute) {
+      const minute = defaultMinuteDraft.trim() === '' ? null : Number(defaultMinuteDraft)
+      if (minute !== null && (!Number.isSafeInteger(minute) || minute < 1)) {
+        setQuotaNote('默认每分钟额度要是 1–1000 的整数，或留空表示不限。')
+        return
+      }
+      defaults.maxPerMinute = minute
+    }
+    if (dirty.day) {
+      const day = defaultDayDraft.trim() === '' ? null : Number(defaultDayDraft)
+      if (day !== null && (!Number.isSafeInteger(day) || day < 1)) {
+        setQuotaNote('默认每日额度要是 1–1000 的整数，或留空表示不限。')
+        return
+      }
+      defaults.maxPerDay = day
+    }
+    if (dirty.zone) {
+      // 空串表示回到桥的默认时区（服务端把它当成清掉这一项）。
+      defaults.timeZone = defaultZoneDraft.trim()
+    }
+    setQuotaBusy(true)
+    setQuotaNote('')
+    try {
+      const view = await adminJson('/api/psyche/qq/admin/quota', 'POST', {
+        revision: quotaView.revision,
+        defaults,
+      })
+      quotaLoadedAt.current = Date.now()
+      quotaDirtyRef.current = { minute: false, day: false, zone: false }
+      setQuotaView(view)
+      applyQuotaDefaults(view)
+      setQuotaNote('默认额度已保存。')
+    } catch (cause: any) {
+      const body = cause && cause.body
+      if (body && body.saved === true) {
+        // 落盘成功、应用失败：当场认下新 revision，并保留草稿让用户能再点一次重试。
+        const revision = typeof body.revision === 'number' ? body.revision : quotaView.revision
+        setQuotaView((current: any) => (current === null ? current : { ...current, revision }))
+        setQuotaNote('已保存，额度应用失败；可以再点一次「保存默认值」重试应用。')
+        void loadQuota(true)
+      } else {
+        setQuotaNote(cause && cause.message ? cause.message : String(cause))
+      }
+    } finally {
+      setQuotaBusy(false)
     }
   }
 
@@ -678,7 +1066,8 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
   const [opsBusy, setOpsBusy] = React.useState(false)
   const [snowlumaView, setSnowlumaView] = React.useState(null as null | any)
   const [snowlumaDirInput, setSnowlumaDirInput] = React.useState('')
-  const [workspaceTitle, setWorkspaceTitle] = React.useState('')
+  const [workspaceTitle, setWorkspaceTitle] = React.useState(null as string | null)
+  const [workspaceDir, setWorkspaceDir] = React.useState(null as string | null)
   const [replyStatus, setReplyStatus] = React.useState(null as null | any)
 
   const loadSnowluma = async (): Promise<void> => {
@@ -705,14 +1094,194 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
     }
   }
 
+  // UI-6c 第 ③ 项：原生目录选择器。只回填输入框，保存仍要点「保存目录」。
+  // 取消 / 超时 / 失败都保留原值，并在按钮旁留一句话说明结果。
+  const [pickingDir, setPickingDir] = React.useState(false)
+  const [pickDirNote, setPickDirNote] = React.useState(null as string | null)
+
+  const pickSnowlumaDir = async (): Promise<void> => {
+    setPickingDir(true)
+    setPickDirNote(null)
+    try {
+      const started = await adminJson('/api/psyche/qq/admin/snowluma', 'POST', { action: 'pick-start' })
+      const id = typeof started?.id === 'string' ? started.id : ''
+      if (id === '') throw new Error('选择器没有返回句柄')
+      const deadline = Date.now() + 130_000
+      while (Date.now() < deadline) {
+        await new Promise<any>((resolve: any) => setTimeout(resolve, 700))
+        const polled = await adminJson('/api/psyche/qq/admin/snowluma', 'POST', { action: 'pick-poll', id })
+        const state = typeof polled?.state === 'string' ? polled.state : ''
+        if (state === 'pending') continue
+        if (state === 'done' && typeof polled?.dir === 'string' && polled.dir !== '') {
+          setSnowlumaDirInput(polled.dir)
+          setPickDirNote('已填入上面的输入框，点「保存目录」才生效')
+          return
+        }
+        if (state === 'cancelled') {
+          setPickDirNote('已取消，输入框保持原值')
+          return
+        }
+        const detail = typeof polled?.error === 'string' ? polled.error.trim() : ''
+        setPickDirNote(
+          state === 'timeout'
+            ? '选择器超时，已收起；可以重试或直接手填'
+            : `选择器失败${detail === '' ? '' : `：${detail}`}，可以重试或直接手填`,
+        )
+        return
+      }
+      setPickDirNote('等待选择器超时，已停止轮询')
+    } catch (cause: any) {
+      setPickDirNote(`打不开选择器：${cause && cause.message ? cause.message : String(cause)}，可以手填路径`)
+    } finally {
+      setPickingDir(false)
+    }
+  }
+
+  // UI-6c 第 ② 项：哪一行正在打开、打开失败的原因。不预建——只有点了某项才建会话。
+  // 句柄失效（切号 / 重启 / 撤权）时服务端回 400，页面提示刷新列表。
+  const [openingObject, setOpeningObject] = React.useState('')
+  const [openingObjectError, setOpeningObjectError] = React.useState('')
+  // v29.198：对象历史。只读——「看历史」永不建会话，守卫与「打开会话」同源。
+  const [historyFor, setHistoryFor] = React.useState('')
+  const [historyBusy, setHistoryBusy] = React.useState(false)
+  const [historyNote, setHistoryNote] = React.useState('')
+  const [historyView, setHistoryView] = React.useState(null as any)
+  // v29.200：请求序号。快速点 A→B（或关掉卡片）时，A 的响应可能晚于 B 到达；
+  // 以前它会直接回填，于是标题是 B、正文是 A。现在只认最后一次请求。
+  const historySeq = React.useRef(0)
+
+  const closeObjectHistory = (): void => {
+    historySeq.current += 1
+    historyHandle.current = ''
+    setHistoryFor('')
+    setHistoryBusy(false)
+    setHistoryNote('')
+    setHistoryView(null)
+  }
+
+  const openObjectHistory = async (handle: string): Promise<void> => {
+    if (handle === '') return
+    const seq = historySeq.current + 1
+    historySeq.current = seq
+    historyHandle.current = handle
+    setHistoryFor(handle)
+    setHistoryBusy(true)
+    setHistoryNote('')
+    setHistoryView(null)
+    try {
+      const view = await adminJson(
+        '/api/psyche/qq/admin/session-history?handle=' + encodeURIComponent(handle) + '&limit=50',
+        'GET',
+      )
+      // 迟到的响应一律丢弃：期间切了对象、关了卡片、或者切了账号。
+      if (seq !== historySeq.current) return
+      setHistoryView(view)
+    } catch (cause: any) {
+      if (seq !== historySeq.current) return
+      // adminJson 只把 error 码当消息抛出来（errorMessageOf 先看 error），
+      // 这里补一句人话，否则页面上只会看到「history-unavailable」这种码。
+      const code = cause && cause.body && typeof cause.body.error === 'string' ? cause.body.error : ''
+      const detail = cause && cause.body && typeof cause.body.message === 'string' && cause.body.message !== ''
+        ? cause.body.message
+        : (cause && cause.message ? cause.message : String(cause))
+      setHistoryNote(code !== '' && detail !== code ? detail + '（' + code + '）' : detail)
+    } finally {
+      if (seq === historySeq.current) setHistoryBusy(false)
+    }
+  }
+
+  const workspaceSeq = React.useRef(0)
+  const openingSeq = React.useRef(0)
+  const historyHandle = React.useRef('')
+  const openingHandle = React.useRef('')
+
+  /** 重新读一次工作区快照（含对象清单与句柄）。只认最后一次响应，迟到的丢弃。 */
+  const refreshWorkspace = async (): Promise<void> => {
+    const seq = workspaceSeq.current + 1
+    workspaceSeq.current = seq
+    try {
+      await adminJson('/api/psyche/qq/admin/workspace', 'GET')
+        .then((body: any) => {
+          if (seq !== workspaceSeq.current) return
+          if (!body || body.ok !== true) throw new Error(errorMessageOf(body, '工作区快照不完整'))
+          const handles = new Set((Array.isArray(body.objects) ? body.objects : []).map((object: any) => object.handle))
+          if (historyHandle.current !== '' && !handles.has(historyHandle.current)) closeObjectHistory()
+          if (openingHandle.current !== '' && !handles.has(openingHandle.current)) {
+            openingSeq.current += 1
+            openingHandle.current = ''
+            setOpeningObject('')
+            setOpeningObjectError('')
+          }
+          setWorkspaceCard(body as QqWorkspaceCardView)
+          setWorkspaceError(null)
+          workspaceFetchedAt.current = Date.now()
+        })
+        .catch((cause: any) => {
+          if (seq !== workspaceSeq.current) return
+          setWorkspaceError(cause && cause.message ? cause.message : String(cause))
+        })
+    } catch (cause: any) {
+      if (seq === workspaceSeq.current) setWorkspaceError(cause && cause.message ? cause.message : String(cause))
+    }
+  }
+
+  const openObjectSession = async (handle: string): Promise<void> => {
+    if (handle === '') return
+    const seq = ++openingSeq.current
+    openingHandle.current = handle
+    setOpeningObject(handle)
+    setOpeningObjectError('')
+    try {
+      const view = await adminJson('/api/psyche/qq/admin/workspace', 'POST', { action: 'open', handle })
+      if (seq !== openingSeq.current) return
+      // v29.200：`open` 只回 `{ ok, created, sessionId }`，没有 objects。
+      // 以前这里直接 `setWorkspaceCard(view)`，卡片一替就把整张对象列表抹掉了。
+      // 现在合并进现有快照，并立刻重读一次拿到权威清单（撤权/切号后列表要跟着变）。
+      const partial = view as any
+      setWorkspaceCard((current: any) => (current === null ? partial : { ...current, ...partial }))
+      setOpsNote(view && view.created === true ? '已创建会话' : '已找到已有会话')
+      workspaceFetchedAt.current = 0
+      void refreshWorkspace()
+    } catch (cause: any) {
+      if (seq !== openingSeq.current) return
+      const message = cause && cause.message ? cause.message : String(cause)
+      setOpeningObjectError(message)
+      setOpsNote(`打开会话：${message}`)
+    } finally {
+      if (seq === openingSeq.current) {
+        openingHandle.current = ''
+        setOpeningObject('')
+      }
+    }
+  }
+
   const saveWorkspaceTitle = async (): Promise<void> => {
+    if (workspaceTitle === null) return
     setOpsBusy(true)
     try {
       const view = await adminJson('/api/psyche/qq/admin/workspace', 'POST', { title: workspaceTitle.trim() })
       setOpsNote('工作区显示名：已保存')
-      setWorkspaceCard(view as any)
+      setWorkspaceCard((current: any) => ({ ...current, ...view }))
+      setWorkspaceTitle(null)
+      void refreshWorkspace()
     } catch (cause: any) {
       setOpsNote(`工作区显示名：${cause && cause.message ? cause.message : String(cause)}`)
+    } finally {
+      setOpsBusy(false)
+    }
+  }
+
+  const saveWorkspaceDir = async (): Promise<void> => {
+    if (workspaceDir === null) return
+    setOpsBusy(true)
+    try {
+      const view = await adminJson('/api/psyche/qq/admin/workspace', 'POST', { action: 'dir', dir: workspaceDir.trim() })
+      setOpsNote('工作区目录：已保存，重启后生效')
+      setWorkspaceCard((current: any) => ({ ...current, ...view }))
+      setWorkspaceDir(null)
+      void refreshWorkspace()
+    } catch (cause: any) {
+      setOpsNote(`工作区目录：${cause && cause.message ? cause.message : String(cause)}`)
     } finally {
       setOpsBusy(false)
     }
@@ -831,10 +1400,11 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
       })
       applyModelView(view)
       modelLoadedAt.current = Date.now()
-      setModelNote('已保存为默认模型（下一次请求生效）。')
+      setModelNote('已保存。模型选择用于新建 QQ 会话。')
     } catch (cause: any) {
       const body = cause && cause.body ? cause.body : null
       if (body && body.error === 'apply-failed') {
+        if (typeof body.revision === 'number') setModelForm((form: any) => form === null ? form : { ...form, revision: body.revision })
         setModelNote(
           `已保存（修订 ${body.revision}），但应用失败：${body.message ?? '原因未知'}。再点一次「保存为默认模型」会重试应用。`,
         )
@@ -868,6 +1438,7 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
       void loadAccess()
       void loadSchedules()
       void loadLimits()
+      void loadQuota()
       void loadBlocked()
       void loadReplyStatus()
     }
@@ -938,11 +1509,11 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
   React.useEffect(() => {
     let alive = true
     setDiagLoading(true)
-    browser
-      .fetch(`/api/psyche/qq/diagnostics?${diagnosticParams()}`, { headers: { accept: 'application/json' } })
+    ownerHttpFetch(`/api/psyche/qq/diagnostics?${diagnosticParams()}`, { headers: { accept: 'application/json' } })
       .then(async (response: any) => {
         const body = await response.json().catch(() => null)
         if (!response.ok) throw new Error(errorMessageOf(body, `HTTP ${response.status}`))
+        if (!Array.isArray(body?.items)) throw new Error('宿主没有提供完整的诊断事件列表')
         return body as QqDiagnosticPageView
       })
       .then((body: QqDiagnosticPageView) => {
@@ -965,11 +1536,11 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
   const loadMoreDiagnostics = () => {
     if (!diag || diag.nextBefore === null || diagLoading) return
     setDiagLoading(true)
-    browser
-      .fetch(`/api/psyche/qq/diagnostics?${diagnosticParams(diag.nextBefore)}`, { headers: { accept: 'application/json' } })
+    ownerHttpFetch(`/api/psyche/qq/diagnostics?${diagnosticParams(diag.nextBefore)}`, { headers: { accept: 'application/json' } })
       .then(async (response: any) => {
         const body = await response.json().catch(() => null)
         if (!response.ok) throw new Error(errorMessageOf(body, `HTTP ${response.status}`))
+        if (!Array.isArray(body?.items)) throw new Error('宿主没有提供完整的诊断事件列表')
         return body as QqDiagnosticPageView
       })
       .then((body: QqDiagnosticPageView) => {
@@ -1050,35 +1621,41 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
 
   // 工作区卡：宿主读的是 workspace/follow 的 baseline（800ms 超时），比 /api/status 重，
   // 所以只在「运行管理」段读，并且 10 秒内不重复读——轮询戳变化不等于用户在看这张卡。
+  // v29.200：改走 refreshWorkspace()，打开会话/改目录后由它负责立刻重读，两处不再各写一套。
   React.useEffect(() => {
     if (qqSection !== 'ops') return undefined
     const now = Date.now()
     if (now - workspaceFetchedAt.current < 10000) return undefined
     workspaceFetchedAt.current = now
-    let alive = true
-    browser
-      .fetch('/api/psyche/qq/workspace', { headers: { accept: 'application/json' } })
-      .then(async (response: any) => {
-        const body = await response.json().catch(() => null)
-        if (!response.ok || !body || body.ok !== true) {
-          throw new Error(errorMessageOf(body, `HTTP ${response.status}`))
-        }
-        return body as QqWorkspaceCardView
-      })
-      .then((body: QqWorkspaceCardView) => {
-        if (!alive) return
-        setWorkspaceCard(body)
-        setWorkspaceError(null)
-      })
-      .catch((cause: any) => {
-        if (!alive) return
-        setWorkspaceCard(null)
-        setWorkspaceError(cause && cause.message ? cause.message : String(cause))
-      })
-    return () => {
-      alive = false
-    }
+    // 必须在管理接口上读：`/api/psyche/qq/workspace` 回的是宿主卡本体，没有 `objects`
+    // （对象清单只在 `qqWorkspaceSnapshot()` 里拼出来），走只读路由会永远显示「名单是空的」。
+    void refreshWorkspace()
+    return undefined
   }, [qqSection, props.stamp])
+
+  const protocol = data?.protocol
+  const accessState = protocol?.access
+  const accessPause = accessState?.state === 'read-failed' ? '授权记录读取失败，收发已暂停'
+    : accessState?.state === 'commit-failed' ? '授权变更写入失败，收发已暂停'
+    : accessState?.state === 'pending' ? `${accessState.pending} 个对象待确认，相关收发已暂停` : ''
+  const profileLabels = { 'snowluma-compat': 'SnowLuma 兼容', onebot11: 'OneBot 11', napcat: 'NapCat', waylay: 'Waylay' }
+  const configured = data?.configuredProvider
+  const configuredLabel = configured === 'invalid' ? '配置无效'
+    : configured === 'snowluma' ? profileLabels['snowluma-compat'] : configured ? profileLabels[configured] : null
+  const legacyProvider = protocol ? protocol.profile === 'snowluma-compat' : !configured || configured === 'snowluma'
+  const channel = data?.channel
+  const channelUnavailable = channel?.available === false
+  const channelStates: Record<string, string> = {
+    missing: '未注册', discovered: '待授权', activating: '启动中', blocked: '已停用',
+    stopping: '正在停止', quarantined: '已隔离', incompatible: '版本不兼容',
+  }
+  const channelState = channel?.available ? '已授权' : channelStates[channel?.status ?? ''] ?? '暂不可用'
+  const channelHelp = channel?.source === 'plugin' && channel.status === 'missing'
+    ? '未检测到独立 QQ 插件，请先在宿主中安装并启用。'
+    : '请在设置中检查 QQ 组件的授权和运行状态。'
+  const connectionGuide = legacyProvider
+    ? '打开 SnowLuma 并登录 QQ，确认配置的 OneBot WS 正在监听。'
+    : '启动所选接入端，在插件设置中填写 OneBot WS 地址、令牌和预期登录 QQ 号。'
 
   const guideCard = qqCard(
     '启动指南',
@@ -1087,17 +1664,12 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
       'div',
       { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
       h(
-        'div',
-        { style: { fontSize: 12, color: MUTED } },
-        'QQ 通道按下面顺序启动；SnowLuma 晚于桥接启动时，桥接可能已耗尽重连并熔断，需要手动重连。',
-      ),
-      h(
         'ol',
         { style: { margin: '2px 0 0 18px', padding: 0, fontSize: 12, lineHeight: 1.8, color: MUTED } },
-        h('li', { key: 'snowluma' }, '先打开 SnowLuma 并登录 QQ；确认 OneBot WS 在 127.0.0.1:3001 监听。'),
-        h('li', { key: 'reconnect' }, '在本页「桥接与运行」卡里点「连接」或「重连」；仍失败则重启 DSH。'),
-        h('li', { key: 'allow' }, `把要聊天的 QQ 加入宿主 qq.allowFrom.extra；当前额外授权 ${data?.allowFrom.extraCount ?? 0} 人，owner 已授权。`),
-        h('li', { key: 'chat' }, '用该 QQ 私聊；群聊还需要 qq.contacts 配置。'),
+        h('li', { key: 'persona' }, '在概览确认人格已锁定。'),
+        h('li', { key: 'provider' }, connectionGuide),
+        h('li', { key: 'reconnect' }, '在「桥接与运行」中连接并核对账号状态。'),
+        h('li', { key: 'allow' }, '在「联系人策略」授权聊天对象。'),
       ),
       data?.connection === 'disconnected'
         ? h(
@@ -1108,15 +1680,15 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
                   data.reconnect?.lastAttemptAt
                     ? `，上次 ${new Date(data.reconnect.lastAttemptAt).toLocaleTimeString('zh-CN')}`
                     : ''
-                }）。一直连不上通常说明 SnowLuma 的 OneBot WS 没在监听——去 SnowLuma 里开启服务即可，插件会自己连上，不用点重连。`
-              : '当前桥接未连接，且还没有重试记录：先确认 SnowLuma 已启动、OneBot WS 在 127.0.0.1:3001 监听。',
+                }）。`
+              : '当前桥接未连接。请检查 OneBot 服务和接入诊断。',
           )
         : null,
     )
       : h(
           'div',
           { style: { fontSize: 12, color: MUTED, lineHeight: 1.7 } },
-          'QQ 通道按下面顺序启动。SnowLuma 晚于桥接启动时，桥接可能已耗尽重连并熔断，需要手动重连；展开看四步。',
+          '查看账号准备、连接和授权步骤。',
         ),
     h(
       'button',
@@ -1151,8 +1723,8 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
     data?.connection === 'connected'
       ? `最近心跳 ${fmtTime(data?.activity.lastHeartbeatAt)}；最近收到消息 ${fmtTime(data?.activity.lastMessageAt)}`
       : reconnectAttempts > 0
-        ? `插件正在自动重试（第 ${reconnectAttempts} 次，${reconnectMode === 'slow' ? '每 5 分钟一次' : '指数退避'}）；SnowLuma 的 OneBot WS 起来后会自动连上。`
-        : '还没有重试记录：先确认 SnowLuma 已启动、OneBot WS 在监听，再到「桥接与运行」卡里点重连。'
+        ? `插件正在自动重试（第 ${reconnectAttempts} 次，${reconnectMode === 'slow' ? '每 5 分钟一次' : '指数退避'}）。`
+        : '确认 OneBot 服务在监听后，可在「桥接与运行」重连。'
   const connectionTone = data?.connection === 'connected' ? OK : SET_AMBER
 
   const flowNode = (label: string, state: string, tone: string): any =>
@@ -1184,7 +1756,8 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
     h(
       'div',
       { className: 'lb-qq-band-flow' },
-      flowNode('SnowLuma', data?.connection === 'connected' ? '运行中' : '待确认', data?.connection === 'connected' ? OK : MUTED),
+      flowNode(legacyProvider ? 'SnowLuma' : protocol ? profileLabels[protocol.profile] : configuredLabel ?? '接入端',
+        data?.connection === 'connected' ? '已连接' : '待确认', data?.connection === 'connected' ? OK : MUTED),
       flowLink(data?.connection === 'connected'),
       flowNode('OneBot WS', data?.connection === 'connected' ? '已连接' : '未连接', data?.connection === 'connected' ? OK : MUTED),
       flowLink(data?.connection === 'connected'),
@@ -1196,40 +1769,107 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
     reconnectAttempts === 0
       ? '暂无重试'
       : `第 ${reconnectAttempts} 次 · ${reconnectMode === 'slow' ? '慢速（5 分钟）' : '指数退避'}`
+  const verificationLabels = { legacy: '兼容模式', waiting: '待核验', checking: '核验中', verified: '已核验', failed: '核验失败' }
+  const receiptLabels = {
+    'echo-required': '须匹配请求标识',
+    'legacy-single': '单连接，仅唯一待发可兼容',
+    'legacy-isolated': '每次独立连接，兼容无标识回执',
+  }
+  const protocolFailures: Record<string, string> = {
+    'endpoint-invalid': '请检查地址、令牌与预期 QQ 号',
+    'login-timeout': '登录查询超时',
+    'login-request-failed': '登录查询发送失败',
+    'login-account-mismatch': '实际账号与预期不符',
+    'account-offline': '接入端报告账号离线',
+    'status-unavailable': '无法核验在线状态',
+    'source-identity-unavailable': '接入端缺少稳定消息标识能力',
+  }
+  const capabilityGroups: Array<{ title: string; items: Record<string, string> }> = [
+    { title: '登录与健康', items: { loginQuery: '登录查询', accountBinding: '账号绑定', onlineStatus: '在线读回',
+      receiveHealth: '接收健康', rpcHealth: 'RPC 响应' } },
+    { title: '私聊和群聊', items: { text: '文本发送', privateSend: '私聊发送', groupSend: '群消息发送',
+      privateIntake: '私聊接收', groupIntake: '群采集', temporaryPrivateIntake: '群临时私聊' } },
+    { title: '消息内容', items: { image: '图片发送', voice: '语音发送', emoji: '表情发送', file: '文件发送',
+      mention: '结构化 @ 发送', replyQuote: '发送回复引用', inboundQuote: '读取入站引用', inboundImage: '图片接收',
+      inboundVoice: '语音接收', inboundEmoji: '表情接收', inboundFile: '文件接收', inboundMention: '识别入站 @' } },
+    { title: '联系人与历史', items: { friendList: '好友列表', groupList: '群列表', groupMembers: '群成员', sessionHistory: '会话历史' } },
+    { title: '发送与回执', items: { proactive: '主动发送', correlatedReceipt: '请求回执关联', nativeReceipt: '平台消息标识' } },
+    { title: '连接管理', items: { reconnect: '自动重连', providerSwitch: '切换接入端', singleAccount: '单账号隔离', multiAccount: '同实例多账号' } },
+  ]
+  const capabilityReasons: Record<string, string> = { unsupported: '不支持', 'identity-unverified': '账号待核验',
+    'connection-offline': '账号离线', disabled: '未开启', 'group-account-migration': '等待群账号迁移', 'backend-unverified': '待运行观察',
+    'voice-denied': '接入端当前不支持发送语音',
+    'policy-blocked': '按策略拒绝', 'metadata-only': '仅识别类型', 'host-unavailable': '宿主服务未接入',
+    'health-unavailable': '接收链路异常', 'access-paused': '授权待恢复' }
+  const capabilityTable = () => {
+    const capabilities = protocol?.capabilities
+    if (!capabilities) return null
+    return h('details', { className: 'lb-qq-capabilities' }, h('summary', null, '接入能力'),
+      h('p', { className: 'lb-help' }, protocol.scope?.account
+        ? `账号 ${protocol.scope.account} · 当前连接的运行观察 · 独立验收待完成`
+        : '当前连接的运行观察 · 独立验收待完成'),
+      h('div', { className: 'lb-qq-capability-grid' }, capabilityGroups.map(({ title, items }) => {
+        const entries = Object.entries(items).filter(([id]) => id in capabilities)
+        return entries.length === 0 ? null : h('section', { key: title, className: 'lb-qq-capability-group' },
+          h('h4', null, title), ...entries.map(([id, label]) => {
+            const capability = capabilities[id as keyof typeof capabilities]!
+            const state = capability.reason ? capabilityReasons[capability.reason] ?? '状态未知'
+              : capability.observed ? '已观察' : '可用'
+            const declared = capability.declared === 'supported' ? '声明支持'
+              : capability.declared === 'unsupported' ? '声明不支持' : '声明待核验'
+            const verified = capability.verification === 'verified' ? '独立验证通过'
+              : capability.verification === 'failed' ? '独立验证失败' : ''
+            const intake = capability.observation?.intake
+            const received = intake === 'private-session' ? '私聊会话' : intake === 'private-capture' ? '私聊采集'
+              : intake === 'group-capture' ? '群采集' : ''
+            const at = capability.observation?.at
+            return row(label, h('span', { title: at ? `${declared} · 最近观察 ${fmtTime(at)}` : declared },
+              [state, received, verified].filter(Boolean).join(' · ')))
+          }))
+      })),
+    )
+  }
   const bridgeCard = qqCard(
     '桥接与运行',
     h(
       'div',
       null,
+      channel ? row('通道来源', [
+        channel.source === 'plugin' ? '独立 QQ 插件' : '内置 QQ 接入', channel.version, channelState,
+      ].filter(Boolean).join(' · ')) : null,
+      configuredLabel ? row('已配置接入端', configuredLabel) : null,
+      protocol ? row(data?.providerSwitch?.phase === 'verifying' ? '正在核验的接入端' : '当前连接使用', profileLabels[protocol.profile]) : null,
+      protocol?.backend?.version ? row('接入端版本', protocol.backend.version) : null,
+      protocol && protocol.profile !== 'snowluma-compat' ? row('账号核验', verificationLabels[protocol.accountVerification]) : null,
+      protocol?.failure ? row('接入诊断', protocolFailures[protocol.failure] ?? '接入能力待核验') : null,
       row('连接', h('span', { style: { color: connectionTone } }, connectionLabel)),
+      accessPause ? row('授权状态', accessPause + '。请在联系人策略中重新校验。') : null,
       row('重连', reconnectText),
       row('最近心跳', fmtTime(data?.activity.lastHeartbeatAt)),
       row('最近收到消息', fmtTime(data?.activity.lastMessageAt)),
       row('最近成功发送', fmtTime(data?.activity.lastSentAt)),
-      h(
-        'div',
-        { style: { display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' } },
-        ...[
-          ['连接', 'connect'],
-          ['断开', 'disconnect'],
-          ['重连', 'reconnect'],
-          ['测试', 'test'],
-        ].map(([label, action]) =>
-          h(
-            'button',
-            {
-              type: 'button',
-              key: action,
-              disabled: opsBusy,
-              onClick: () => void runOps(`桥接 ${label}`, '/api/psyche/qq/admin/bridge', { action }),
-              style: { fontSize: 12, padding: '6px 10px', cursor: opsBusy ? 'default' : 'pointer' },
-            },
-            label,
-          ),
-        ),
+      protocol?.receiptMode ? row('发送回执', [
+        receiptLabels[protocol.receiptMode] ?? '待核对',
+        typeof protocol.pendingSends === 'number' ? `等待 ${protocol.pendingSends} 笔` : '',
+      ].filter(Boolean).join(' · ')) : null,
+      capabilityTable(),
+    ),
+    pill(channelUnavailable ? '暂不可用' : opsBusy ? '执行中' : '可操作', opsBusy || channelUnavailable ? MUTED : OK),
+    h('div', { className: 'lb-qq-actions' },
+      ...[
+        ['连接', 'connect'],
+        ['断开', 'disconnect'],
+        ['重连', 'reconnect'],
+        ['测试', 'test'],
+      ].map(([label, action]) =>
+        h('button', {
+          type: 'button',
+          key: action,
+          disabled: opsBusy || channelUnavailable,
+          onClick: () => void runOps(`桥接 ${label}`, '/api/psyche/qq/admin/bridge', { action }),
+        }, label),
       ),
     ),
-    pill(opsBusy ? '执行中' : '可操作', opsBusy ? MUTED : OK),
   )
 
   const snowlumaCard = qqCard(
@@ -1243,14 +1883,14 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
       row('WebUI', snowlumaView?.info?.webuiUrl ?? '—'),
       h(
         'div',
-        { style: { display: 'flex', gap: 6, marginTop: 10 } },
+        { className: 'lb-qq-actions', style: { marginTop: 8 } },
         h(
           'input',
           {
             value: snowlumaDirInput,
             placeholder: 'SnowLuma 安装目录',
+            'aria-label': 'SnowLuma 安装目录',
             onChange: (event: any) => setSnowlumaDirInput(event.target.value),
-            style: { flex: 1, fontSize: 12, padding: '6px 8px' },
           },
         ),
         h(
@@ -1259,21 +1899,34 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
             type: 'button',
             disabled: opsBusy,
             onClick: () => void runOps('保存目录', '/api/psyche/qq/admin/snowluma', { action: 'dir', dir: snowlumaDirInput }),
-            style: { fontSize: 12, padding: '6px 10px', cursor: opsBusy ? 'default' : 'pointer' },
           },
           '保存目录',
         ),
+        h(
+          'button',
+          {
+            type: 'button',
+            id: 'lb-snowluma-pick',
+            disabled: opsBusy || pickingDir,
+            title: '打开 Windows 原生文件夹选择器；选中的目录只会填进上面的输入框，点「保存目录」才生效',
+            onClick: () => void pickSnowlumaDir(),
+          },
+          pickingDir ? '选择中…' : '选择目录…',
+        ),
       ),
+      pickDirNote === null ? null : h('p', { id: 'lb-snowluma-pick-note', className: 'lb-help' }, pickDirNote),
+      opsNote === '' ? null : h('p', { className: 'lb-help' }, opsNote),
+    ),
+    pill(snowlumaView?.info?.valid === true ? '已就绪' : '需要配置', snowlumaView?.info?.valid === true ? OK : MUTED),
       h(
         'div',
-        { style: { display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' } },
+        { className: 'lb-qq-actions' },
         h(
           'button',
           {
             type: 'button',
             disabled: opsBusy,
             onClick: () => void runOps('启动 SnowLuma', '/api/psyche/qq/admin/snowluma', { action: 'start' }),
-            style: { fontSize: 12, padding: '6px 10px', cursor: opsBusy ? 'default' : 'pointer' },
           },
           '启动',
         ),
@@ -1283,11 +1936,10 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
             type: 'button',
             disabled: opsBusy,
             onClick: () => {
-              if (window.confirm('重启灵伴自己启动的 SnowLuma？外部实例不会被操作。')) {
+              if (window.confirm('重启心灵自己启动的 SnowLuma？外部实例不会被操作。')) {
                 void runOps('重启 SnowLuma', '/api/psyche/qq/admin/snowluma', { action: 'restart', confirm: true })
               }
             },
-            style: { fontSize: 12, padding: '6px 10px', cursor: opsBusy ? 'default' : 'pointer' },
           },
           '重启',
         ),
@@ -1297,11 +1949,10 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
             type: 'button',
             disabled: opsBusy,
             onClick: () => {
-              if (window.confirm('停止灵伴自己启动的 SnowLuma？外部实例不会被操作。')) {
+              if (window.confirm('停止心灵自己启动的 SnowLuma？外部实例不会被操作。')) {
                 void runOps('停止 SnowLuma', '/api/psyche/qq/admin/snowluma', { action: 'stop', confirm: true })
               }
             },
-            style: { fontSize: 12, padding: '6px 10px', cursor: opsBusy ? 'default' : 'pointer' },
           },
           '停止',
         ),
@@ -1311,16 +1962,22 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
             type: 'button',
             disabled: opsBusy,
             onClick: () => void runOps('打开 WebUI', '/api/psyche/qq/admin/snowluma', { action: 'webui' }),
-            style: { fontSize: 12, padding: '6px 10px', cursor: opsBusy ? 'default' : 'pointer' },
           },
           '打开 WebUI',
         ),
       ),
-      opsNote === '' ? null : h('p', { className: 'lb-help' }, opsNote),
-    ),
-    pill(snowlumaView?.info?.valid === true ? '已就绪' : '需要配置', snowlumaView?.info?.valid === true ? OK : MUTED),
   )
 
+  // v29.202：这张卡原来只读宿主配置（`data.allowFrom`），而「聊天对象」卡与「联系人策略」
+  // 读的是覆盖层，于是同一页会显示两个 Owner（宿主 695****98 / 覆盖层 332****44）。
+  // 现在优先用工作区快照里的**有效名单摘要**，拿不到才退回宿主配置。
+  const accessSummary: any = (workspaceCard as any)?.access ?? data?.allowFrom ?? {}
+  const accessSourceLabel: string =
+    (workspaceCard as any)?.access?.source === 'overlay'
+      ? '覆盖层（qq-overrides.json）'
+      : (workspaceCard as any)?.access?.source === 'host'
+        ? '宿主配置（qq.allowFrom）'
+        : '读取中'
   const accountCard = qqCard(
     '账号与授权',
     h(
@@ -1331,16 +1988,17 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
       row(
         // 第 45 轮评委：首屏要能直接看出「哪些私聊允许回复」，不能只给人数。
         '私聊准入',
-        data?.allowFrom.ownerConfigured === true
-          ? `仅名单内：主人 + 额外 ${data?.allowFrom.extraCount ?? 0} 人`
+        accessSummary.ownerConfigured === true
+          ? `仅名单内：主人 + 额外 ${accessSummary.extraCount ?? 0} 人`
           : '未配置主人，私聊一律不回复',
       ),
-      row('Owner（脱敏）', data?.allowFrom.ownerMasked ?? (data?.allowFrom.ownerConfigured ? '已配置' : '—')),
-      row('额外授权', `${data?.allowFrom.extraCount ?? 0} 人`),
-      row('群白名单', `${data?.allowFrom.groupsCount ?? 0} 个`),
+      row('Owner（脱敏）', accessSummary.ownerMasked ?? (accessSummary.ownerConfigured ? '已配置' : '—')),
+      row('额外授权', `${accessSummary.extraCount ?? 0} 人`),
+      row('群白名单', `${accessSummary.groupsCount ?? 0} 个`),
+      row('名单来源', accessSourceLabel),
       row(
         '群回复',
-        (data?.allowFrom.groupsCount ?? 0) === 0 ? '没有群配置（缺样本）' : '按已授权群生效',
+        (accessSummary.groupsCount ?? 0) === 0 ? '没有群配置（缺样本）' : '按已授权群生效',
       ),
     ),
     pill('只读', MUTED),
@@ -1391,6 +2049,7 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
               {
                 type: 'button',
                 id: `lb-stat-${key}`,
+                'aria-label': `${label} ${value}，查看诊断事件`,
                 title: `查看诊断事件里方向=${DIRECTION_LABEL[result.direction] ?? result.direction} · 对象=${TARGET_LABEL[result.target] ?? result.target} · 结果=${QQ_DIAG_RESULT_LABEL[result.result] ?? result.result} 的记录（会清掉其它筛选；该计数与事件条数口径不同）`,
                 onClick: () => statOpen(result),
                 style: {
@@ -1398,10 +2057,7 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
                   border: 'none',
                   padding: 0,
                   cursor: 'pointer',
-                  color: SET_TITLE,
-                  fontSize: 'inherit',
                   textDecoration: 'underline dotted',
-                  fontFamily: 'inherit',
                 },
                 className: 'lb-qq-stat-value',
               },
@@ -1409,10 +2065,9 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
             ),
       ),
     ),
-    h(
-      'div',
-      { id: 'lb-stat-hint', style: { gridColumn: '1 / -1', fontSize: 11, color: FAINT, paddingTop: 6 } },
-      '已投递 / 发送失败 / 未授权私聊 可点：跳到诊断事件，并把「方向 / 对象 / 结果」预设成与该计数同源的那一组（同时清掉无关的分类、对象与时间筛选）。概览计数是桥接进程内累计，事件列表是最近 200 条事件，两者口径不同，数字不必相等；「发送失败」的计数还包含发送超时（事件结果记为「结果未知」），所以点过去可能比计数少。',
+    h('details', { id: 'lb-stat-hint', className: 'lb-qq-stat-help' },
+      h('summary', null, '统计口径'),
+      h('p', null, '点击数字可筛选对应的诊断事件。计数自本进程启动以来累计，诊断仅保留最近 200 条，两者口径不同。发送失败计数也包含超时，事件会记为「结果未知」。'),
     ),
   )
 
@@ -1445,11 +2100,6 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
               h('span', { className: 'lb-qq-log-msg' }, item.message),
             ),
           ),
-          h(
-            'div',
-            { style: { fontSize: 11, color: FAINT, paddingTop: 8 } },
-            '只显示最近 4 条；完整日志与诊断事件在「高级诊断」里，清空当前视图只影响本地显示。',
-          ),
         ),
     h(
       'button',
@@ -1458,7 +2108,6 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
         'data-dsh-part': 'qq-log-more',
         onClick: () => {
           setQqSection('logs')
-          setShowAdvanced(true)
         },
         style: { fontSize: 11, padding: '3px 8px' },
       },
@@ -1468,7 +2117,7 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
 
   const qqNav = h(
     'div',
-    { className: 'lb-qq-tabs', role: 'tablist', 'aria-label': 'QQ 只读视图', style: { gridColumn: '1 / -1' } },
+    { className: 'lb-qq-tabs', role: 'tablist', 'aria-label': 'QQ 管理台', style: { gridColumn: '1 / -1' } },
     [
       ['ops', '运行管理'],
       ['contacts', '联系人策略'],
@@ -1487,7 +2136,6 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
           'aria-selected': qqSection === id,
           onClick: () => {
             setQqSection(id as any)
-            if (id === 'events' || id === 'logs') setShowAdvanced(true)
             if (id === 'ops') setShowAdvanced(false)
           },
         },
@@ -1500,18 +2148,9 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
   // 上面的只读行保留——它显示桥接此刻真正在用的快照；下面的表单才是待保存值。
   // 群白名单（QQ-UI-2d）：可以增删，但「能加名单」不等于「群聊会回复」——
   // P4-B 的群回复总开关仍关闭，页面上分开写清楚，避免用户以为配了名单就通了。
-  const accessFieldStyle = {
-    width: '100%',
-    boxSizing: 'border-box',
-    background: 'rgba(255,255,255,0.04)',
-    border: '1px solid ' + LINE,
-    borderRadius: 8,
-    color: 'inherit',
-    font: 'inherit',
-    padding: '6px 8px',
-  } as any
-  // 多行名单/黑名单复用同一套字段样式，额外允许纵向缩放。
+  const accessFieldStyle = { width: '100%' }
   const accessTextareaStyle = { ...accessFieldStyle, resize: 'vertical', lineHeight: 1.5 } as any
+  // 多行名单/黑名单复用同一套字段样式，额外允许纵向缩放。
   const accessLineCount = splitAccessList(accessForm?.extra ?? '').length
   const accessGroupCount = splitAccessList(accessForm?.groups ?? '').length
   const contactsCard = card(
@@ -1519,88 +2158,62 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
     h(
       'div',
       null,
-      focusObjectKey === ''
-        ? null
-        : h(
-            'div',
-            { id: 'lb-diag-focus-hint', style: { marginBottom: 10, fontSize: 12, color: MUTED, borderLeft: `2px solid ${LINE}`, paddingLeft: 8 } },
-            `已从诊断事件定位到对象键 ${focusObjectKey}。下面的「聊天对象」表会选中同一行，对象面板在表下方展开。`,
-          ),
-      row('私聊 · Owner', data?.allowFrom.ownerMasked ?? (data?.allowFrom.ownerConfigured ? '已配置' : '—')),
-      ...(data?.allowFrom.extraMasked ?? []).map((masked: string, index: number) =>
-        row(`私聊 · 白名单 ${index + 1}`, masked),
-      ),
-      ...(data?.allowFrom.groupsMasked ?? []).map((masked: string, index: number) =>
-        row(`群 · 白名单 ${index + 1}`, masked),
-      ),
-      (data?.allowFrom.extraCount ?? 0) === 0 && (data?.allowFrom.groupsCount ?? 0) === 0
-        ? row('白名单', '—')
-        : null,
       row('名单来源', accessForm === null ? '—' : accessForm.hasOverride ? '本机覆盖' : '宿主配置'),
-      row('联系人策略抑制', String(data?.counts.contactSuppressed ?? 0)),
+      h('details', { className: 'lb-qq-details' },
+        h('summary', null, '查看当前权限快照'),
+        row('私聊 · Owner', data?.allowFrom.ownerMasked ?? (data?.allowFrom.ownerConfigured ? '已配置' : '—')),
+        ...(data?.allowFrom.extraMasked ?? []).map((masked: string, index: number) =>
+          row(`私聊 · 白名单 ${index + 1}`, masked),
+        ),
+        ...(data?.allowFrom.groupsMasked ?? []).map((masked: string, index: number) =>
+          row(`群 · 白名单 ${index + 1}`, masked),
+        ),
+        (data?.allowFrom.extraCount ?? 0) === 0 && (data?.allowFrom.groupsCount ?? 0) === 0
+          ? row('白名单', '—')
+          : null,
+        row('联系人策略抑制', String(data?.counts.contactSuppressed ?? 0)),
+      ),
       h(
         'div',
-        { style: { marginTop: 12, display: 'grid', gap: 8 } },
-        h(
-          'label',
-          { style: { display: 'grid', gap: 4, fontSize: 12 } },
-          'Owner（QQ 号；留空 = 不设 Owner）',
-          h('input', {
+        { className: 'lb-qq-form', style: { marginTop: 12 } },
+        h('div', { className: 'lb-qq-fields' },
+          qqField('Owner QQ 号', h('input', {
             type: 'text',
+            id: 'lb-access-owner',
             value: accessForm?.owner ?? '',
             placeholder: data?.allowFrom.ownerConfigured ? '留空表示清空 Owner' : '例如 10001',
-            style: accessFieldStyle,
             disabled: accessBusy || accessForm === null,
-            onChange: (event: any) => {
-              const value = String(event?.target?.value ?? '')
-              setAccessForm((form: any) => (form === null ? form : { ...form, owner: value }))
-            },
-          }),
-        ),
-        h(
-          'label',
-          { style: { display: 'grid', gap: 4, fontSize: 12 } },
-          `私聊白名单（QQ 号，逗号或换行分隔，当前 ${accessLineCount} 个）`,
-          h('textarea', {
+            onChange: (event: any) => editAccess('owner', String(event?.target?.value ?? '')),
+          })),
+          qqField(`私聊白名单（${accessLineCount} 个）`, h('textarea', {
+            id: 'lb-access-extra',
             value: accessForm?.extra ?? '',
-            rows: 4,
+            rows: 3,
             placeholder: '10002, 10003',
-            style: accessFieldStyle,
             disabled: accessBusy || accessForm === null,
-            onChange: (event: any) => {
-              const value = String(event?.target?.value ?? '')
-              setAccessForm((form: any) => (form === null ? form : { ...form, extra: value }))
-            },
-          }),
-        ),
-        h(
-          'label',
-          { style: { display: 'grid', gap: 4, fontSize: 12 } },
-          `群白名单（群号，逗号或换行分隔，当前 ${accessGroupCount} 个）`,
-          h('textarea', {
+            onChange: (event: any) => editAccess('extra', String(event?.target?.value ?? '')),
+          })),
+          qqField(`群白名单（${accessGroupCount} 个）`, h('textarea', {
+            id: 'lb-access-groups',
             value: accessForm?.groups ?? '',
             rows: 3,
             placeholder: '70001, 70002',
-            style: accessFieldStyle,
             disabled: accessBusy || accessForm === null,
-            onChange: (event: any) => {
-              const value = String(event?.target?.value ?? '')
-              setAccessForm((form: any) => (form === null ? form : { ...form, groups: value }))
-            },
-          }),
+            onChange: (event: any) => editAccess('groups', String(event?.target?.value ?? '')),
+          })),
         ),
         // 用户 m16579 第 3 条：这一页不再提供黑名单；规则用一句话写清，避免人去别处找开关。
         h(
           'p',
           { className: 'lb-help' },
-          '把号码从白名单里移出就等于拉黑它：本页不提供单独的黑名单。此前保存的历史记忆不会被删除，只是不再按名单放行。',
+          '白名单号码用逗号或换行分隔。Owner 留空表示清除设置。把号码从白名单里移出会撤销该对象的白名单访问，历史记忆仍保留。',
         ),
         h(
           'div',
-          { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+          { className: 'lb-qq-actions' },
           h(
             'button',
-            { type: 'button', disabled: accessBusy || accessForm === null, onClick: () => { void saveAccess() } },
+            { type: 'button', className: 'lb-button-primary', disabled: accessBusy || accessForm === null, onClick: () => { void saveAccess() } },
             accessBusy ? '正在保存…' : '保存名单',
           ),
           h(
@@ -1616,10 +2229,18 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
           h(
             'button',
             { type: 'button', disabled: accessBusy, onClick: () => { void loadAccess(true) } },
-            '重新读取',
+            accessDirty ? '放弃修改并重新读取' : '重新读取',
           ),
         ),
+        accessPause ? h('p', { className: 'lb-help', role: 'status' }, accessPause + '。请重新校验已保存的名单。') : null,
         accessNote === '' ? null : h('p', { className: 'lb-help', style: { color: '#e6c07a' } }, accessNote),
+        accessDirty
+          ? h(
+              'p',
+              { className: 'lb-help', id: 'lb-access-dirty', style: { color: '#e6c07a' } },
+              '名单有未保存的修改：现在点「保存名单」才会写进覆盖层；自动刷新不会覆盖你的输入。',
+            )
+          : null,
         h(
           'p',
           { className: 'lb-help' },
@@ -2235,22 +2856,21 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
       h(
         'p',
         { className: 'lb-help' },
-        '时段表单只在对象面板里出现一份：点上表某一行的「编辑」，或在下面直接打开当前对象。',
+        '可从聊天对象列表进入编辑，也可输入号码直接打开。',
       ),
       // 新增入口：允许直接对一个还没进表里的对象配时段（用户 m17011 报「不可新增」）。
       h(
         'div',
-        { style: { display: 'flex', gap: 8, alignItems: 'flex-end', flexWrap: 'wrap', marginBottom: 8 } },
+        { className: 'lb-qq-schedule-picker' },
         h(
           'label',
-          { style: { display: 'grid', gap: 4, fontSize: 12, flex: '1 1 220px' } },
-          '按对象新增 / 编辑（QQ 号或群号，也可写 private:… / group:…）',
+          { className: 'lb-qq-field' },
+          '对象号码',
           h('input', {
             type: 'text',
             id: 'lb-sched-pick',
             value: schedulePick,
             placeholder: '例如 10001，或 group:70001',
-            style: accessFieldStyle,
             onChange: (event: any) => setSchedulePick(String(event?.target?.value ?? '')),
             onKeyDown: (event: any) => {
               if (String(event?.key ?? '') !== 'Enter') return
@@ -2267,26 +2887,26 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
             disabled: schedulePick.trim() === '',
             onClick: () => openPickedSchedule(),
           },
-          '打开这个对象的时段',
+          '按号码打开时段',
         ),
-      ),
-      h(
-        'button',
-        {
-          type: 'button',
-          id: 'lb-sched-open-drawer',
-          disabled: objectRows.length === 0,
-          onClick: () => {
-            const key = scheduleTarget !== '' ? scheduleTarget : objectRows[0]?.key ?? ''
-            if (key === '') return
-            setScheduleTarget(key)
-            const item = scheduleItems.find((entry: any) => String(entry.key) === key) ?? null
-            applyRuleToForm(item?.rule ?? null)
-            setObjectDrawer(key)
-            setObjectMissing('')
+        h(
+          'button',
+          {
+            type: 'button',
+            id: 'lb-sched-open-drawer',
+            disabled: objectRows.length === 0,
+            onClick: () => {
+              const key = scheduleTarget !== '' ? scheduleTarget : objectRows[0]?.key ?? ''
+              if (key === '') return
+              setScheduleTarget(key)
+              const item = scheduleItems.find((entry: any) => String(entry.key) === key) ?? null
+              applyRuleToForm(item?.rule ?? null)
+              setObjectDrawer(key)
+              setObjectMissing('')
+            },
           },
-        },
-        '编辑当前对象时段',
+          '编辑当前对象时段',
+        ),
       ),
     ),
   )
@@ -2295,6 +2915,8 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
     h(
       'div',
       { id: 'lb-object-table', style: { display: 'grid', gap: 4 } },
+      focusObjectKey === '' ? null : h('p', { id: 'lb-diag-focus-hint', className: 'lb-help' },
+        `已从诊断事件定位到 ${focusObjectKey}。「聊天对象」下方的对象面板显示当前规则。`),
       h(
         'div',
         { className: 'lb-obj-head' },
@@ -2306,7 +2928,15 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
         h('span', null, '操作'),
       ),
       objectRows.length === 0
-        ? h('div', { style: { color: MUTED, fontSize: 12 } }, '还没有可管理的对象。')
+        ? h(
+          'div',
+          { id: 'lb-object-empty', style: { color: MUTED, fontSize: 12 } },
+          // 第 219 轮：空态必须分清两种原因——名单还没读回来（不是"没有对象"），
+          // 和名单读回来了、确实一个对象都没有。别用一句「还没有可管理的对象」糊过去。
+          replyStatus === null && scheduleItems.length === 0 && limitView === null
+            ? '名单与时段都还没读回；切走再回到本页会重新读取。'
+            : '还没有可管理的对象（名单与时段都已读回，均为空）。',
+        )
         : null,
       ...objectRows.map((item: any, index: number) => {
         const sched = scheduleItems.find((entry: any) => String(entry.key) === item.key)
@@ -2324,10 +2954,9 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
             'data-selected': objectDrawer === item.key ? 'true' : 'false',
           },
           [
-            h('span', { title: item.key }, `${item.kind === 'private' ? '私聊' : '群聊'} ${item.ref}`),
+            h('span', { title: item.key, className: 'lb-obj-name' }, `${item.kind === 'private' ? '私聊' : '群聊'} ${item.ref}`),
             h('span', { style: { color: authorized ? OK : MUTED } }, h('span', { className: 'lb-obj-cell-label' }, '名单'), authorized ? '白名单' : '不在名单'),
             h('span', null, h('span', { className: 'lb-obj-cell-label' }, '回复时段'), objectRuleText(sched?.rule)),
-            // 小时上限在 QQ-UI-4 才接后端：这里如实标「未接入」，不显示一个假的数字。
             h('span', { style: { color: MUTED } }, h('span', { className: 'lb-obj-cell-label' }, '小时额度'), objectLimitText(item)),
             // 采集权限只在群行有意义；私聊显示不适用的原因，群缺读回时显示「未核验」。
             h(
@@ -2420,9 +3049,8 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
                   row('小时额度', objectLimitText(drawerRow)),
                   h(
                     'div',
-                    { style: { display: 'flex', gap: 8, alignItems: 'center', marginTop: 4 } },
-                    h('span', { className: 'lb-help' }, '改这个对象的小时上限：'),
-                    h('input', {
+                    { className: 'lb-qq-actions lb-qq-field-actions', style: { marginTop: 4 } },
+                    qqField('每小时上限', h('input', {
                       id: 'lb-object-limit-input',
                       type: 'number',
                       min: 1,
@@ -2430,8 +3058,7 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
                       value: limitDraft,
                       disabled: drawerRow.kind !== 'private' || limitView === null || limitBusy,
                       onChange: (event: any) => setLimitDraft(String(event.target.value ?? '')),
-                      style: { width: 90 },
-                    }),
+                    })),
                     h(
                       'button',
                       {
@@ -2461,6 +3088,67 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
                     ),
                   ),
                   limitNote === '' ? null : h('p', { id: 'lb-object-limit-note', className: 'lb-help' }, limitNote),
+                  row('分钟/每日额度', quotaStatusText(quotaEntry(drawerRow.key))),
+                  h(
+                    'div',
+                    { className: 'lb-qq-actions lb-qq-field-actions', style: { marginTop: 4 } },
+                    qqField('每分钟上限', h('input', {
+                      id: 'lb-object-minute-input',
+                      type: 'number',
+                      min: 1,
+                      max: 1000,
+                      value: minuteDraft,
+                      disabled: quotaView === null || quotaBusy,
+                      onChange: (event: any) => { objectQuotaDirty.current = true; setMinuteDraft(String(event.target.value ?? '')) },
+                    })),
+                    qqField('每日上限', h('input', {
+                      id: 'lb-object-day-input',
+                      type: 'number',
+                      min: 1,
+                      max: 1000,
+                      value: dayDraft,
+                      disabled: quotaView === null || quotaBusy,
+                      onChange: (event: any) => { objectQuotaDirty.current = true; setDayDraft(String(event.target.value ?? '')) },
+                    })),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        id: 'lb-object-quota-save',
+                        disabled: quotaView === null || quotaBusy,
+                        onClick: () => {
+                          const minute = minuteDraft.trim() === '' ? null : Number(minuteDraft)
+                          const day = dayDraft.trim() === '' ? null : Number(dayDraft)
+                          if (minute !== null && (!Number.isSafeInteger(minute) || minute < 1)) {
+                            setQuotaNote('每分钟额度要是 1–1000 的整数。')
+                            return
+                          }
+                          if (day !== null && (!Number.isSafeInteger(day) || day < 1)) {
+                            setQuotaNote('每日额度要是 1–1000 的整数。')
+                            return
+                          }
+                          void saveObjectQuota(drawerRow.key, { maxPerMinute: minute, maxPerDay: day })
+                        },
+                      },
+                      quotaBusy ? '保存中…' : '保存额度',
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        id: 'lb-object-quota-inherit',
+                        disabled: quotaView === null || quotaBusy,
+                        onClick: () => { void saveObjectQuota(drawerRow.key, { maxPerMinute: null, maxPerDay: null }) },
+                      },
+                      '恢复继承',
+                    ),
+                  ),
+                  h(
+                    'p',
+                    { className: 'lb-help' },
+                    '留空表示恢复该档继承（继承默认值；默认值也没有上限时才算不限）。分钟/每日额度对私聊与群聊都生效。',
+                  ),
+                  quotaNote === '' ? null : h('p', { id: 'lb-object-quota-note', className: 'lb-help' }, quotaNote),
                   row('采集权限', drawerRow.kind === 'private' ? '—（不适用）' : '未核验'),
                   h(
                     'p',
@@ -2471,10 +3159,9 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
                     'div',
                     {
                       id: 'lb-object-drawer-actions',
+                      className: 'lb-qq-actions',
                       'data-dsh-part': 'drawer-actions',
                       style: {
-                        display: 'flex',
-                        gap: 8,
                         marginTop: 4,
                         position: 'sticky',
                         bottom: 0,
@@ -2527,7 +3214,7 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
           pill(objectMissing === '' ? '对象面板' : '已移除', objectMissing === '' ? MUTED : BAD),
         )
 
-  const children: any[] = [
+  const advancedToggle =
     h(
       'button',
       {
@@ -2538,11 +3225,9 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
         onClick: () => setShowAdvanced(!showAdvanced),
         style: { alignSelf: 'flex-start', padding: '6px 10px' },
       },
-      showAdvanced ? '收起高级诊断' : '高级诊断（运行日志 / 诊断事件）',
-    ),
-    ...(showAdvanced
-      ? [
-    card(
+      showAdvanced ? '收起高级诊断' : '高级诊断',
+    )
+  const countDetails = card(
       '计数明细',
       h(
         'div',
@@ -2558,21 +3243,21 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
         row('联系人策略抑制', String(data?.counts.contactSuppressed ?? 0)),
       ),
       pill('本次进程', MUTED),
-    ),
-    card(
+    )
+  const logsCard = qqSection === 'logs' ? buildQqCard(() => card(
       '运行日志',
       h(
         'div',
         null,
         h(
           'div',
-          { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap' } },
+          { className: 'lb-qq-actions', style: { marginBottom: 8 } },
           h(
             'select',
             {
               value: level,
+              'aria-label': '日志级别',
               onChange: (event: any) => setLevel(event.target.value),
-              style: { fontSize: 12, padding: '2px 6px' },
             },
             h('option', { value: 'all' }, '全部级别'),
             h('option', { value: 'info' }, 'info'),
@@ -2584,7 +3269,7 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
             value: logQuery,
             onChange: (event: any) => setLogQuery(event.target.value),
             placeholder: '搜索日志内容',
-            style: { fontSize: 12, padding: '2px 6px', width: 160 },
+            'aria-label': '搜索日志内容',
           }),
           h(
             'button',
@@ -2601,7 +3286,7 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
         // 列宽固定前两列、内容列吃掉剩余宽度，长行换行而不是横向溢出。
         h(
           'div',
-          { id: 'lb-log-table', style: { width: '100%', borderTop: `1px solid ${LINE}`, paddingTop: 6 } },
+          { id: 'lb-log-table', style: { width: '100%', borderTop: LINE, paddingTop: 6 } },
           h(
             'div',
             {
@@ -2665,7 +3350,7 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
                 style: {
                   marginTop: 8,
                   padding: 8,
-                  border: `1px solid ${LINE}`,
+                  border: LINE,
                   borderRadius: 8,
                   fontSize: 11,
                   lineHeight: 1.6,
@@ -2687,18 +3372,17 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
         ),
       ),
       pill('只读', MUTED),
-    ),
-    card(
+    )) : null
+  const eventsCard = qqSection === 'events' ? buildQqCard(() => card(
       '诊断事件',
       h(
         'div',
-        null,
+        { className: 'lb-qq-form' },
         // 第 172 轮：分类标签从「只是标签」变成真正的筛选状态——选中的分类要在
         // 深链跳去对象面板、再返回诊断页之后仍然保留（同一个组件实例，不落盘）。
         h(
           'div',
-          { style: { display: 'flex', gap: 6, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', fontSize: 12 } },
-          h('span', { style: { color: MUTED } }, '原因分类'),
+          { className: 'lb-qq-actions', role: 'group', 'aria-label': '原因分类' },
           ['全部', ...QQ_DIAG_CATEGORIES].map((name: string) =>
             h(
               'button',
@@ -2708,7 +3392,6 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
                 id: `lb-diag-cat-${name}`,
                 'aria-pressed': diagCategory === name ? 'true' : 'false',
                 onClick: () => setDiagCategory(name),
-                style: diagCategory === name ? { borderColor: OK, color: OK } : undefined,
               },
               name,
             ),
@@ -2716,24 +3399,24 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
         ),
         h(
           'div',
-          { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', fontSize: 12 } },
-          h(
+          { className: 'lb-qq-diag-filters', role: 'group', 'aria-label': '事件筛选' },
+          qqField('方向', h(
             'select',
-            { value: filterDirection, onChange: (event: any) => setFilterDirection(event.target.value), style: { fontSize: 12, padding: '2px 6px' } },
+            { value: filterDirection, onChange: (event: any) => setFilterDirection(event.target.value) },
             h('option', { value: 'all' }, '全部方向'),
             h('option', { value: 'in' }, '入站'),
             h('option', { value: 'out' }, '出站'),
-          ),
-          h(
+          )),
+          qqField('对象类型', h(
             'select',
-            { value: filterTarget, onChange: (event: any) => setFilterTarget(event.target.value), style: { fontSize: 12, padding: '2px 6px' } },
+            { value: filterTarget, onChange: (event: any) => setFilterTarget(event.target.value) },
             h('option', { value: 'all' }, '全部目标'),
             h('option', { value: 'private' }, '私聊'),
             h('option', { value: 'group' }, '群聊'),
-          ),
-          h(
+          )),
+          qqField('结果', h(
             'select',
-            { value: filterResult, onChange: (event: any) => setFilterResult(event.target.value), style: { fontSize: 12, padding: '2px 6px' } },
+            { value: filterResult, onChange: (event: any) => setFilterResult(event.target.value) },
             h('option', { value: 'all' }, '全部结果'),
             h('option', { value: 'accepted' }, '已接受'),
             h('option', { value: 'delivered' }, '已投递'),
@@ -2743,39 +3426,37 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
             h('option', { value: 'deduplicated' }, '重复丢弃'),
             h('option', { value: 'failed' }, '发送失败'),
             h('option', { value: 'unknown' }, '结果未知'),
-          ),
-          h('input', {
+          )),
+          qqField('联系人脱敏号', h('input', {
             value: filterContact,
             onChange: (event: any) => setFilterContact(event.target.value),
             placeholder: 'Contact 脱敏号',
-            style: { fontSize: 12, padding: '2px 6px', width: 120 },
-          }),
-          h('input', {
+          })),
+          qqField('群脱敏号', h('input', {
             value: filterRoom,
             onChange: (event: any) => setFilterRoom(event.target.value),
             placeholder: 'Room 脱敏号',
-            style: { fontSize: 12, padding: '2px 6px', width: 120 },
-          }),
-          h('input', {
+          })),
+          qqField('起始时间', h('input', {
             type: 'datetime-local',
             value: filterFrom,
             onChange: (event: any) => setFilterFrom(event.target.value),
             title: '起始时间（含）',
-            style: { fontSize: 11, padding: '2px 4px' },
-          }),
-          h('input', {
+          })),
+          qqField('结束时间', h('input', {
             type: 'datetime-local',
             value: filterTo,
             onChange: (event: any) => setFilterTo(event.target.value),
             title: '结束时间（不含）',
-            style: { fontSize: 11, padding: '2px 4px' },
-          }),
+          })),
+        ),
+        h('div', { className: 'lb-qq-diag-results' },
+          h('span', { className: 'lb-help', role: 'status' }, diagLoading ? '读取中…' : diag ? `匹配 ${diag.matched} 条` : '—'),
           h(
             'button',
             { type: 'button', disabled: true, title: '导出需要宿主可信鉴权，当前未启用' },
             '导出（禁用）',
           ),
-          h('span', { style: { fontSize: 11, color: FAINT } }, diagLoading ? '读取中…' : diag ? `匹配 ${diag.matched} 条` : '—'),
         ),
         diagError
           ? h('div', { style: { color: BAD, fontSize: 12 } }, `诊断读取失败：${diagError}`)
@@ -2783,7 +3464,7 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
             ? empty('还没有诊断事件。')
             : h(
                 'div',
-                { id: 'lb-diag-list', style: { maxHeight: 320, overflowY: 'auto', borderTop: `1px solid ${LINE}`, paddingTop: 4 } },
+                { id: 'lb-diag-list', style: { maxHeight: 320, overflowY: 'auto', borderTop: LINE, paddingTop: 4 } },
                 diag.items
                   .filter((item: QqDiagnosticEventView) => diagCategory === '全部' || qqDiagReason(item).category === diagCategory)
                   .map((item: QqDiagnosticEventView) => {
@@ -2796,6 +3477,7 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
                       'div',
                       {
                         id: `lb-diag-summary-${item.seq}`,
+                        className: 'lb-diag-event-row',
                         role: 'button',
                         tabIndex: 0,
                         'aria-expanded': open ? 'true' : 'false',
@@ -2811,7 +3493,7 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
                           alignItems: 'baseline',
                           padding: '6px 4px',
                           cursor: 'pointer',
-                          borderBottom: `1px dashed ${LINE}`,
+                          borderBottom: '1px dashed var(--lb-line)',
                           fontSize: 12,
                         },
                       },
@@ -2831,7 +3513,7 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
                               fontSize: 11,
                               lineHeight: 1.7,
                               color: MUTED,
-                              borderBottom: `1px solid ${LINE}`,
+                              borderBottom: LINE,
                             },
                           },
                           [
@@ -2888,18 +3570,19 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
           ? h('button', { type: 'button', onClick: loadMoreDiagnostics, disabled: diagLoading, style: { marginTop: 8 } }, '加载更早的 50 条')
           : null,
         h(
-          'div',
-          { style: { fontSize: 11, color: FAINT, marginTop: 8 } },
-          '诊断事件只驻留内存（最多 200 条），重启或插件卸载后清空；不含消息正文、媒体 URL、文件路径或完整 QQ 号。查询接口的访问控制由宿主 API 边界决定；导出在宿主可信鉴权可用前固定禁用。',
+          'details',
+          { className: 'lb-qq-details' },
+          h('summary', null, '事件保留与导出'),
+          h('p', { className: 'lb-help' }, '内存保留最近 200 条脱敏事件，重启或卸载后清空。访问和导出需由宿主鉴权，当前导出禁用。'),
         ),
         // 第 141 轮裁定：装配检查器允许放运维页，但 QQ 诊断页要留明确入口指引。
         h(
           'div',
-          { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginTop: 10 } },
+          { className: 'lb-qq-actions' },
           h(
             'div',
             { style: { fontSize: 12, color: MUTED, flex: '1 1 280px' } },
-            '「这一轮往提示里放了什么」在运维页：设置 → 运维 → 提示词装配（只读、按需展开，本机访问校验自动完成）。',
+            '提示词装配记录位于「设置 → 运维」。',
           ),
           props.onNavigate
             ? h('button', { type: 'button', onClick: () => props.onNavigate?.('ops') }, '去运维页')
@@ -2907,10 +3590,7 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
         ),
       ),
       pill('运行期诊断', MUTED),
-    ),
-        ]
-      : []),
-  ]
+    )) : null
 
   // 6b：旧控制中心（内嵌 iframe + 它自己的 loopback 服务）已退役。
   // SnowLuma 启停、WebUI、桥接重连与运行日志都已经在本页原生卡片里完成，
@@ -2964,31 +3644,67 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
         ),
         row('状态', h('span', { style: { color: tone } }, workspaceCard.label)),
         row('目录', workspaceCard.cwd || '—'),
-        row('目录来源', source),
-        row('期望名', workspaceCard.expectedTitle),
-        row('宿主实际名', workspaceCard.actualTitle ?? '—'),
-        row('会话成员', workspaceCard.memberCount === null ? '未知' : String(workspaceCard.memberCount)),
+        h('details', { className: 'lb-qq-details' },
+          h('summary', null, '目录与成员详情'),
+          row('目录来源', source),
+          row(
+            '已保存、待重启',
+            h(
+              'span',
+              { id: 'lb-ws-dir-pending' },
+              String((workspaceCard as any).pendingDir ?? '') === ''
+                ? '没有覆盖（跟随配置）'
+                : String((workspaceCard as any).pendingDir),
+            ),
+          ),
+          row('期望名', workspaceCard.expectedTitle),
+          row('宿主实际名', workspaceCard.actualTitle ?? '—'),
+          row('会话成员', workspaceCard.memberCount === null ? '未知' : String(workspaceCard.memberCount)),
+        ),
       h(
         'div',
-        { style: { display: 'flex', gap: 6, marginTop: 8 } },
+        { className: 'lb-qq-actions', style: { marginTop: 8 } },
         h(
           'input',
           {
-            value: workspaceTitle === '' ? workspaceCard.expectedTitle : workspaceTitle,
+            value: workspaceTitle ?? workspaceCard.actualTitle ?? workspaceCard.expectedTitle,
             placeholder: '工作区显示名',
+            'aria-label': '工作区显示名',
             onChange: (event: any) => setWorkspaceTitle(event.target.value),
-            style: { flex: 1, fontSize: 12, padding: '6px 8px' },
           },
         ),
         h(
           'button',
           {
             type: 'button',
-            disabled: opsBusy,
+            disabled: opsBusy || workspaceTitle === null,
             onClick: () => void saveWorkspaceTitle(),
-            style: { fontSize: 12, padding: '6px 10px', cursor: opsBusy ? 'default' : 'pointer' },
           },
           '保存显示名',
+        ),
+      ),
+      h(
+        'div',
+        { className: 'lb-qq-actions', style: { marginTop: 8 } },
+        h(
+          'input',
+          {
+            id: 'lb-ws-dir-input',
+            value: workspaceDir ?? String((workspaceCard as any).pendingDir ?? ''),
+            placeholder: '工作区目录（完整路径）',
+            'aria-label': '工作区目录',
+            onChange: (event: any) => setWorkspaceDir(event.target.value),
+          },
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            id: 'lb-ws-dir-save',
+            disabled: opsBusy || workspaceDir === null,
+            onClick: () => void saveWorkspaceDir(),
+          },
+          '保存目录',
         ),
       ),
         workspaceCard.reason
@@ -2997,56 +3713,34 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
         h(
           'div',
           { style: { fontSize: 11, color: FAINT, marginTop: 8 } },
-          '目录与配置来源只读：工作区目录决定下一条 QQ 消息落到哪里，改名之外不从这里改。',
+          '目录将在下次启动时用于新建会话。既有会话仍从原目录打开。',
         ),
       )
     })(),
-    pill('五态', MUTED),
   )
-
-  if (error) {
-    return consolePage({
-      kicker: 'PSYCHE · QQ CONSOLE',
-      title: 'QQ',
-      hint: 'QQ 桥接的只读状态与日志；这里没有任何发送、授权或进程控制入口。',
-      badge: darkPill('读取失败', BAD),
-      children: [card('QQ', h('div', { style: { color: BAD, fontSize: 13 } }, `读取失败：${error}`))],
-    })
+  const blockedNotes: Record<string, string> = {
+    paused: 'QQ 桥接已暂停',
+    'boot-pending': '等待记忆库就绪',
+    'restore-pending': '恢复待应用，QQ 桥接已暂停',
+    'host-agents-missing': '宿主会话服务不可用',
+    'participant-unavailable': channelHelp,
+    'tool-guard-missing': '宿主工具权限守卫不可用',
+    'persona-unavailable': '人格状态暂不可核验',
+    'persona-uninitialized': '请先在概览完成并锁定人格',
+    'persona-initializing': '人格初始化尚未完成',
+    'persona-identity-drift': '人格原文有变更，请在概览确认',
+    'persona-damaged': '人格状态损坏，QQ 桥接已暂停',
+    'persona-unverified': '人格锁定状态待核验',
+    'shutdown-failed': '上次停用未完成，QQ 桥接已暂停',
   }
-  if (!data) {
-    return consolePage({
-      kicker: 'PSYCHE · QQ CONSOLE',
-      title: 'QQ',
-      hint: 'QQ 桥接的只读状态与日志；这里没有任何发送、授权或进程控制入口。',
-      badge: darkPill('读取中', FAINT),
-      children: [card('QQ', h('div', { style: { color: MUTED, fontSize: 13 } }, '正在读取…'))],
-    })
-  }
-  if (data.enabled === false) {
-    // `enabled: false` 有两种原因：配置没开（正常），和桥接启动失败（故障）。
-    // 以前两者都只显示「QQ 通道没有启用」，用户会按「没开」去翻配置，
-    // 永远看不到真正的报错。
-    const startError = typeof data.startError === 'string' && data.startError ? data.startError : null
-    return consolePage({
-      kicker: 'PSYCHE · QQ CONSOLE',
-      title: 'QQ',
-      hint: 'QQ 桥接的只读状态与日志；这里没有任何发送、授权或进程控制入口。',
-      badge: startError === null ? darkPill('未启用', MUTED) : darkPill('启动失败', BAD),
-      children: [
-        card(
-          'QQ',
-          startError === null
-            ? empty('QQ 通道没有启用。启用后这里会显示连接状态、计数与日志。')
-            : empty(`QQ 桥接启动失败：${startError}`),
-        ),
-      ],
-    })
-  }
+  const bridgeNotice = error ? `状态读取失败：${error}` : data?.enabled === false
+    ? (blockedNotes[data.blockedReason ?? ''] ?? (data.startError ? `QQ 桥接启动失败：${data.startError}` : 'QQ 通道未启用'))
+    : ''
 
   // 待投递提醒（第 12 轮评审）：只读一块，让「已延后」看得见。
   // 展示的预计时间由服务端算好——已入队取队列行的 retry_at，未入队才退回提醒行；
   // 这里不自己推算，免得给用户看旧时间。
-  const pendingReminders = data.pendingReminders
+  const pendingReminders = data?.pendingReminders
   const reminderStateLabel = (state: 'due' | 'queued' | 'waiting' | 'paused'): string => {
     // 第 13 轮：`due`/`queued` 只说「等待调度 / 已入队」，不对未发生的投递做承诺。
     if (state === 'due') return '等待调度'
@@ -3110,16 +3804,6 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
   // 其余（工作区、待投递提醒、完整日志、诊断事件、计数明细）都收进「高级诊断」。
   // QQ-UI-2a：默认模型的原生编辑。目录来自宿主（没有目录就不让保存：
   // 拿不到可信的可选值，保存等于赌一个拼错的模型名）。
-  const modelFieldStyle = {
-    width: '100%',
-    boxSizing: 'border-box',
-    background: 'rgba(255,255,255,0.04)',
-    border: '1px solid ' + LINE,
-    borderRadius: 8,
-    color: 'inherit',
-    font: 'inherit',
-    padding: '6px 8px',
-  } as any
   const modelTriple = (value: { provider: string; model: string; effort: string } | null): string =>
     value === null
       ? '—'
@@ -3175,14 +3859,13 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
         { style: { marginTop: 12, display: 'grid', gap: 8 } },
         h(
           'label',
-          { style: { display: 'grid', gap: 4, fontSize: 12 } },
+          { className: 'lb-qq-field' },
           '提供方（provider）',
           h('input', {
             type: 'text',
             list: 'lb-qq-model-providers',
             value: modelForm?.provider ?? '',
             placeholder: 'deepseek',
-            style: modelFieldStyle,
             disabled: modelBusy || modelForm === null,
             onChange: (event: any) => {
               const value = String(event?.target?.value ?? '')
@@ -3197,14 +3880,13 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
         ),
         h(
           'label',
-          { style: { display: 'grid', gap: 4, fontSize: 12 } },
+          { className: 'lb-qq-field' },
           '模型（model）',
           h('input', {
             type: 'text',
             list: 'lb-qq-model-models',
             value: modelForm?.model ?? '',
             placeholder: 'deepseek-v4',
-            style: modelFieldStyle,
             disabled: modelBusy || modelForm === null,
             onChange: (event: any) => {
               const value = String(event?.target?.value ?? '')
@@ -3219,13 +3901,12 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
         ),
         h(
           'label',
-          { style: { display: 'grid', gap: 4, fontSize: 12 } },
+          { className: 'lb-qq-field' },
           '推理档位（reasoningEffort；留空 = 跟随提供方默认）',
           h(
             'select',
             {
               value: modelForm?.effort ?? '',
-              style: modelFieldStyle,
               disabled: modelBusy || modelForm === null || (modelCatalog?.efforts ?? []).length === 0,
               onChange: (event: any) => {
                 const value = String(event?.target?.value ?? '')
@@ -3273,53 +3954,37 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
 
   const stateColor = (state: string): string => (state === 'ok' ? OK : state === 'warn' ? '#e6c07a' : MUTED)
 
-  // 一张卡装八类：每类一行「标题 · 结论」，展开给条目与数据源。
-  // 只显示服务端给的结论，不在页面上重算任何状态（否则就是第四份事实）。
+  // 每类沿用服务端的结论，明细、来源和统计口径由用户按需展开。
   const diagSummaryCard = qqCard(
-    '诊断汇总（八类）',
-    h(
-      'div',
-      null,
-      [h('p', { className: 'lb-help' }, '每类各读一次权威数据源；没有可信数据时显示「未接入」，不显示推算值。')],
-      ...(diagSections === null
-        ? [h('p', { className: 'lb-help' }, diagNote === '' ? '正在读取…' : `读取失败：${diagNote}`)]
-        : diagSections.map((section: any) =>
-            h(
-              'div',
-              { key: section.id, style: { marginTop: 8, borderTop: '1px solid rgba(120,160,220,.18)', paddingTop: 8 } },
-              h(
-                'div',
-                { style: { display: 'flex', gap: 8, alignItems: 'baseline', flexWrap: 'wrap' } },
+    '诊断汇总',
+    diagSections === null
+      ? h('p', { className: 'lb-help', role: 'status' }, diagNote === '' ? '正在读取…' : `读取失败：${diagNote}`)
+      : h('div', { className: 'lb-qq-diag-grid' }, diagSections.map((section: any) =>
+          h('details', { className: 'lb-qq-diag-tile', key: section.id },
+            h('summary', null,
+              h('span', { className: 'lb-qq-diag-title' },
                 h('strong', null, section.title),
                 pill(section.state === 'ok' ? '正常' : section.state === 'warn' ? '需关注' : '未接入', stateColor(section.state)),
-                h('span', { className: 'lb-help' }, String(section.summary ?? '')),
               ),
-              ...(Array.isArray(section.items) && section.items.length > 0
-                ? section.items.map((item: any) =>
-                    h(
-                      'div',
-                      { key: `${section.id}-${item.label}`, style: { display: 'flex', justifyContent: 'space-between', gap: 12 } },
-                      h('span', { className: 'lb-help' }, String(item.label)),
-                      h('span', null, String(item.value)),
-                    ),
-                  )
-                : []),
+              h('span', { className: 'lb-help' }, String(section.summary ?? '')),
+            ),
+            h('div', { className: 'lb-qq-diag-detail' },
+              Array.isArray(section.items) && section.items.length > 0
+                ? h('div', null, section.items.map((item: any) =>
+                    h(React.Fragment, { key: item.label }, row(String(item.label), String(item.value))),
+                  ))
+                : null,
               h('p', { className: 'lb-help' }, `数据源：${section.source}`),
-              h(
-                'p',
-                { className: 'lb-help' },
-                section.window === 'cumulative' ? '口径：本进程启动以来累计' : '口径：当前值',
-              ),
+              h('p', { className: 'lb-help' }, section.window === 'cumulative' ? '口径：本进程启动以来累计' : '口径：当前值'),
               section.note ? h('p', { className: 'lb-help' }, String(section.note)) : null,
             ),
-          )),
-    ),
+          ),
+        )),
     h(
       'button',
       { type: 'button', onClick: () => { void loadDiagnostics() } },
       '重新读取',
     ),
-    pill(diagSections === null ? '读取中' : '只读', MUTED),
   )
 
   // pendingRegrant 是「撤过权、但宿主名单里仍在」的对象。它们看起来有权限、实际被拒，
@@ -3430,39 +4095,461 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
   )
 
 
-const bodyChildren = qqSection === 'contacts'
+  const quotaDefaultsCard = card(
+    '额度默认值',
+    h(
+      'div',
+      { className: 'lb-qq-form' },
+      h(
+        'p',
+        { className: 'lb-help' },
+        '未单独设置的对象使用这里的分钟和每日上限。私聊小时上限可从聊天对象列表编辑。',
+      ),
+      h('div', null,
+        row('已保存的每分钟上限', quotaView === null ? '未读取' : String(quotaView.defaults?.maxPerMinute?.value ?? '不限')),
+        row('已保存的每日上限', quotaView === null ? '未读取' : String(quotaView.defaults?.maxPerDay?.value ?? '不限')),
+      ),
+      h(
+        'div',
+        { className: 'lb-qq-fields' },
+        qqField('每分钟上限', h('input', {
+          id: 'lb-quota-default-minute',
+          type: 'number',
+          min: 1,
+          max: 1000,
+          placeholder: '不限',
+          value: defaultMinuteDraft,
+          disabled: quotaView === null || quotaBusy,
+          onChange: (event: any) => { markQuotaDirty('minute'); setDefaultMinuteDraft(String(event.target.value ?? '')) },
+        })),
+        qqField('每日上限', h('input', {
+          id: 'lb-quota-default-day',
+          type: 'number',
+          min: 1,
+          max: 1000,
+          placeholder: '不限',
+          value: defaultDayDraft,
+          disabled: quotaView === null || quotaBusy,
+          onChange: (event: any) => { markQuotaDirty('day'); setDefaultDayDraft(String(event.target.value ?? '')) },
+        })),
+        // 第 216 轮 C2：自然日按哪个时区算。留空 = 跟随桥的默认时区。
+        qqField('自然日时区', h('input', {
+            id: 'lb-quota-default-zone',
+            type: 'text',
+            placeholder: 'Asia/Shanghai',
+            value: defaultZoneDraft,
+            disabled: quotaView === null || quotaBusy,
+            onChange: (event: any) => { markQuotaDirty('zone'); setDefaultZoneDraft(String(event.target.value ?? '')) },
+        })),
+      ),
+      h('div', { className: 'lb-qq-actions' },
+        h(
+          'button',
+          {
+            type: 'button',
+            id: 'lb-quota-default-save',
+            className: 'lb-button-primary',
+            disabled: quotaView === null || quotaBusy,
+            onClick: () => { void saveQuotaDefaults() },
+          },
+          quotaBusy ? '保存中…' : '保存默认值',
+        ),
+      ),
+      h('p', { className: 'lb-help' }, '上限留空表示不限。时区留空则跟随桥接默认时区。'),
+      h('details', { className: 'lb-qq-details' },
+        h('summary', null, '达到上限与变更时区的影响'),
+        h('p', { className: 'lb-help' }, '达限后普通回复不补发，提醒按额度和允许回复时段延后。更改时区会重新计算自然日用量，滚动分钟和小时用量保持原统计口径。'),
+      ),
+      quotaNote === '' ? null : h('p', { id: 'lb-quota-default-note', className: 'lb-help' }, quotaNote),
+    ),
+  )
+
+  const loadSlang = async () => {
+    const objectKey = slangObject.trim()
+    if (objectKey === '') {
+      setSlangNote('先填对象键：private:<QQ 号> 或 group:<群号>。')
+      return
+    }
+    const seq = ++slangSeq.current
+    try {
+      const query = slangQuery.trim() === '' ? '' : '&q=' + encodeURIComponent(slangQuery.trim())
+      const payload = await adminJson('/api/psyche/qq/admin/slang?object=' + encodeURIComponent(objectKey) + query, 'GET')
+      if (seq !== slangSeq.current) return
+      setSlangView(payload)
+      if (payload?.available === false) setSlangNote('词库没有挂到运行中的桥上，本页只能看不能写。')
+    } catch (error: any) {
+      if (seq !== slangSeq.current) return
+      setSlangView(null)
+      const code = error?.body?.error
+      setSlangNote(code === 'account-unknown' || code === 'slang-access-unavailable'
+        ? '当前账号或对象授权不可用，请确认桥接和名单后重新读取。'
+        : code === 'invalid-object' ? '对象键要写成 private:<QQ 号> 或 group:<群号>。'
+          : '读取失败：' + String(error?.message ?? error))
+    }
+  }
+
+  const saveSlang = async (action: string, entryId?: string) => {
+    const objectKey = slangObject.trim()
+    if (slangBusy || objectKey === '' || !slangView?.objectHandle) return
+    if (action === 'create' && (slangTerm.trim() === '' || slangMeaning.trim() === '')) {
+      setSlangNote('新建要同时填词面和释义。')
+      return
+    }
+    if (action === 'update' && slangEdit !== null && slangEdit.term.trim() === '') {
+      setSlangNote('词面不能为空。')
+      return
+    }
+    setSlangBusy(true)
+    setSlangNote('')
+    const seq = ++slangSeq.current
+    try {
+      const body: Record<string, unknown> = { action, object: objectKey, objectHandle: slangView.objectHandle }
+      if (entryId !== undefined) body.entryId = entryId
+      if (action === 'create') {
+        body.term = slangTerm.trim()
+        body.meaning = slangMeaning.trim()
+      }
+      if (action === 'update' && slangEdit !== null) {
+        body.term = slangEdit.term.trim()
+        body.meaning = slangEdit.meaning.trim()
+      }
+      await adminJson('/api/psyche/qq/admin/slang', 'POST', body)
+      if (seq !== slangSeq.current) return
+      if (action === 'create') {
+        setSlangTerm('')
+        setSlangMeaning('')
+        setSlangNote('已加为候选；确认后才会用进回复。')
+      } else {
+        if (action === 'update') setSlangEdit(null)
+        setSlangNote('已保存。')
+      }
+      await loadSlang()
+    } catch (cause: any) {
+      if (seq === slangSeq.current) {
+        const error = String(cause?.body?.error ?? '')
+        if (error === 'slang-access-unavailable') setSlangView(null)
+        setSlangNote(
+          error === 'slang-duplicate-term'
+            ? '保存失败：这个对象里已经有同一个词面（原记录与它的证据都没动）。'
+            : error === 'evidence-disclosure-restricted'
+              ? '保存失败：这份证据已经受限，不能再挂。'
+              : error === 'evidence-audience-mismatch'
+                ? '保存失败：这份证据不属于当前账号 / 这个对象。'
+                : error === 'slang-access-unavailable' ? '账号或对象授权已变化，请重新读取。'
+                  : '保存失败：' + String(cause?.message ?? cause),
+        )
+      }
+    } finally {
+      setSlangBusy(false)
+    }
+  }
+
+  const slangStatusText = (item: any) => {
+    const status = String(item?.status ?? '')
+    const label = status === 'confirmed' ? '已确认' : status === 'candidate' ? '候选' : status === 'rejected' ? '已拒绝' : status === 'archived' ? '已归档' : status
+    if (status !== 'confirmed') return label
+    return slangEnabled(item) ? label + '·启用' : label + '·已停用'
+  }
+  const slangEnabled = (item: any): boolean => item?.enabled === true || item?.enabled === 1 || item?.enabled === '1'
+
+  const slangItems = Array.isArray(slangView?.items) ? (slangView.items as any[]) : []
+  const slangCard = card(
+    '黑话词库',
+    h(
+      'div',
+      { className: 'lb-qq-form' },
+      h('p', { className: 'lb-help' }, '每个登录账号和聊天对象独立管理词条。回复最多使用 8 条已确认且启用的词条。'),
+      h(
+        'div',
+        { className: 'lb-qq-actions lb-qq-field-actions' },
+        qqField('对象', h('input', {
+          id: 'lb-slang-object',
+          type: 'text',
+          placeholder: 'private:10001 或 group:12345',
+          value: slangObject,
+          disabled: slangBusy,
+          onChange: (event: any) => {
+            slangSeq.current += 1
+            setSlangObject(String(event.target.value ?? ''))
+            setSlangView(null)
+            setSlangEdit(null)
+            setSlangTerm('')
+            setSlangMeaning('')
+            setSlangNote('')
+          },
+        })),
+        qqField('搜索词条', h('input', {
+          id: 'lb-slang-search',
+          type: 'text',
+          placeholder: '按词面/释义/别名搜索',
+          value: slangQuery,
+          disabled: slangBusy,
+          onChange: (event: any) => { slangSeq.current += 1; setSlangQuery(String(event.target.value ?? '')) },
+          onKeyDown: (event: any) => {
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              if (!slangBusy) void loadSlang()
+            }
+          },
+        })),
+        h('button', { type: 'button', id: 'lb-slang-load', disabled: slangBusy, onClick: () => { void loadSlang() } }, '读取词条'),
+      ),
+      slangView === null || slangView.available === false
+        ? null
+        : h('p', { className: 'lb-help' }, '共 ' + String(slangItems.length) + ' 条。提示词占用 ' + String(slangView?.prompt?.count ?? 0) + ' 条 / ' + String(slangView?.prompt?.chars ?? 0) + ' 字符。'),
+      slangItems.length === 0
+        ? null
+        : h(
+            'div',
+            null,
+            ...slangItems.map((item: any) =>
+              h(
+                'div',
+                {
+                  key: String(item.entryId),
+                  id: 'lb-slang-row-' + String(item.entryId),
+                  style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', padding: '4px 0', borderBottom: '1px solid var(--dsh-border, #e5e7eb)' },
+                },
+                slangEdit !== null && slangEdit.entryId === String(item.entryId)
+                  ? h(
+                      'span',
+                      { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
+                      h('input', {
+                        id: 'lb-slang-edit-term-' + String(item.entryId),
+                        type: 'text',
+                        value: slangEdit.term,
+                        style: { width: 120 },
+                        onChange: (event: any) => setSlangEdit({ ...slangEdit, term: String(event.target.value ?? '') }),
+                      }),
+                      h('input', {
+                        id: 'lb-slang-edit-meaning-' + String(item.entryId),
+                        type: 'text',
+                        value: slangEdit.meaning,
+                        style: { width: 240 },
+                        onChange: (event: any) => setSlangEdit({ ...slangEdit, meaning: String(event.target.value ?? '') }),
+                      }),
+                      h('button', { type: 'button', id: 'lb-slang-save-' + String(item.entryId), disabled: slangBusy, onClick: () => { void saveSlang('update', String(item.entryId)) } }, '保存'),
+                      h('button', { type: 'button', id: 'lb-slang-cancel-' + String(item.entryId), disabled: slangBusy, onClick: () => setSlangEdit(null) }, '取消'),
+                    )
+                  : h('span', { style: { fontWeight: 600 } }, String(item.term ?? '')),
+                slangEdit !== null && slangEdit.entryId === String(item.entryId)
+                  ? null
+                  : h('span', { className: 'lb-help' }, String(item.meaning ?? '')),
+                pill(slangStatusText(item), OK),
+                h('span', { className: 'lb-help' }, '用 ' + String(item.count ?? 0) + ' 次'),
+                slangEdit !== null && slangEdit.entryId === String(item.entryId)
+                  ? null
+                  : h('button', {
+                      type: 'button',
+                      id: 'lb-slang-edit-' + String(item.entryId),
+                      disabled: slangBusy,
+                      onClick: () =>
+                        setSlangEdit({
+                          entryId: String(item.entryId),
+                          term: String(item.term ?? ''),
+                          meaning: String(item.meaning ?? ''),
+                        }),
+                    }, '编辑'),
+                String(item.status) === 'candidate'
+                  ? h('button', { type: 'button', id: 'lb-slang-confirm-' + String(item.entryId), disabled: slangBusy, onClick: () => { void saveSlang('confirm', String(item.entryId)) } }, '确认')
+                  : null,
+                String(item.status) === 'candidate'
+                  ? h('button', { type: 'button', id: 'lb-slang-reject-' + String(item.entryId), disabled: slangBusy, onClick: () => { void saveSlang('reject', String(item.entryId)) } }, '拒绝')
+                  : null,
+                String(item.status) === 'confirmed'
+                  ? h('button', { type: 'button', id: 'lb-slang-toggle-' + String(item.entryId), disabled: slangBusy, onClick: () => { void saveSlang(slangEnabled(item) ? 'disable' : 'enable', String(item.entryId)) } }, slangEnabled(item) ? '停用' : '启用')
+                  : null,
+                String(item.status) === 'rejected' || String(item.status) === 'archived'
+                  ? null
+                  : h('button', { type: 'button', id: 'lb-slang-archive-' + String(item.entryId), disabled: slangBusy, onClick: () => { void saveSlang('archive', String(item.entryId)) } }, '归档'),
+              ),
+            ),
+          ),
+      h(
+        'div',
+        { className: 'lb-qq-actions lb-qq-field-actions' },
+        qqField('新词面', h('input', { id: 'lb-slang-term', type: 'text', value: slangTerm, onChange: (event: any) => setSlangTerm(String(event.target.value ?? '')) })),
+        qqField('释义', h('input', { id: 'lb-slang-meaning', type: 'text', value: slangMeaning, onChange: (event: any) => setSlangMeaning(String(event.target.value ?? '')) })),
+        h('button', { type: 'button', id: 'lb-slang-add', disabled: slangBusy || !slangView?.objectHandle, onClick: () => { void saveSlang('create') } }, '加为候选'),
+      ),
+      slangNote === '' ? null : h('p', { id: 'lb-slang-note', className: 'lb-help' }, slangNote),
+    ),
+    slangView === null ? pill('未读取', MUTED) : pill(slangItems.length === 0 ? '没有词条' : String(slangItems.length) + ' 条', OK),
+  )
+
+// v29.198：对象列表从「高级诊断 → QQ 工作区」提到首屏。
+// 之前默认视图里既看不到对象清单，也没有任何历史入口——用户点开管理页找不到「我的对象」。
+const accountView = data?.account?.view
+const previousAccountView = React.useRef(undefined as string | undefined)
+React.useEffect(() => {
+  const previous = previousAccountView.current
+  previousAccountView.current = accountView
+  if (previous === undefined || previous === accountView) return
+  closeObjectHistory()
+  openingSeq.current += 1
+  openingHandle.current = ''
+  setOpeningObject('')
+  setOpeningObjectError('')
+  closeObjectDrawer()
+  slangSeq.current += 1
+  setSlangView(null)
+  setSlangEdit(null)
+  setSlangTerm('')
+  setSlangMeaning('')
+  setSlangNote('')
+  workspaceSeq.current += 1
+  setWorkspaceCard(null)
+  workspaceFetchedAt.current = 0
+  if (qqSection === 'ops') void refreshWorkspace()
+}, [accountView])
+
+const qqObjectList = (() => {
+  const source = (workspaceCard as any)?.objects
+  return Array.isArray(source)
+    ? (source as Array<{ handle: string; label: string; kind: string; state: string }>)
+    : []
+})()
+const qqHistoryRow = qqObjectList.find((item) => item.handle === historyFor) ?? null
+const objectsCard = card(
+  '聊天对象',
+  qqObjectList.length === 0
+    ? [row('白名单对象', '名单是空的，先在「联系人策略」里加人')]
+    : h('div', { className: 'lb-qq-case-list' },
+        h('p', { className: 'lb-help' }, '打开会话时按需创建，看历史仅查询。'),
+        ...qqObjectList.map((item, index) => {
+          const rowKey = item.handle || `unavailable-${index}`
+          const busy = item.handle !== '' && openingObject === item.handle
+          const reading = historyBusy && historyFor === item.handle
+          // v29.203：三态分开——会话存在 / 存在但没进工作区 / 确认没有；读不到就明说未核验。
+          const stateText =
+            item.state === 'created'
+              ? '已有会话'
+              : item.state === 'detached'
+                ? '已有会话 · 未加入工作区'
+                : item.state === 'none'
+                  ? '尚未创建'
+                  : '会话状态未核验'
+          // 只有「确认没有会话」才给「创建并打开」；存在（含未加入工作区）与未核验都只做打开。
+          const openLabel = item.state === 'none' ? '创建并打开' : item.state === 'unknown' ? '检查会话' : '打开会话'
+          return h(
+            'div',
+            { key: rowKey, id: 'lb-obj-row-' + rowKey, className: 'lb-qq-case-row' },
+            h('div', { className: 'lb-qq-case-name' }, h('strong', null, item.label), h('span', { className: 'lb-help' }, stateText)),
+            h('div', { className: 'lb-qq-actions' },
+              h(
+                'button',
+                { type: 'button', id: 'lb-obj-open-' + rowKey, disabled: busy || item.handle === '', onClick: () => { void openObjectSession(item.handle) } },
+                busy ? '正在打开…' : openLabel,
+              ),
+              h(
+                'button',
+                { type: 'button', id: 'lb-obj-history-' + rowKey, disabled: reading || item.handle === '', onClick: () => { void openObjectHistory(item.handle) } },
+                reading ? '读取中…' : '看历史',
+              ),
+            ),
+          )
+        }),
+        openingObjectError === '' ? null : h('div', { id: 'lb-obj-error', style: { color: '#d33', marginTop: 4, fontSize: 11 } }, openingObjectError),
+      ),
+  pill(qqObjectList.length === 0 ? '空名单' : `${qqObjectList.length} 个白名单对象`, qqObjectList.length === 0 ? MUTED : OK),
+)
+const qqHistoryMessages: Array<{ seq: number; at: number; role: string; text: string; truncated?: boolean }> = Array.isArray((historyView as any)?.messages)
+  ? (historyView as any).messages
+  : []
+const historyCard = card(
+  '会话历史',
+  [
+    row('对象', qqHistoryRow === null ? (historyFor === '' ? '—' : historyFor) : qqHistoryRow.label),
+    row('会话 id', historyView && typeof historyView.sessionId === 'string' ? historyView.sessionId : '—'),
+    row(
+      '条数',
+      historyView && typeof historyView.total === 'number'
+        ? String(historyView.total) + ' 条（显示最近 ' + String(qqHistoryMessages.length) + ' 条）'
+        : '—',
+    ),
+    historyNote === '' ? null : h('div', { id: 'lb-obj-history-error', style: { color: '#d33', marginTop: 4, fontSize: 11 } }, historyNote),
+    historyBusy ? h('p', { id: 'lb-obj-history-loading', className: 'lb-help' }, '正在读取历史…') : null,
+    !historyBusy && historyNote === '' && qqHistoryMessages.length === 0
+      ? h('p', { id: 'lb-obj-history-empty', className: 'lb-help' }, '这个对象还没有会话，或者会话里还没有文本消息。')
+      : null,
+    ...qqHistoryMessages.map((item) =>
+      h(
+        'div',
+        { key: item.seq, id: 'lb-obj-history-row-' + item.seq, style: { marginTop: 6, borderTop: '1px solid ' + LINE, paddingTop: 6 } },
+        h(
+          'div',
+          { style: { display: 'flex', gap: 6, color: MUTED, fontSize: 11 } },
+          h('span', null, item.role === 'user' ? '对方' : '我'),
+          h('span', null, new Date(item.at).toLocaleString('zh-CN')),
+        ),
+        item.text.length <= 400
+          ? h('div', { style: { whiteSpace: 'pre-wrap', marginTop: 2, fontSize: 12 } }, item.text)
+          : h('details', { style: { marginTop: 2, fontSize: 12 } },
+              h('summary', null, item.text.slice(0, 400) + '…'),
+              h('div', { style: { whiteSpace: 'pre-wrap' } }, item.text)),
+        item.truncated ? h('p', { className: 'lb-help' }, '此条超过历史响应的单条或总字数上限。') : null,
+      ),
+    ),
+  ],
+  h(
+    'button',
+    { type: 'button', id: 'lb-obj-history-close', onClick: closeObjectHistory },
+    '关闭历史',
+  ),
+)
+
+// 边界文案要能说出是哪个子页出的错，所以先给页签 id 补一份人名。
+const QQ_SECTION_LABELS: Record<string, string> = {
+  ops: '运行管理', contacts: '联系人策略', model: '模型与推理', events: '诊断事件', logs: '运行日志',
+}
+const qqSectionLabel = QQ_SECTION_LABELS[qqSection] ?? 'QQ'
+// 子页内容单独成组：外侧再包一层错误边界（见下面的 sectionBoundary）。
+// 边界只包内容、不包 qqNav——某一页炸掉时，五个子页签仍然点得动。
+const pair = (left: any, right: any): any => h('div', { className: 'lb-qq-pair' }, left, right)
+const sectionChildren = qqSection === 'contacts'
     // 用户 m16579 第 3 条：不提供黑名单，把号码从白名单移除就等同拉黑。
     // 数据层没删（旧的 blocked 覆盖仍然读得到、也仍然生效），只是这一页不再给写入口。
-    ? [qqNav, objectCard, contactsCard, schedulesCard, objectDrawerBlock]
+    ? [objectCard, objectDrawerBlock, pair(schedulesCard, quotaDefaultsCard), contactsCard, slangCard]
     : qqSection === 'model'
-      ? [qqNav, modelEffectiveCard, modelCard]
+      ? [pair(modelEffectiveCard, modelCard)]
       : qqSection === 'events'
-        ? [qqNav, diagSummaryCard, ...children]
+        ? [diagSummaryCard, eventsCard]
       : qqSection === 'ops'
         ? [
-            qqNav,
-            // 整页是一个纵向 flex 栈：状态带 / 两列卡 / 数字条 / 日志 / 指南 / 高级诊断，
-            // 间距统一由 .lb-qq-ops 的 gap 决定，窄屏折列也由容器查询处理。
             h(
               'div',
               { className: 'lb-qq-ops', style: { gridColumn: '1 / -1' } },
-              statusBand,
-              h('div', { className: 'lb-qq-pair' }, bridgeCard, snowlumaCard),
-              accountCard,
+              legacyProvider ? pair(snowlumaCard, bridgeCard) : bridgeCard,
+              data?.providerSwitch ? h(QqProviderSettings, { view: data.providerSwitch,
+                refresh: () => rereadProvider((current: number) => current + 1) }) : null,
               statStrip,
-              logPreviewCard,
+              pair(objectsCard, logPreviewCard),
+              ...(historyFor === '' ? [] : [historyCard]),
+              pair(workspaceBlock, accountCard),
               guideCard,
-              ...children,
-              ...(showAdvanced ? [workspaceBlock, pendingBlock] : []),
+              advancedToggle,
+              showAdvanced ? pair(countDetails, pendingBlock) : null,
             ),
           ]
-        : [qqNav, ...children]
+        : [logsCard]
+
+  // 边界返回的是 Fragment 形状（没有额外 DOM），所以卡片还是这些容器的直接子元素，
+  // 网格/折列布局不受影响；resetKey 换成另一个子页时自动复位。
+  const sectionBoundary = h(
+    PageBoundary,
+    { label: 'QQ「' + qqSectionLabel + '」页', resetKey: 'qq:' + qqSection },
+    h(QqSubpage, null, sectionChildren),
+  )
+  const bodyChildren = [qqNav, qqSection === 'ops' ? statusBand : null,
+    bridgeNotice === '' ? null : h('div', { className: 'lb-help lb-qq-notice', role: 'status' }, bridgeNotice,
+      props.onNavigate && data?.blockedReason === 'participant-unavailable'
+        ? uiButton('打开设置', () => props.onNavigate?.('settings')) : null), sectionBoundary]
 
   return consolePage({
-    kicker: 'PSYCHE · QQ',
     title: 'QQ 控制台',
-    hint: `名单与默认模型在页内编辑；连接、进程与工作区仍在控制中心。更新于 ${new Date(props.stamp || Date.now()).toLocaleTimeString('zh-CN')}`,
-    badge: darkPill(connectionLabel, data.connection === 'connected' ? OK : MUTED),
+    className: 'lb-qq-page',
+    hint: '管理 QQ 桥接、授权对象和运行记录。',
+    badge: darkPill(connectionLabel, data?.connection === 'connected' ? OK : MUTED),
     children: bodyChildren,
   })
 }

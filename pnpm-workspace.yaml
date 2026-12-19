@@ -1,4 +1,4 @@
-# 灵伴套装 workspace。P1-1 只建骨架：六个包互不依赖宿主的运行时实现。
+# 心灵套装 workspace。P1-1 只建骨架：六个包互不依赖宿主的运行时实现。
 # 注意：根目录 package.json 仍是当前可运行的 dsh-psyche 插件（v0.2.0），
 # 在 Core 接管之前不要把它从 desktop profile 里摘掉。
 packages:

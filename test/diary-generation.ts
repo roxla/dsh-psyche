@@ -14,6 +14,8 @@ import { join } from 'node:path'
 import { openDatabase, migrate } from '../dist/lib/adapter.js'
 import { generateDiary } from '../dist/lib/diary-generation.js'
 import { listDiaries, readDiary } from '../dist/lib/diary-store.js'
+import { Core } from '../dist/lib/store.js'
+import { attachDiaryEvidence } from './helpers/diary-evidence.ts'
 
 let passed = 0
 let failed = 0
@@ -36,18 +38,21 @@ const log = { info() {}, debug() {}, warn() {}, error() {} }
 const opened = await openDatabase({ file: join(dir, 'memory.sqlite3'), driverPreference: 'auto', logger: log })
 const db = opened.db
 migrate(db, log)
+const core = new Core({ db, dataDir: dir, logger: log })
+const scope = { contactId: 'ct_diary_a', platform: 'desktop', surface: 'personal' } as const
 
 const now = new Date('2026-11-09T12:00:00.000Z')
 
-function insertEvent(id: string, text: string, at: string, subjects: string[]): void {
+async function insertEvent(id: string, text: string, at: string, subjects: string[]): Promise<void> {
   db.run(
     `INSERT INTO events (event_id, persona_id, kind, type, at, subject_refs, text, confidence, schema_version, created_at)
      VALUES (?, 'main', 'interaction', 'conversation', ?, ?, ?, 'medium', '1.0', ?)`,
     [id, at, JSON.stringify(subjects), text, at],
   )
+  await attachDiaryEvidence(core, db, { text, at, eventId: id })
 }
 
-function insertArtifact(id: string, statement: string, createdAt: string, subjects: string[]): void {
+async function insertArtifact(id: string, statement: string, createdAt: string, subjects: string[]): Promise<void> {
   db.run(
     `INSERT INTO artifacts (artifact_id, persona_id, kind, created_at, updated_at) VALUES (?, 'main', 'fact', ?, ?)`,
     [id, createdAt, createdAt],
@@ -60,6 +65,7 @@ function insertArtifact(id: string, statement: string, createdAt: string, subjec
      VALUES (?, 1, 'active', ?, ?, '{}', 'medium', 1, 1, 0, '{}', 0, ?, ?, '1.0', 'public')`,
     [id, statement, JSON.stringify(subjects), createdAt, createdAt],
   )
+  await attachDiaryEvidence(core, db, { text: statement, at: createdAt, artifactId: id })
 }
 
 function insertTension(id: string, left: string, right: string, changedAt: string): void {
@@ -77,18 +83,19 @@ function insertTension(id: string, left: string, right: string, changedAt: strin
 
 console.log('\n[Diary Generation] 基础')
 
-insertEvent('evt_diary_1', '今天喝到一款很好的乌龙茶，下次想再买', '2026-11-09T10:00:00.000Z', ['ct_diary_a'])
-insertArtifact('art_gen_1', '用户喜欢喝乌龙茶', '2026-11-09T11:00:00.000Z', ['ct_diary_a'])
+await insertEvent('evt_diary_1', '今天喝到一款很好的乌龙茶，下次想再买', '2026-11-09T10:00:00.000Z', ['ct_diary_a'])
+await insertArtifact('art_gen_1', '用户喜欢喝乌龙茶', '2026-11-09T11:00:00.000Z', ['ct_diary_a'])
+await insertArtifact('art_gen_2', '用户说最近改喝咖啡', '2026-11-08T12:00:00.000Z', ['ct_diary_a'])
 insertTension('ten_diary_1', '用户喜欢喝乌龙茶', '用户说最近改喝咖啡', '2026-11-09T11:30:00.000Z')
 
-const first = await generateDiary(db, { scope: { contactId: 'ct_diary_a' }, date: '2026-11-09', now })
+const first = await generateDiary(db, { scope, date: '2026-11-09', now })
 ok('生成成功且有 diaryId', typeof first.diaryId === 'string' && first.diaryId.length > 0)
 eq('首次版本是 1', first.version, 1)
 ok('created=true', first.created === true && first.updated === false)
 eq('来源数与预期一致（artifact + event + tension）', first.sourceCount, 3)
 eq('Tension 数 1', first.tensionCount, 1)
 
-const head = readDiary(db, first.diaryId as string)
+const head = readDiary(db, first.diaryId as string, null, scope)
 const body = head?.version?.body ?? ''
 ok('正文含当天事件', body.includes('乌龙茶'))
 ok('正文含「这一天」段', body.includes('【这一天】'))
@@ -100,33 +107,34 @@ ok('Tension 带 [ten_diary_1] 引用', body.includes('[ten_diary_1]'))
 
 console.log('\n[Diary Generation] 幂等与版本')
 
-const again = await generateDiary(db, { scope: { contactId: 'ct_diary_a' }, date: '2026-11-09', now })
+const again = await generateDiary(db, { scope, date: '2026-11-09', now })
 eq('同一天重跑仍是版本 1', again.version, 1)
 eq('同一天重跑不新增版本', again.updated, false)
-eq('同一天重跑仍只有一条日记', listDiaries(db, { contactId: 'ct_diary_a' }).length, 1)
+eq('同一天重跑仍只有一条日记', listDiaries(db, { contactId: 'ct_diary_a', access: scope }).length, 1)
 
-insertEvent('evt_diary_2', '下午又聊到茶具', '2026-11-09T14:00:00.000Z', ['ct_diary_a'])
-const third = await generateDiary(db, { scope: { contactId: 'ct_diary_a' }, date: '2026-11-09', now: new Date('2026-11-09T15:00:00.000Z') })
+await insertEvent('evt_diary_2', '下午又聊到茶具', '2026-11-09T14:00:00.000Z', ['ct_diary_a'])
+const third = await generateDiary(db, { scope, date: '2026-11-09', now: new Date('2026-11-09T15:00:00.000Z') })
 eq('新增内容后版本 2', third.version, 2)
 eq('版本 2 updated=true', third.updated, true)
-ok('版本 2 含新事件', (readDiary(db, first.diaryId as string)?.version?.body ?? '').includes('茶具'))
-eq('旧版本 1 仍可读', readDiary(db, first.diaryId as string, 1)?.version?.version, 1)
+ok('版本 2 含新事件', (readDiary(db, first.diaryId as string, null, scope)?.version?.body ?? '').includes('茶具'))
+eq('旧版本 1 仍可读', readDiary(db, first.diaryId as string, 1, scope)?.version?.version, 1)
 
 console.log('\n[Diary Generation] 无内容与 Scope 隔离')
 
-const empty = await generateDiary(db, { scope: { contactId: 'ct_diary_a' }, date: '2026-11-01', now })
+const empty = await generateDiary(db, { scope, date: '2026-11-01', now })
 eq('没有内容的日期 skipped', empty.skipped, 'no-content')
 ok('skipped 时不生成 diaryId', empty.diaryId === null)
 
 const otherScope = await generateDiary(db, {
-  scope: { contactId: 'ct_diary_b' },
+  scope: { ...scope, contactId: 'ct_diary_b' },
   date: '2026-11-09',
   now,
 })
 eq('Contact B 看不到 Contact A 的内容', otherScope.skipped, 'no-content')
 
-const roomDiary = await generateDiary(db, { scope: { roomId: 'rm_diary_1' }, date: '2026-11-09', now })
-ok('Room 日记不看 Contact 私有内容', roomDiary.skipped === 'no-content' || roomDiary.diaryId !== first.diaryId)
+const roomDiary = await generateDiary(db, { scope: { surface: 'group', platform: 'qq', roomId: 'rm_diary_1',
+  sessionRef: 'qq-group-20001-50001', qqAccountId: '20001', isCurrent: () => true }, date: '2026-11-09', now })
+ok('Room 日记不看 Contact 私有内容', roomDiary.skipped === 'no-content' && roomDiary.diaryId === null)
 
 console.log('\n[Diary Generation] Decision Receipt')
 

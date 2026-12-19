@@ -1,9 +1,8 @@
 {
   "name": "dsh-psyche-contract",
-  "version": "0.0.1",
-  "private": true,
+  "version": "0.0.4",
   "type": "module",
-  "description": "灵伴套装唯一公共契约：类型、事件名、服务接口、错误码。零运行时依赖。",
+  "description": "心灵套装唯一公共契约：类型、事件名、服务接口、错误码。零运行时依赖。",
   "license": "MIT",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

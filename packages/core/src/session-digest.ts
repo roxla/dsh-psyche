@@ -16,6 +16,7 @@
  *      重放同一 job 的提交直接返回既有摘要。
  */
 
+import { referencesWithdrawnSource } from './erase-projections.js'
 import { createHash } from 'node:crypto'
 import { normalizePlatform, parseIsoInstant } from './iso-instant.js'
 
@@ -42,13 +43,29 @@ export const DIGEST_RANGE_VERSION = 'digest-v4'
 const RANGE_VERSION_DEFAULT = DIGEST_RANGE_VERSION
 
 /**
- * 稳定轮次身份的形状：`turn@<该轮 turn/start 的宿主 seq>`。
+ * 稳定轮次身份的形状。
+ *
+ * - `turn@<宿主 seq>`：桌面会话，一轮以宿主 `turn/start` 的 seq 命名。
+ * - `qq-turn:<32 hex>`：QQ 群「发言轮」（第 31 轮裁定）。同一账号、同一群内发言人不变即
+ *   续接同一轮，换人开新轮；id 由「账号化 session_ref + 该轮首条 message_id」的哈希得出，
+ *   所以重连重放、分批到达都能得到同一个 id。
  *
  * 为什么不是会话内的 turn 号：turn 号在会话内单调、但插件重启后无法从内存恢复
  * 对应关系，历史行也没法证明归属。宿主事件 seq 在同一会话里单调且不复用（第 80/8
  * 轮探针：16 份日志 0 重复、0 逆序），再加上 session_ref 才能唯一定位一轮。
  */
-const STABLE_TURN_ID = /^turn@(\d+)$/
+const STABLE_TURN_ID = /^(?:turn@(\d+)|qq-turn:[0-9a-f]{32})$/
+
+/**
+ * 这一轮是不是账号作用域的 QQ 群「发言轮」。
+ *
+ * 第 33 轮裁定 B 第 1 条：只有群发言轮改用「落库顺序 + 封存时分配消费序号」，
+ * 桌面会话的 `turn@N` 语义原样保留。群轮次的身份是哈希，没有自带轮号，所以任何
+ * 「拿轮号当消费序号」的地方都必须先按这个判据分流。
+ */
+function isGroupSpeechTurn(turnId: string): boolean {
+  return turnId.startsWith('qq-turn:')
+}
 
 /**
  * 「封存之后才出现的素材」的登记原因（写进 `quarantined_sources.reason`）。
@@ -307,6 +324,8 @@ export interface CompleteDigestInput {
   readonly bodyJson: string
   readonly sourceIds: readonly string[]
   readonly now: Date
+  /** Recheck the originating authorization while holding the settlement transaction. */
+  readonly authorize?: () => boolean
   /** 跑完但没有值得记的变化时用 `no_change`，它同样算处理完、也推水位。 */
   readonly outcome?: 'succeeded' | 'no_change'
   /**
@@ -317,7 +336,7 @@ export interface CompleteDigestInput {
 }
 
 export interface CompleteDigestResult {
-  readonly status: 'completed' | 'replayed' | 'not-running' | 'lease-lost' | 'version-mismatch' | 'sealed-inputs-changed'
+  readonly status: 'completed' | 'replayed' | 'not-running' | 'lease-lost' | 'version-mismatch' | 'sealed-inputs-changed' | 'authorization-changed'
   readonly digest: SessionDigestRow | null
   /** 本次提交之后的续排结果，供调用方记诊断；不写库。 */
   readonly replan: DigestReplanOutcome
@@ -416,6 +435,9 @@ export function completeDigestJob(input: CompleteDigestInput): CompleteDigestRes
   /** 事务里读到的 binding_id，续排时要用（`job` 是闭包局部变量，外面看不到）。 */
   let completedBindingId = ''
   const completed = db.transaction(() => {
+    if ((input.authorize && !input.authorize()) || referencesWithdrawnSource(db, input.sourceIds, [], jobId)) {
+      return { status: 'authorization-changed', digest: null } as const
+    }
     const settlement = settleDigestJobSuccess({
       db,
       jobId,
@@ -643,7 +665,8 @@ export function pendingDigestCount(db: DigestDb, bindingId: string): number {
 /** 读取某条任务关联的摘要（没有就返回 null）。 */
 export function readDigestOfJob(db: DigestDb, jobId: string): SessionDigestRow | null {
   const row = db.get<RawDigestRow>(`SELECT * FROM session_digests WHERE job_id = ?`, [jobId])
-  return row === undefined ? null : toDigestRow(row)
+  if (!row || referencesWithdrawnSource(db, [], [], jobId)) return null
+  return toDigestRow(row)
 }
 
 /** 一批至少要攒够多少个有效轮才值得摘要。 */
@@ -798,6 +821,9 @@ export const DIGEST_EXCLUDED_UNITS: Readonly<Record<string, 'rows' | 'turns'>> =
   crossesBinding: 'turns',
   // C2-1b：一轮里混有不可信时间的行 → 无法证明整轮归属，保守排除（不拿落库时间当证据）。
   unprovableSpan: 'turns',
+  // C2-2（第 33 轮裁定 B 第 1 条）：群发言轮的最后一条还是开放轮（同一个人可能继续说），
+  // 封存它会让之后合法的续接永远落在水位之前。开放轮按轮只排除一次。
+  openTurn: 'turns',
   // C2-2（第 85/8 轮 R2）：来源被隔离（人工注入隔离 / 封存后迟到待复查），整行不当证据。
   quarantined: 'rows',
 }
@@ -818,9 +844,19 @@ interface SealedInputRow {
   readonly capturedAt: string
 }
 
+/**
+ * 轮次的**同会话内落库顺序**，只用来给「还没有消费序号」的轮次排序兜底。
+ *
+ * 第 33 轮裁定 B 第 1 条：桌面轮仍按 `turn@N` 比较；群发言轮的 id 是哈希、没有轮号，
+ * 所以这里返回 `MAX_SAFE_INTEGER`——调用方按来源行的 `rowid` 顺序拿到轮次列表，稳定排序
+ * 会保留这个顺序。**不要**再用它当 `from/to_consumption_seq` 或水位边界：群轮次的
+ * 消费序号一律以 `digest_turn_seq` 为准（裁定 B 第 2 条）。
+ */
 function digestTurnOrdinal(turnId: string): number {
   const matched = STABLE_TURN_ID.exec(turnId)
-  return matched === null ? Number.MAX_SAFE_INTEGER : Number(matched[1])
+  if (matched === null) return Number.MAX_SAFE_INTEGER
+  const ordinal = matched[1]
+  return ordinal === undefined ? Number.MAX_SAFE_INTEGER : Number(ordinal)
 }
 
 function hashSealedInput(turnId: string, row: SealedInputRow): string {
@@ -932,6 +968,53 @@ export function hasQuarantinedSeal(db: DigestDb, bindingId: string): boolean {
   return typeof row?.n === 'number' && row.n > 0
 }
 
+/**
+ * 第 33 轮裁定 B 第 2 条：消费序号由「轮次 ↔ 序号」的持久映射分配，不按轮号推算。
+ *
+ * - 已有映射一律复用（重放、重启、重新规划都拿到同一个号）；
+ * - 新轮次按调用方给的顺序（同一会话内 = 来源行 `rowid` 顺序）从 `MAX+1` 起连续追加；
+ * - 必须在封存所在的同一个事务里调用，否则「号分配了、素材没封」会留下无法解释的空洞。
+ *
+ * 群发言轮的 id 是哈希，没有轮号可用——这正是裁定 B 要替换掉的旧做法
+ * （`digestTurnOrdinal` 对群轮次返回 NaN，会把 `from/to` 写成非法值）。
+ */
+function allocateDigestTurnSeqs(input: {
+  db: DigestDb
+  bindingId: string
+  sessionRef: string
+  turnIds: readonly string[]
+  nowIso: string
+}): Map<string, number> {
+  const { db, bindingId, sessionRef, turnIds, nowIso } = input
+  const seqByTurn = new Map<string, number>()
+  for (const row of db.all<{ turn_id?: string | null; consumption_seq?: number | null }>(
+    `SELECT turn_id, consumption_seq FROM digest_turn_seq WHERE binding_id = ? AND session_ref = ?`,
+    [bindingId, sessionRef],
+  )) {
+    seqByTurn.set(String(row.turn_id ?? ''), Number(row.consumption_seq ?? 0))
+  }
+  // 触发器 `trg_digest_turn_seq_strict_append` 按 **binding** 维度的 MAX+1 校验，
+  // 所以上界也必须按绑定取，不能只看本会话（同一绑定理论上只有一个 session_ref，但不靠假设）。
+  const maxRow = db.get<{ top?: number | null }>(
+    `SELECT MAX(consumption_seq) AS top FROM digest_turn_seq WHERE binding_id = ?`,
+    [bindingId],
+  )
+  let maxSeq = Number(maxRow?.top ?? 0)
+  if (!Number.isSafeInteger(maxSeq) || maxSeq < 0) maxSeq = 0
+
+  for (const turnId of turnIds) {
+    if (seqByTurn.has(turnId)) continue
+    maxSeq += 1
+    db.run(
+      `INSERT INTO digest_turn_seq (binding_id, session_ref, turn_id, consumption_seq, assigned_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      [bindingId, sessionRef, turnId, maxSeq, nowIso],
+    )
+    seqByTurn.set(turnId, maxSeq)
+  }
+  return seqByTurn
+}
+
 function sealDigestJobInputs(input: {
   db: DigestDb
   jobId: string
@@ -947,6 +1030,8 @@ function sealDigestJobInputs(input: {
   onlyTurns?: ReadonlySet<string>
 }): { sealed: boolean; latePending: number } {
   const { db, jobId, bindingId, sessionRef, sealed, nowIso } = input
+  // 群发言轮的 ordinal 一律是 MAX_SAFE_INTEGER，稳定排序会保留 `sealed` 的插入顺序，
+  // 也就是来源行的 `rowid` 顺序（裁定 B 第 1 条）。桌面轮仍按 `turn@N` 升序。
   const turnIds = [...sealed.keys()]
     .filter((turnId) => input.onlyTurns === undefined || input.onlyTurns.has(turnId))
     .sort((a, b) => digestTurnOrdinal(a) - digestTurnOrdinal(b))
@@ -982,8 +1067,13 @@ function sealDigestJobInputs(input: {
   )) {
     existing.set(String(row.turn_id), Number(row.consumption_seq))
   }
-  let maxSeq = 0
-  for (const value of existing.values()) if (value > maxSeq) maxSeq = value
+  // 与 `trg_digest_turn_seq_strict_append` 对齐：上界按绑定取 MAX，而不是只看本会话。
+  const maxRow = db.get<{ top?: number | null }>(
+    `SELECT MAX(consumption_seq) AS top FROM digest_turn_seq WHERE binding_id = ?`,
+    [bindingId],
+  )
+  let maxSeq = Number(maxRow?.top ?? 0)
+  if (!Number.isSafeInteger(maxSeq) || maxSeq < 0) maxSeq = 0
 
   let ordinal = 0
   let minConsumption = Number.POSITIVE_INFINITY
@@ -1208,6 +1298,8 @@ function findLateCaptureHits(
 
     let maxSealedOrdinal = 0
     for (const turnId of seqByTurn.keys()) {
+      // 群发言轮没有轮号（`digestTurnOrdinal` 返回 MAX_SAFE_INTEGER），不能拿来当边界。
+      if (isGroupSpeechTurn(turnId)) continue
       maxSealedOrdinal = Math.max(maxSealedOrdinal, digestTurnOrdinal(turnId))
     }
 
@@ -1263,6 +1355,10 @@ function findLateCaptureHits(
       // 恰恰是最需要被记下来的一类（这些历史轮次根本没拿到消费序号，说明它们被跳过了）。
       // 判据只用「有没有封存边界」：jobs 这一层已按 input_count IS NOT NULL 过滤，
       // 所以只要 maxSealedOrdinal > 0 就存在可比较的边界。
+      //
+      // 群发言轮反过来：没有消费序号说明它还没闭合、本来就要等下一批（裁定 B 第 1 条），
+      // 不是历史遗漏。把它们登记成迟到会永久隔离掉正常待摘的轮次。
+      if (isGroupSpeechTurn(turnId)) continue
       if (digestTurnOrdinal(turnId) >= maxSealedOrdinal) continue
       const boundaryJob = jobs[jobs.length - 1]
       hits.push({
@@ -1425,13 +1521,16 @@ function planDigestJobInner(input: PlanDigestInput): PlanDigestResult {
       origin?: string | null
       text?: string | null
       time_source?: string | null
+      event_at?: string | null
       interrupted?: string | number | null
     }
     const rows = db.all<SourceRow>(
       `SELECT source_id, turn_id, captured_at, persona_id, platform, origin, text,
               json_extract(metadata, '$.dsh.timeSource') AS time_source,
+              json_extract(metadata, '$.dsh.eventAt') AS event_at,
               json_extract(metadata, '$.dsh.interrupted') AS interrupted
-         FROM sources WHERE session_ref = ?`,
+         FROM sources WHERE session_ref = ?
+        ORDER BY rowid`,
       [sessionRef],
     )
 
@@ -1456,6 +1555,10 @@ function planDigestJobInner(input: PlanDigestInput): PlanDigestResult {
     let afterWindow = 0
     let quarantinedRows = 0
     const candidateTurnSet = new Set<string>()
+    // 裁定 B 第 1 条：同一会话内只按「首次落库顺序」排序。`rows` 已按 rowid 升序取出，
+    // 这里记下每个稳定轮次第一次出现的位置；群发言轮没有自带轮号，这是它唯一的顺序来源。
+    const turnOrder: string[] = []
+    const seenTurns = new Set<string>()
     const turnFlags = new Map<
       string,
       {
@@ -1479,7 +1582,15 @@ function planDigestJobInner(input: PlanDigestInput): PlanDigestResult {
       }
       // 严格解析失败（含 null / 非法日历 / 缺时区）一律不算可信时间。
       const capturedMs = parseIsoInstant(row.captured_at)
-      const trusted = row.time_source === 'event' && capturedMs !== null
+      // 第 24 轮（评审第 25 轮第 3 条）：QQ 来源光有 `timeSource='event'` 不够——
+      // 历史行可能是「把接收时间写进 captured_at 却标成 event」，所以还要求
+      // `metadata.dsh.eventAt` 可解析且与 `captured_at` 同刻，才算可追溯的事件时间。
+      const eventAtMs = parseIsoInstant(row.event_at)
+      const needsEventAt = normalizePlatform(row.platform) === 'qq'
+      const trusted =
+        row.time_source === 'event' &&
+        capturedMs !== null &&
+        (!needsEventAt || (eventAtMs !== null && eventAtMs === capturedMs))
       const inWindow = capturedMs !== null && capturedMs >= windowFromMs && capturedMs < windowToMs
       const turnId = typeof row.turn_id === 'string' ? row.turn_id : null
 
@@ -1497,6 +1608,10 @@ function planDigestJobInner(input: PlanDigestInput): PlanDigestResult {
         unstableTurnId += 1
         if (!trusted) legacyRows += 1
         continue
+      }
+      if (!seenTurns.has(turnId)) {
+        seenTurns.add(turnId)
+        turnOrder.push(turnId)
       }
       // C2-1b 第 3 条：一轮的行必须全部落在同一个绑定窗口里。这里记录这一轮**可信**行的
       // 时间跨度，后面据此判断它有没有跨过窗口边界。
@@ -1526,17 +1641,19 @@ function planDigestJobInner(input: PlanDigestInput): PlanDigestResult {
         }
         turnFlags.set(turnId, span)
       }
-      if (!trusted) legacyRows += 1
-      if (inWindow) {
-        candidateRows += 1
-        candidateTurnSet.add(turnId)
+      if (!trusted) {
+        legacyRows += 1
+        continue
       }
-      if (!trusted) continue
       if (!inWindow) {
         if (capturedMs < windowFromMs) beforeWindow += 1
         else afterWindow += 1
         continue
       }
+      // 候选行只在「时间可追溯 + 落在绑定窗口内」之后才计数：
+      // 缺 eventAt 的 QQ 旧行不能先混进候选再在别处被拦。
+      candidateRows += 1
+      candidateTurnSet.add(turnId)
       if (row.persona_id !== scopePersona) {
         wrongPersona += 1
         continue
@@ -1576,6 +1693,14 @@ function planDigestJobInner(input: PlanDigestInput): PlanDigestResult {
       turnFlags.set(turnId, flags)
     }
 
+    // 第 33 轮裁定 B 第 1 条：群发言轮的「最后一条」是开放轮——同一个人可能继续说，
+    // 现在封存它，之后合法的续接会落在已推进的水位之前，永远进不了摘要（且全程绿灯）。
+    // 群轮次只按发言人变化切分，所以开放轮最多一个：按落库顺序最后一个群轮次。
+    let openGroupTurnId: string | null = null
+    for (const turnId of turnOrder) {
+      if (isGroupSpeechTurn(turnId)) openGroupTurnId = turnId
+    }
+
     const candidateTurns = candidateTurnSet.size
     let effectiveTurns = 0
     let missingUserText = 0
@@ -1584,7 +1709,12 @@ function planDigestJobInner(input: PlanDigestInput): PlanDigestResult {
     let interruptedSelf = 0
     let crossesBinding = 0
     let unprovableSpan = 0
-    for (const [turnId, flags] of turnFlags.entries()) {
+    let openTurn = 0
+    // 这一批真正可以进入摘要的轮次，按落库顺序排队（裁定 B 第 1 条）。
+    const eligibleTurns: string[] = []
+    for (const turnId of turnOrder) {
+      const flags = turnFlags.get(turnId)
+      if (flags === undefined) continue
       // 只统计在窗口里有行的轮次：窗口外的轮次不是这个绑定的素材。
       if (!candidateTurnSet.has(turnId)) continue
       // 第 76/8 轮第 2 条：这一轮混有不可信时间的行 → 无法证明整轮归属，保守排除。
@@ -1597,8 +1727,25 @@ function planDigestJobInner(input: PlanDigestInput): PlanDigestResult {
         crossesBinding += 1
         continue
       }
-      if (flags.user && flags.self) effectiveTurns += 1
-      else if (flags.user && flags.selfInterrupted) interruptedSelf += 1
+      if (isGroupSpeechTurn(turnId)) {
+        // 群轮次只装用户发言（群里的助手回复不走这条落库路径），所以资格口径是
+        // 「有用户正文 + 已闭合」，不能沿用桌面会话的「问 + 最终答」。
+        if (turnId === openGroupTurnId) {
+          openTurn += 1
+          continue
+        }
+        if (flags.user) {
+          effectiveTurns += 1
+          eligibleTurns.push(turnId)
+        } else {
+          missingUserText += 1
+        }
+        continue
+      }
+      if (flags.user && flags.self) {
+        effectiveTurns += 1
+        eligibleTurns.push(turnId)
+      } else if (flags.user && flags.selfInterrupted) interruptedSelf += 1
       else if (flags.user) missingSelfText += 1
       else if (flags.self || flags.selfInterrupted) missingUserText += 1
       else missingBothText += 1
@@ -1618,6 +1765,7 @@ function planDigestJobInner(input: PlanDigestInput): PlanDigestResult {
       interruptedSelf,
       crossesBinding,
       unprovableSpan,
+      openTurn,
       quarantined: quarantinedRows,
     }
 
@@ -1677,10 +1825,9 @@ function planDigestJobInner(input: PlanDigestInput): PlanDigestResult {
     // 第 87/8 轮方案 B：唯一有效水位是消费序号水位 `committed_consumption_seq`；
     // 旧的 `committed_to_seq` 从此只读保留（既有读方还在用），不再由摘要路径推进。
     //
-    // 待摘要素材不能再写 `effectiveTurns - watermark`：水位换了单位之后两者不可相减。
-    // 消费序号只数「真正被封存过的轮」，被排除的轮（缺文本、跨窗口、隔离）不占号，
-    // 减法会让轮号与序号漂移，把已经摘要过的轮再算一遍。所以改成
-    // 「还没有消费序号映射的候选轮才是新素材」，区间边界仍落在轮号上。
+    // 第 33 轮裁定 B：`from/to_consumption_seq` 必须**就是消费序号本身**，不能再拿轮号
+    // 推算（群发言轮的 id 是哈希，旧写法会得到 NaN）。待摘要素材 = 「有资格进摘要、但
+    // 还没有消费序号映射」的轮次；映射在这里分配，与封存同事务（第 2 条）。
     const seqByTurn = new Map<string, number>()
     for (const row of db.all<{ turn_id?: string | null; consumption_seq?: number | null }>(
       `SELECT turn_id, consumption_seq FROM digest_turn_seq WHERE binding_id = ?`,
@@ -1688,20 +1835,12 @@ function planDigestJobInner(input: PlanDigestInput): PlanDigestResult {
     )) {
       seqByTurn.set(String(row.turn_id ?? ''), Number(row.consumption_seq ?? 0))
     }
-    let watermarkOrdinal = 0
-    for (const [turnId, seq] of seqByTurn) {
-      if (seq <= watermark) {
-        watermarkOrdinal = Math.max(watermarkOrdinal, digestTurnOrdinal(turnId))
-      }
-    }
-    const unsealedTurns = [...turnFlags.entries()]
-      .filter(([turnId]) => !seqByTurn.has(turnId))
-      .sort((a, b) => digestTurnOrdinal(a[0]) - digestTurnOrdinal(b[0]))
-    const pendingTurns = unsealedTurns.filter(([, flags]) => flags.user && flags.self).length
+    const batchTurnIds = eligibleTurns.filter((turnId) => !seqByTurn.has(turnId))
+    const pendingTurns = batchTurnIds.length
 
     // 第 87/8 轮方案 B + R3：水位之后只要还有「已封存但没提交」的轮次，就是空洞。
     //
-    // 空洞不能靠「往后规划一段新区间」来补：封存是按轮号升序分配消费序号的，后段先封存
+    // 空洞不能靠「往后规划一段新区间」来补：封存是按落库顺序分配消费序号的，后段先封存
     // 就会拿到紧接水位之后的号，被当成「已消费」直接推过去——原本那几轮永远进不了摘要。
     // 所以空洞只由它自己那条任务修复（重试 / 续租 / 人工裁决），规划在这里停下，
     // 不新建区间；这正是 R3「优先复用原任务记录，不得重新选材或重新分配序号」。
@@ -1792,14 +1931,34 @@ function planDigestJobInner(input: PlanDigestInput): PlanDigestResult {
       }
     }
 
-    // 区间边界同样落在轮号上：只有「还没有消费序号」的候选轮才是这一批的新素材。
-    // 空洞（已有号但没提交）在上面的 `sealedAhead` 分支就停住了，这里只会是「水位之后
-    // 全部还没封存」的连续新素材，区间取第一轮到最后一轮。
-    const firstUnsealed = unsealedTurns[0]?.[0] ?? null
-    const lastUnsealed = unsealedTurns[unsealedTurns.length - 1]?.[0] ?? null
-    const fromSeq = firstUnsealed === null ? watermarkOrdinal + 1 : digestTurnOrdinal(firstUnsealed)
-    const toSeq = lastUnsealed === null ? fromSeq - 1 : digestTurnOrdinal(lastUnsealed)
-    if (toSeq < fromSeq) {
+    // 区间边界 = 这一批轮次**分配到的消费序号**的首尾（裁定 B 第 2 条）。
+    //
+    // 分配就在这个事务里做完：先给「还没有号」的轮次按落库顺序发 `MAX+1..MAX+n`，
+    // 再入队、再封存。三件事同事务意味着要么全成要么全不成——不会出现「号占了、素材没封」
+    // 的空洞，也不会出现「素材封了、号还没落」的短号。
+    // 空洞（已有号但没提交）在上面的 `aheadSeqs` 分支就停住了，这里只会是连续新素材。
+    if (batchTurnIds.length === 0) {
+      return {
+        status: 'below-threshold',
+        watermark,
+        pendingTurns,
+        job: null,
+        latePendingReview,
+        latePendingReviewAdded: latePendingReview,
+        latePendingReviewTotal: countLateCapturePending(db),
+        diagnostics,
+      }
+    }
+    const allocated = allocateDigestTurnSeqs({
+      db,
+      bindingId,
+      sessionRef,
+      turnIds: batchTurnIds,
+      nowIso: input.now.toISOString(),
+    })
+    const fromSeq = allocated.get(batchTurnIds[0] as string)
+    const toSeq = allocated.get(batchTurnIds[batchTurnIds.length - 1] as string)
+    if (fromSeq === undefined || toSeq === undefined || toSeq < fromSeq) {
       return {
         status: 'below-threshold',
         watermark,
@@ -1816,8 +1975,8 @@ function planDigestJobInner(input: PlanDigestInput): PlanDigestResult {
       // 入队是幂等的：同区间同版本会拿回既有的那条任务。既有任务若已封存（input_count
       // 非空），再次「封存」等于往封好的集合里追加素材——那是 R1 明令禁止的。所以两条路
       // 必须分开：新建的才封存，拿回来的只登记迟到素材（第 85/8 轮 R2 第 1、2 行）。
-      // 「没有消费序号的轮」就是这一批要新封的轮次：有号的说明已经进过某个任务的封存集合。
-      const unsealedTurnIds = new Set(unsealedTurns.map(([turnId]) => turnId))
+      // 只封这一批（`batchTurnIds`）：开放轮、缺文本轮、跨窗口轮都没有号，不能顺手带进来。
+      const unsealedTurnIds = new Set(batchTurnIds)
       const sealOutcome = sealDigestJobInputs({
         db,
         jobId: enqueued.job.jobId,
@@ -2073,6 +2232,21 @@ export interface ResumeDigestInput {
   readonly now: Date
   readonly autoEnabled?: boolean
   readonly minTurns?: number
+  /**
+   * 入口闸的补充条件（第 37 轮评审第 2 条）：启动恢复也是「新建作业」的一条路径，
+   * 必须复用与生产入口同一组条件（群仍允许、账号一致、路由可用）。
+   *
+   * 传 null/不传表示不过滤；回调抛错按「不允许」处理（失败关闭）。
+   */
+  readonly allowBinding?: ((binding: ResumeDigestBindingScope) => boolean) | null
+}
+
+/** 启动恢复时交给闸门的绑定作用域（与绑定行自身字段一致，不缺参）。 */
+export interface ResumeDigestBindingScope {
+  readonly bindingId: string
+  readonly sessionRef: string
+  readonly personaId: string
+  readonly platform: string
 }
 
 export interface ResumedDigestBinding {
@@ -2088,6 +2262,8 @@ export interface ResumeDigestResult {
   readonly results: readonly ResumedDigestBinding[]
   /** 本次恢复顺手冻结的任务条数（封存素材已被改动，等人工复查）。 */
   readonly quarantined: number
+  /** 本次因入口条件不满足而跳过的绑定数（第 37 轮评审第 2 条）。 */
+  readonly skippedByScope?: number
   /** 本次恢复顺手登记的「封存后迟到素材」条数（第 85/8 轮 R2）。 */
   readonly latePendingReview: number
   /** 本次启动恢复新补登记的条数（第 86/8 轮补偿入口）。 */
@@ -2167,10 +2343,32 @@ export function resumeDigestBacklog(input: ResumeDigestInput): ResumeDigestResul
   const legacyBlocked: ResumedLegacyBlocked[] = []
   let planned = 0
   let latePendingReview = 0
+  let skippedByScope = 0
   for (const row of rows) {
     const bindingId = String(row.binding_id ?? '')
     const sessionRef = typeof row.session_ref === 'string' ? row.session_ref : ''
     if (bindingId === '' || sessionRef === '') continue
+    // 启动恢复同样要过生产入口那组条件（第 37 轮评审第 2 条）：
+    // 群会话没有活 Agent 时，这里同样读不到路由，不能绕过入口自己建作业。
+    if (input.allowBinding !== undefined && input.allowBinding !== null) {
+      let allowed = false
+      try {
+        allowed =
+          input.allowBinding({
+            bindingId,
+            sessionRef,
+            personaId: String(row.persona_id ?? ''),
+            platform: String(row.platform ?? ''),
+          }) === true
+      } catch {
+        // 闸门抛错不能当成放行：宁可这次少补一条，也不要建出跑不动的作业。
+        allowed = false
+      }
+      if (!allowed) {
+        skippedByScope += 1
+        continue
+      }
+    }
     const plannedOne = planEligibleDigestJob({
       db: input.db,
       bindingId,
@@ -2209,6 +2407,7 @@ export function resumeDigestBacklog(input: ResumeDigestInput): ResumeDigestResul
     latePendingReviewTotal: countLateCapturePending(input.db),
     latePendingCompensated,
     legacyBlocked,
+    skippedByScope,
   }
 }
 

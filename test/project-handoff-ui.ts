@@ -5,11 +5,17 @@
 //   ② 同一请求双击保存只产生一个修订 —— 同一 draftKey 再 POST 一次返回重放，修订数不变；
 //   ③ 重启后能按原 Checkpoint ID 和 revision 读回内容 —— 关库重开后 GET 仍读出原文。
 import assert from 'node:assert/strict'
+import { generateKeyPairSync } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { migrate, openDatabase } from '../dist/lib/adapter.js'
 import { registerProjectHandoffRoutes } from '../dist/lib/project-handoff-routes.js'
+import { OwnerHttpAuthority } from '../dist/lib/owner-http.js'
+import { EcosystemOwner } from '../dist/lib/ecosystem-owner.js'
+import { AdminTokenHolder } from '../dist/lib/qq-admin-auth.js'
+import { sendJson } from '../dist/lib/bootstrap-http.js'
+import { createOwnerHttpClient } from '../tools/lib/owner-http-client.mjs'
 
 let passed = 0
 const test = async (name: string, fn: () => void | Promise<void>): Promise<void> => {
@@ -87,41 +93,40 @@ interface Harness {
 }
 
 function harnessOf(db: Db): Harness {
+  const identities = new Map<string, object>()
   const routes = registerProjectHandoffRoutes({
     ready: Promise.resolve(true),
     db: () => db,
+    desktopIdentity: (id: string) => {
+      if (!id.startsWith('sess-') || id === 'sess-untrusted') return null
+      if (!identities.has(id)) identities.set(id, {})
+      return identities.get(id) ?? null
+    },
     unavailable: () => null,
     logger: { warn() {} },
-    send: (response: any, statusCode: number, body: unknown) => {
-      response.status = statusCode
-      response.body = body
-    },
-    sendJson: (response: any, body: unknown) => {
-      response.status = 200
-      response.body = body
-    },
+    send: sendJson,
+    sendJson: (response, body) => sendJson(response, 200, body),
     readJsonBody: async (request: any) => (request.body ?? {}) as Record<string, unknown>,
   })
-  const byPath = (suffix: string) => {
-    const found = routes.find((route) => route.path === `/api/psyche/project-handoff${suffix}`)
-    assert.ok(found, `找不到路由 ${suffix}`)
-    return found
-  }
-  const invoke = async (suffix: string, request: any): Promise<Reply> => {
-    const route = byPath(suffix)
-    const response: any = { status: 0, body: null }
-    await route.handler(request, response)
-    return { status: response.status, body: response.body }
-  }
+  const keys = generateKeyPairSync('ed25519')
+  const authority = new OwnerHttpAuthority(new EcosystemOwner(keys.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url')), new AdminTokenHolder())
+  for (const route of routes) authority.register(route)
+  const client = createOwnerHttpClient(keys.privateKey, async (url, method, body, headers) => {
+    const response = { statusCode: 0, body: null, end(value: string) { this.body = JSON.parse(value) } }
+    await authority.gateway().handler({ url, method, body, headers: { host: '127.0.0.1:32100', ...headers } }, response)
+    return { status: response.statusCode, body: response.body }
+  })
+  const invoke = async (request: any): Promise<Reply> =>
+    client.call(request.url, { method: request.method, body: request.body ?? null, token: await client.session() })
   return {
     preview: (sessionId: string, branchKey?: string) =>
-      invoke('/preview', {
+      invoke({
         method: 'POST',
         url: '/api/psyche/project-handoff/preview',
         body: branchKey === undefined ? { sessionId } : { sessionId, branchKey },
       }),
-    save: (body: Record<string, unknown>) => invoke('/save', { method: 'POST', url: '/api/psyche/project-handoff/save', body }),
-    read: (query: string) => invoke('', { method: 'GET', url: `/api/psyche/project-handoff${query}` }),
+    save: (body: Record<string, unknown>) => invoke({ method: 'POST', url: '/api/psyche/project-handoff/save', body }),
+    read: (query: string) => invoke({ method: 'GET', url: `/api/psyche/project-handoff${query}` }),
   }
 }
 
@@ -164,7 +169,7 @@ async function main(): Promise<void> {
     await test('保存产生 revision 1，并回传 checkpointId', async () => {
       const reply = await ui.save({
         draftKey,
-        canonicalName: '灵伴',
+        canonicalName: '心灵',
         workspaceKey: 'ws-ui',
         branchKey: 'main',
         currentGoal: '做完手动交接 UI',
@@ -187,7 +192,7 @@ async function main(): Promise<void> {
       const before = snapshotCounts(fixture.db)
       const reply = await ui.save({
         draftKey,
-        canonicalName: '灵伴',
+        canonicalName: '心灵',
         workspaceKey: 'ws-ui',
         branchKey: 'main',
         currentGoal: '做完手动交接 UI',
@@ -220,7 +225,7 @@ async function main(): Promise<void> {
       revision = Number(latest.body.view.headRevision)
       assert.equal(revision, 1)
 
-      const picked = await ui.read(`?checkpointId=${checkpointId}&revision=${revision}`)
+      const picked = await ui.read(`?sessionId=${sessionId}&checkpointId=${checkpointId}&revision=${revision}`)
       assert.equal(picked.status, 200, JSON.stringify(picked.body))
       assert.equal(picked.body.view.checkpointId, checkpointId)
       assert.equal(picked.body.view.headRevision, revision)
@@ -234,7 +239,7 @@ async function main(): Promise<void> {
       const reopened = await openDatabase({ file: fixture.file, driverPreference: 'auto', logger })
       try {
         const ui2 = harnessOf(reopened.db)
-        const picked = await ui2.read(`?checkpointId=${checkpointId}&revision=${revision}`)
+        const picked = await ui2.read(`?sessionId=${sessionId}&checkpointId=${checkpointId}&revision=${revision}`)
         assert.equal(picked.status, 200, JSON.stringify(picked.body))
         assert.equal(picked.body.view.revision.currentGoal, '做完手动交接 UI')
         assert.deepEqual(picked.body.view.revision.completed, ['路由三条', '客户端按钮'])
@@ -242,7 +247,7 @@ async function main(): Promise<void> {
         // 所以用「不存在的 draftKey」等价验证 —— 真实重启后旧键必然落到这个分支。
         const stale = await ui2.save({
           draftKey: 'drf_never_issued',
-          canonicalName: '灵伴',
+          canonicalName: '心灵',
           branchKey: 'main',
           currentGoal: 'x',
           completed: [],
@@ -260,9 +265,16 @@ async function main(): Promise<void> {
       const none = await ui.read('?sessionId=sess-never-bound')
       assert.equal(none.status, 200)
       assert.equal(none.body.bound, false)
-      const missing = await ui.read(`?checkpointId=${checkpointId}&revision=99`)
+      const missing = await ui.read(`?sessionId=${sessionId}&checkpointId=${checkpointId}&revision=99`)
       assert.equal(missing.status, 404)
       assert.equal(missing.body.code, 'E_NOT_FOUND')
+    })
+
+    await test('未获宿主确认的会话不能预览或借检查点 ID 读取其他项目', async () => {
+      seedSource(fixture.db, 'src_untrusted', 'sess-untrusted')
+      assert.equal((await ui.preview('sess-untrusted')).status, 403)
+      assert.equal((await ui.read(`?checkpointId=${checkpointId}&revision=${revision}`)).status, 403)
+      assert.equal((await ui.read(`?sessionId=sess-never-bound&checkpointId=${checkpointId}&revision=${revision}`)).status, 404)
     })
 
     await test('正文与证据都为空时拒绝保存，且零写入', async () => {
@@ -270,7 +282,7 @@ async function main(): Promise<void> {
       const empty = await ui.preview(sessionId)
       const reply = await ui.save({
         draftKey: empty.body.draftKey,
-        canonicalName: '灵伴',
+        canonicalName: '心灵',
         branchKey: 'main',
         currentGoal: '',
         completed: [],
@@ -292,7 +304,7 @@ async function main(): Promise<void> {
       assert.equal(draft.body.range.fromSeq, draft.body.range.toSeq, '零证据不能推出区间')
       const reply = await ui.save({
         draftKey: draft.body.draftKey,
-        canonicalName: '灵伴',
+        canonicalName: '心灵',
         branchKey: 'no-evidence',
         currentGoal: '只写正文',
         completed: [],
@@ -314,7 +326,7 @@ async function main(): Promise<void> {
       const again = await ui.preview(sessionId)
       const reply = await ui.save({
         draftKey: again.body.draftKey,
-        canonicalName: '灵伴',
+        canonicalName: '心灵',
         workspaceKey: 'ws-ui',
         branchKey: 'main',
         currentGoal: '第二轮：仍然选同两条来源',
@@ -336,7 +348,7 @@ async function main(): Promise<void> {
       const draft = await ui.preview(sessionId)
       const first = await ui.save({
         draftKey: draft.body.draftKey,
-        canonicalName: '灵伴',
+        canonicalName: '心灵',
         workspaceKey: 'ws-ui',
         branchKey: 'main',
         currentGoal: '第一次内容',
@@ -348,7 +360,7 @@ async function main(): Promise<void> {
       const before = snapshotCounts(fixture.db)
       const second = await ui.save({
         draftKey: draft.body.draftKey,
-        canonicalName: '灵伴',
+        canonicalName: '心灵',
         workspaceKey: 'ws-ui',
         branchKey: 'main',
         currentGoal: '改过的内容',
@@ -514,6 +526,79 @@ async function main(): Promise<void> {
       assert.deepEqual(back.body.base.completed, ['main 上完成的事'])
       assert.deepEqual(back.body.base.blockers, ['main 上的阻塞'])
       assert.equal(back.body.base.itemKey, 'MAIN-1')
+      const active = await ui.preview(sessionId)
+      assert.equal(active.body.branchKey, 'feature')
+      assert.equal((await ui.save({ draftKey: active.body.draftKey, branchKey: '', currentGoal: '错误沿用' })).status, 409)
+      const general = await ui.preview(sessionId, '')
+      assert.equal(general.body.base, null)
+      const saved = await ui.save({ draftKey: general.body.draftKey, branchKey: '', currentGoal: '切回通用进度' })
+      assert.equal(saved.status, 200)
+      assert.equal((await ui.preview(sessionId)).body.branchKey, '')
+      assert.equal((await ui.preview(sessionId, 'feature')).body.base.currentGoal, 'feature 上的目标')
+    })
+    await test('手动决策可独立保存和读回，变更与超长输入不能伪装成重放', async () => {
+      const sessionId = 'sess-decisions'
+      seedSource(fixture.db, 'src_decision', sessionId)
+      const initial = await ui.preview(sessionId)
+      const input = { draftKey: initial.body.draftKey, branchKey: 'main', decisions: ['仅使用授权项目中的来源'] }
+      assert.equal((await ui.save({ ...input, decisions: ['长'.repeat(501)] })).status, 400)
+      assert.equal((await ui.save(input)).status, 200)
+      assert.equal((await ui.save({ ...input, decisions: ['不同决策'] })).status, 400)
+      // 旧来源退出最近 20 条后，下一版仍应受它的可见性约束。
+      for (let i = 0; i < 20; ++i) seedSource(fixture.db, 'src_00new_' + i, sessionId)
+      const preview = await ui.preview(sessionId, 'main')
+      assert.equal(preview.body.candidates.some((row: any) => row.sourceId === 'src_decision'), false)
+      assert.deepEqual(preview.body.base.decisions, input.decisions)
+      const carried = await ui.save({ ...input, draftKey: preview.body.draftKey })
+      assert.equal(carried.status, 200)
+      const pending = await ui.preview(sessionId, 'main')
+      assert.deepEqual(pending.body.base.decisions, input.decisions)
+      fixture.db.run('INSERT INTO quarantined_sources (source_id, reason, quarantined_at) VALUES (?, ?, ?)',
+        ['src_decision', 'fixture withdrawal', NOW])
+      assert.equal((await ui.save({ ...input, draftKey: pending.body.draftKey })).status, 403)
+      assert.equal((await ui.preview(sessionId, 'main')).body.base, null)
+    })
+    await test('通用分支重开可读回并导出已保存的确切版本', async () => {
+      const id = 'sess-ui-general'
+      seedSource(fixture.db, 'src_general', id)
+      const initial = await ui.preview(id)
+      const saved = await ui.save({ draftKey: initial.body.draftKey, branchKey: '', currentGoal: '通用进度' })
+      assert.equal(saved.status, 200)
+      const reopened = await ui.preview(id, '')
+      assert.equal(reopened.body.base.currentGoal, '通用进度')
+      const brief = await ui.read(`?sessionId=${id}&branchKey=&checkpointId=${saved.body.checkpointId}&revision=1&export=brief`)
+      assert.equal(brief.status, 200)
+      assert.match(brief.body.content, /通用进度/)
+    })
+
+    await test('撤回来源后预览、分支读回和指定版本都不给出派生正文', async () => {
+      const sessionId = 'sess-revoked-evidence'
+      seedSource(fixture.db, 'src_owner_evidence', sessionId)
+      const initial = await ui.preview(sessionId)
+      assert.equal(initial.status, 200)
+      const saved = await ui.save({ draftKey: initial.body.draftKey, branchKey: 'main', currentGoal: '受撤回证据影响的计划' })
+      assert.equal(saved.status, 200)
+      const head = `?sessionId=${sessionId}&branchKey=main`
+      const revision = `${head}&checkpointId=${saved.body.checkpointId}&revision=${saved.body.revision}`
+      assert.equal((await ui.read(revision)).body.view.revision.currentGoal, '受撤回证据影响的计划')
+      const brief = revision + '&export=brief'
+      const exported = await ui.read(brief)
+      assert.equal(exported.status, 200, JSON.stringify(exported.body))
+      assert.equal(exported.body.filename, 'project-brief.md')
+      assert.match(exported.body.content, /受撤回证据影响的计划/)
+      assert.doesNotMatch(exported.body.content, /src_owner_evidence/)
+      assert.equal((await ui.read(brief.replace('branchKey=main', 'branchKey=other'))).status, 403)
+      assert.equal((await ui.read(brief.replace(sessionId, 'sess-untrusted'))).status, 403)
+      assert.equal((await ui.read(brief.replace(sessionId, 'sess-ui-1'))).status, 403)
+      assert.equal((await ui.read(head + '&export=brief')).status, 400)
+      fixture.db.run('INSERT INTO quarantined_sources (source_id, reason, quarantined_at) VALUES (?, ?, ?)',
+        ['src_owner_evidence', 'fixture withdrawal', NOW])
+      const preview = await ui.preview(sessionId, 'main')
+      assert.equal(preview.body.base, null)
+      assert.deepEqual(preview.body.candidates, [])
+      assert.equal((await ui.read(head)).body.view, null)
+      assert.equal((await ui.read(revision)).status, 404)
+      assert.equal((await ui.read(brief)).status, 403)
     })
   } finally {
     fixture.close()

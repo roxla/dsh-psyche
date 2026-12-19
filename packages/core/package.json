@@ -3,7 +3,7 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
-  "description": "灵伴 Core：单一人格、记忆闭环、SQLite 唯一事实源。P1-1 只建骨架与插件入口。",
+  "description": "心灵 Core：单一人格、记忆闭环、SQLite 唯一事实源。P1-1 只建骨架与插件入口。",
   "license": "MIT",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

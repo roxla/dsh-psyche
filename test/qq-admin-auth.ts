@@ -54,6 +54,12 @@ function withoutHeader(name: string): Req {
   return { ...GOOD, headers }
 }
 
+function withoutOrigin(extra: Record<string, string> = {}): Req {
+  const headers: Record<string, string> = { ...GOOD.headers }
+  delete headers.origin
+  return { ...GOOD, headers: { ...headers, ...extra } }
+}
+
 function decide(request: Req, options: Record<string, unknown> = {}): string {
   return checkAdminRequest(request, { token: TOKEN, ...options } as never).code
 }
@@ -87,8 +93,19 @@ eq('AUTH-07 不接受 text/plain', decide(withHeaders({ 'content-type': 'text/pl
 eq('AUTH-07 接受带 charset 的 json', decide(withHeaders({ 'content-type': 'application/json; charset=utf-8' })), 'ok')
 eq('AUTH-05 Host 非回环被拒', decide(withHeaders({ host: 'evil.com:64155' })), 'host')
 eq('AUTH-05 Host 为空被拒', decide(withoutHeader('host')), 'host')
-eq('AUTH-04 缺 Origin 被拒', decide(withoutHeader('origin')), 'origin-missing')
+eq('AUTH-04 缺 Origin 但带令牌与 json 放行（宿主 browser.fetch 实测无 Origin）', decide(withoutOrigin()), 'ok')
+eq('AUTH-04 缺 Origin 且无令牌仍被拒', decide(withoutOrigin({ 'x-psyche-admin': '' })), 'token')
+eq('AUTH-04 缺 Origin 且非 json 仍被拒', decide(withoutOrigin({ 'content-type': 'text/plain' })), 'content-type')
 eq('AUTH-04 Origin: null 被拒', decide(withHeaders({ origin: 'null' })), 'origin-null')
+eq('AUTH-04b 跨站 Sec-Fetch-Site 被拒', decide(withHeaders({ 'sec-fetch-site': 'cross-site' })), 'fetch-site')
+eq('AUTH-04b 同站 Sec-Fetch-Site 被拒', decide(withHeaders({ 'sec-fetch-site': 'same-site' })), 'fetch-site')
+eq('AUTH-04b 缺 Origin 但 Sec-Fetch-Site 跨站仍被拒', decide(withoutOrigin({ 'sec-fetch-site': 'cross-site' })), 'fetch-site')
+eq('AUTH-04b 同源 Sec-Fetch-Site 不影响放行', decide(withHeaders({ 'sec-fetch-site': 'same-origin' })), 'ok')
+eq('AUTH-04 Origin: null 被拒', decide(withHeaders({ origin: 'null' })), 'origin-null')
+eq('AUTH-04b 跨站 Sec-Fetch-Site 被拒', decide(withHeaders({ 'sec-fetch-site': 'cross-site' })), 'fetch-site')
+eq('AUTH-04b 同站 Sec-Fetch-Site 被拒', decide(withHeaders({ 'sec-fetch-site': 'same-site' })), 'fetch-site')
+eq('AUTH-04b 缺 Origin 但 Sec-Fetch-Site 跨站仍被拒', decide(withoutOrigin({ 'sec-fetch-site': 'cross-site' })), 'fetch-site')
+eq('AUTH-04b 同源 Sec-Fetch-Site 不影响放行', decide(withHeaders({ 'sec-fetch-site': 'same-origin' })), 'ok')
 eq('AUTH-03 协议不一致被拒', decide(withHeaders({ origin: 'https://127.0.0.1:64155' })), 'origin')
 eq('AUTH-03 端口不一致被拒', decide(withHeaders({ origin: 'http://127.0.0.1:9999' })), 'origin')
 eq('AUTH-03 跨源被拒', decide(withHeaders({ origin: 'http://evil.com' })), 'origin')
@@ -108,6 +125,16 @@ eq(
   '握手：仍需回环 Host',
   decide(withHeaders({ host: 'evil.com:64155', 'x-psyche-admin-session': '1' }), { requireToken: false, requireSessionHeader: true }),
   'host',
+)
+eq(
+  '握手：缺 Origin 但带自定义头放行（宿主 browser.fetch 实测无 Origin）',
+  decide(withoutOrigin({ 'x-psyche-admin-session': '1' }), { requireToken: false, requireSessionHeader: true }),
+  'ok',
+)
+eq(
+  '握手：缺 Origin 且缺自定义头仍被拒',
+  decide(withoutOrigin(), { requireToken: false, requireSessionHeader: true }),
+  'session-header',
 )
 
 // ── 令牌生命周期（AUTH-09：重启即失效）────────────────────
@@ -136,6 +163,24 @@ const leaked = codes.some((code) => {
   return checkAdminRequest(request, { token: TOKEN }).message.includes(TOKEN)
 })
 ok('AUTH-13 说明里不含令牌', leaked === false)
+
+// ── 成功路径诊断：只分类、不判定 ──────────────────────────
+import { classifyAdminRequestOrigin } from '../dist/lib/qq-admin-auth.js'
+
+eq('诊断：同源归到 self', classifyAdminRequestOrigin(GOOD), { origin: 'self', fetchSite: 'none' })
+eq('诊断：缺 Origin 归到 absent', classifyAdminRequestOrigin(withoutOrigin()), { origin: 'absent', fetchSite: 'none' })
+eq('诊断：Origin: null 单列一档', classifyAdminRequestOrigin(withHeaders({ origin: 'null' })), { origin: 'null', fetchSite: 'none' })
+eq('诊断：别的主机归到 other', classifyAdminRequestOrigin(withHeaders({ origin: 'http://evil.com' })), { origin: 'other', fetchSite: 'none' })
+eq(
+  '诊断：Sec-Fetch-Site 原样分档',
+  classifyAdminRequestOrigin(withoutOrigin({ 'sec-fetch-site': 'same-origin' })),
+  { origin: 'absent', fetchSite: 'same-origin' },
+)
+eq(
+  '诊断：未知 Sec-Fetch-Site 归到 none',
+  classifyAdminRequestOrigin(withoutOrigin({ 'sec-fetch-site': 'weird' })),
+  { origin: 'absent', fetchSite: 'none' },
+)
 
 // ── 汇总 ───────────────────────────────────────────────────
 if (failed > 0) {

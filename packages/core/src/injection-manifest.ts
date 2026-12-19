@@ -31,6 +31,7 @@ export interface InjectionManifestItem {
 
 /** 一次注入的完整记录。只存在于宿主内存，不落盘、不进 prompt。 */
 export interface InjectionManifest {
+  runId?: string
   /** 注入块里的 `request-id`；最终检查器用它把消息与清单对上。 */
   requestId: string
   sessionId: string | null
@@ -48,6 +49,8 @@ export interface InjectionManifest {
    */
   surface?: 'personal' | 'private' | 'group' | null
   roomId?: string | null
+  /** Live authorization captured by the Host for account-scoped injection. */
+  access?: { accountId: string; isCurrent(): boolean }
   /** 注入时的调用用途（普通聊天为 null）。 */
   purpose: string | null
   items: InjectionManifestItem[]

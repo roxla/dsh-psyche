@@ -1,0 +1,8 @@
+{
+  "format": "psyche-pet/v1",
+  "name": "月兔",
+  "shape": "rabbit",
+  "body": "#A687E5",
+  "accent": "#F6D6FD",
+  "face": "#282345"
+}

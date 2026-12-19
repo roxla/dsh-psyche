@@ -1,4 +1,4 @@
-// 灵伴 · 浏览器半侧：类型接线图
+// 心灵 · 浏览器半侧：类型接线图
 //
 // 只描述我们用到的字段：服务端多给无所谓，少给由各处的 `?? fallback` 兜住，不做运行时校验。
 
@@ -34,7 +34,7 @@ interface GateView {
   need: string
   have: string
 }
-/** 灵伴提给自己的设定改动：只排队等人批，面板不提供批准入口。 */
+/** 心灵提给自己的设定改动：只排队等人批，面板不提供批准入口。 */
 interface ProposalView {
   proposalId: string
   partition: string
@@ -134,6 +134,12 @@ interface PanelData {
   // 人格初始化状态（I-7）：首启横幅据此渲染；locked 时横幅不出现。
   personaInit: InitSnapshotView | null
   personaInitError: string | null
+  bootstrap?: {
+    ready: boolean
+    reason: string | null
+    protectedExisting: boolean
+    diagnostics?: { at: string; scope: string; message: string }[]
+  }
   /**
    * C 阶段：三个记忆功能的运行时生效状态（服务端算好，前端只显示）。
    * finalCheck 恒为 true；source 固定是宿主插件设置页；legacy 是旧配置迁移提示，
@@ -199,21 +205,59 @@ interface MoodView {
   historyTotal: number
 }
 
+type QqProviderName = 'snowluma' | 'onebot11' | 'napcat' | 'waylay'
+interface QqSavedProvider {
+  provider: QqProviderName
+  tokenConfigured?: boolean
+  endpoint: string
+  account: string | null
+}
+interface QqProviderSwitchView {
+  revision: number
+  saved: QqSavedProvider | null
+  pending: QqSavedProvider | null
+  effective: QqSavedProvider | null
+  phase: 'idle' | 'stopping' | 'verifying' | 'stopped'
+  failure: string | null
+}
+
 /** GET /api/psyche/qq 的只读快照：计数全部是本次进程启动以来。 */
 interface QqAdminView {
   ok: boolean
   enabled: boolean
+  blockedReason?: string | null
+  channel?: { source: 'builtin' | 'plugin'; status: string; version: string | null; available: boolean }
+  configuredProvider?: 'snowluma' | 'onebot11' | 'napcat' | 'waylay' | 'invalid'
+  providerSwitch?: QqProviderSwitchView | null
   /** 桥接启动失败的原因；`enabled: false` 且这里非空说明是故障不是没开。 */
   startError?: string | null
   failedEpoch?: number
   connection: 'connected' | 'degraded' | 'disconnected' | 'unknown'
+  protocol?: {
+    profile: 'snowluma-compat' | 'onebot11' | 'napcat' | 'waylay'
+    accountVerification: 'legacy' | 'waiting' | 'checking' | 'verified' | 'failed'
+    receiptMode?: 'echo-required' | 'legacy-single' | 'legacy-isolated'
+    pendingSends?: number
+    failure?: string | null
+    backend?: { name: string | null; version: string | null }
+    capabilities?: Record<string, {
+      declared: 'supported' | 'unsupported' | 'unknown'
+      effective: 'available' | 'unavailable' | 'unknown'
+      observed: boolean
+      verification: 'verified' | 'not-verified' | 'failed'
+      observation?: { at: string; evidence: string; intake?: 'private-session' | 'private-capture' | 'group-capture' }
+      reason: string | null
+    }>
+    access?: { state: 'ready' | 'read-failed' | 'commit-failed' | 'pending'; pending: number }
+    scope?: { activation: string; account: string | null; connectionGeneration: number; accountGeneration: number }
+  }
   reconnect?: {
     attempts: number
     mode: 'idle' | 'fast' | 'slow'
     lastAttemptAt: string | null
     nextAttemptAt: string | null
   }
-  account: { uinMasked: string | null; nickname: string | null; online: boolean | null }
+  account: { uinMasked: string | null; nickname: string | null; online: boolean | null; view?: string }
   allowFrom: {
     ownerConfigured: boolean
     ownerMasked: string | null
@@ -306,69 +350,89 @@ interface QqWorkspaceCardView {
   checkedAt: string
 }
 
-/** 意识海里的一个点。x/y/z 由服务端按 id 与簇心算好，前端只做投影与漂移。 */
+/** Authorized sea API projection. The camera never mutates these coordinates. */
 interface SeaNodeView {
+  recallStage?: 'candidate' | 'selected' | 'composed' | 'verified' | 'response' | 'confirmed'
+  revision: number | null
   id: string
   kind: string
   label: string
   at: string | null
-  // 独立证据数：点的大小与标签优先级都按它加权，不是置信度。
+  createdAt: string | null
+  revisedAt: string | null
   weight: number
   x: number
   y: number
   z: number
-  cluster?: string
-  // 簇的显示名（subject 原文截断 / kind 中文 / 「其他」）与具体 subject。
-  clusterName?: string
-  subject?: string | null
-  // 新鲜度 0–1：越新越亮，前端只做乘法。
-  recency?: number
+  cluster: string
+  clusterName: string
+  subjects: string[]
+  channels: string[]
+  state: string
+  disputed: boolean
+  marker: 'lighthouse' | 'beacon' | 'memory' | 'event'
+  reason: string
+  recency: number
   meta: string
 }
-/** 两个点之间的关系线；score 缺省时前端按 0.4 画，只影响透明度。 */
+
+interface SeaClusterView {
+  key: string
+  name: string
+  x: number
+  z: number
+  memories: number
+  events: number
+}
+
 interface SeaEdgeView {
+  why?: { aRevision: number | null; bRevision: number | null; terms?: [string, string] }
   a: string
   b: string
   kind: string
   label: string
-  score?: number
+  score: number
 }
-/** GET /api/psyche/sea 的快照。truncated 表示点被服务端截断，只影响提示文案。 */
+
 interface SeaSceneView {
-  ok: boolean
+  ok: true
+  layout: 3 | 4
+  core: 'locked' | 'unknown'
+  adjacent?: { previous: string | null; next: string | null } | null
+  clusters: SeaClusterView[]
   nodes: SeaNodeView[]
   edges: SeaEdgeView[]
-  instanceKey?: string | null
-  diffAvailable?: boolean
-  stats: {
-    artifacts: number
-    events: number
-    edges: number
-    byKind: Record<string, number>
-    byCluster?: Record<string, number>
-    truncated: boolean
-    span?: { from: string | null; to: string | null }
-    totalArtifacts?: number
-    totalEvents?: number
-    displayedArtifacts?: number
-    displayedEvents?: number
-  }
+  instanceKey: string | null
+  diffAvailable: boolean
+  fingerprint: string | null
+  bounds: { from: string | null; to: string | null }
+  stats: { artifacts: number; events: number; edges: number; truncated: boolean; totalArtifacts: number; totalEvents: number }
   note: string
 }
-/** 下钻详情（GET /api/psyche/node?id=…）的宽松视图：只为展示，不做严格建模。 */
+
 interface SeaNodeDetailView {
-  ok: boolean
+  ok: true
   kind: 'artifact' | 'event'
   id: string
-  artifactKind?: string
-  head?: { revision: number; state: string; statement: string; confidence: string; createdAt: string } | null
+  instanceKey: string | null
+  head?: { revision: number; state: string; statement: string; confidence: string; createdAt: string }
   revisions?: { revision: number; state: string; statement: string; createdAt: string }[]
-  evidence?: { revision: number; relation: string; quote: string | null; text: string | null; origin: string; createdAt: string }[]
-  triggers?: { eventId: string; type: string; text: string; at: string }[]
-  eventKind?: string
+  evidencePage?: number
+  linkPage?: number
+  moreLinks?: boolean
+  historyPage?: number
+  moreHistory?: boolean
+  evidencePages?: number
+  evidenceTotal?: number
+  evidence?: {
+    revision: number; relation: string; confidence: string; channel: string; createdAt: string
+    preview?: { title: string; url: string; subtitle?: { count: number; from: string; to: string; excerpt: string } }
+  }[]
+  triggers?: { eventId: string; type: string; at: string }[]
   eventType?: string
-  text?: string
   at?: string
-  sources?: { sourceId: string; text: string | null; origin: string; capturedAt: string }[]
-  triggered?: { artifactId: string; statement: string }[]
+  sources?: { count: number }
+  triggered?: { artifactId: string; revision: number; statement: string }[]
+  relations?: { relation: string; targetId: string; targetRevision?: number; targetStatement?: string }[]
+  lineage?: { relation: string; fromId: string; fromRevision: number; fromStatement: string }[]
 }

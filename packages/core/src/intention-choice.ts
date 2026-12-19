@@ -9,6 +9,7 @@
 //   - 不提供 action 能力；调用方即使传入 allowAction 也不会被执行。
 
 import { createHash } from 'node:crypto'
+import { validAttentionScope } from './intention-attention.js'
 import type { IntentionCandidate } from './intention-candidate.js'
 
 export const INTENTION_CHOICE_VERSION = 1
@@ -68,12 +69,6 @@ function parseTime(value: string): number | null {
   return Number.isFinite(ms) ? ms : null
 }
 
-function validScope(candidate: IntentionCandidate): boolean {
-  const scope = candidate.scope
-  if (scope.kind === 'personal') return scope.id === undefined
-  return (scope.kind === 'contact' || scope.kind === 'room') && typeof scope.id === 'string' && scope.id.trim().length > 0
-}
-
 export function chooseIntentions(input: ChooseIntentionsInput): ChoiceResult {
   const nowMs = parseTime(input.now)
   if (nowMs === null) {
@@ -103,7 +98,7 @@ export function chooseIntentions(input: ChooseIntentionsInput): ChoiceResult {
       abandoned += 1
       continue
     }
-    if (!validScope(candidate)) {
+    if (!validAttentionScope(candidate.scope)) {
       decisions.push({ intentionId: candidate.intentionId, choice: 'abandon', reason: 'scope-unknown' })
       abandoned += 1
       continue

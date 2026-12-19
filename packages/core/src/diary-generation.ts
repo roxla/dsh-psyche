@@ -10,9 +10,13 @@
 //   历史证据修订 → source_digest 变化，追加新版本；
 //   重复执行 → 幂等；中途失败 → 事务回滚（upsertDiary 内部已经把壳/版本/FTS 包在一起）。
 import { createHash } from 'node:crypto'
-import { CODE, PsycheError } from './errors.js'
 import type { Db } from './adapter.js'
-import { resolveDiaryDate, upsertDiary, type DiaryScope, type DiarySourceRef } from './diary-store.js'
+import { derivedAccessCurrent, derivedArtifactVisible, derivedEventVisible, derivedTensionVisible } from './derived-access.js'
+import { decisionInputsVisible } from './decision-trace.js'
+import { SCOPED_DIARY_ALGORITHM } from './diary-visibility.js'
+import { readConfirmedGrowthChanges } from './growth-confirmation.js'
+import { diaryActivityReceipts } from './activity-ledger.js'
+import { diaryScopeKey, loadDiaryByKey, readDiary, resolveDiaryDate, upsertDiary, type DiaryScope, type DiarySourceRef } from './diary-store.js'
 import {
   ACTOR_CORE,
   appendDecisionItems,
@@ -21,7 +25,7 @@ import {
   getDecision,
 } from './decision-store.js'
 
-export const DIARY_ALGORITHM_VERSION = 'diary-v1'
+export const DIARY_ALGORITHM_VERSION = SCOPED_DIARY_ALGORITHM
 
 export interface GenerateDiaryInput {
   scope: DiaryScope
@@ -36,28 +40,28 @@ export interface DiaryGenerationResult {
   version: number | null
   created: boolean
   updated: boolean
-  skipped?: 'no-content'
+  skipped?: 'no-content' | 'access-unavailable'
   sourceCount: number
   tensionCount: number
 }
 
 interface DayEvent {
   eventId: string
-  type: string
   at: string
   text: string
-  roomId: string | null
+  type: string
 }
 
 interface DayArtifact {
   artifactId: string
   revision: number
   statement: string
-  state: string
+  decision: number
 }
 
 interface OpenTension {
   tensionId: string
+  version: number
   kind: string
   left: string
   right: string
@@ -113,33 +117,103 @@ function digestOf(body: string, refs: DiarySourceRef[], tensions: string[]): str
  * 返回：`skipped:'no-content'` 表示当天没有任何可记内容（不生成虚假日记）。
  */
 export async function generateDiary(db: Db, input: GenerateDiaryInput): Promise<DiaryGenerationResult> {
+  if (!derivedAccessCurrent(input.scope)) return skipped(input.scope.surface === undefined ? 'no-content' : 'access-unavailable')
   const now = input.now ?? new Date()
   const timezone = (input.timezone ?? 'Asia/Shanghai').trim() || 'Asia/Shanghai'
-  const resolved = resolveDiaryDate(now, timezone)
-  const localDate = input.date?.trim() || resolved.localDate
-  if (!/^\d{4}-\d{2}-\d{2}$/u.test(localDate)) {
-    throw new PsycheError(CODE.validation, '日记日期必须是 YYYY-MM-DD', { localDate })
+  const { localDate, periodStart, periodEnd } = resolveDiaryDate(now, timezone, input.date?.trim() || undefined)
+
+  const written = db.transaction(() => writeDiary(db, input.scope, localDate, periodStart, periodEnd, timezone, now), { important: true })
+  if ('skipped' in written) return written
+  if (written.created || written.updated) {
+    await recordDiaryDecision(db, {
+      diaryId: written.diaryId, version: written.version,
+      refs: written.refs.map((ref) => ({ refType: ref.refType, refId: ref.refId, refRevision: ref.refRevision ?? null })),
+      sourceDigest: written.sourceDigest, now: now.toISOString(),
+    })
   }
-  const { periodStart, periodEnd } =
-    input.date == null ? resolved : resolveDiaryDate(new Date(`${localDate}T12:00:00Z`), timezone)
+  if (!readDiary(db, written.diaryId, written.version, input.scope)) return skipped('access-unavailable')
+  return {
+    diaryId: written.diaryId, version: written.version, created: written.created, updated: written.updated,
+    sourceCount: written.refs.length, tensionCount: written.tensionCount,
+  }
+}
 
-  const scopeKeyContact = input.scope.contactId?.trim() || null
-  const scopeKeyRoom = input.scope.roomId?.trim() || null
+interface DiaryReviewEntry {
+  text: string
+  ref: DiarySourceRef
+}
 
-  const events = loadDayEvents(db, periodStart, periodEnd, scopeKeyContact, scopeKeyRoom)
-  const artifacts = loadDayArtifacts(db, periodStart, periodEnd, scopeKeyContact, scopeKeyRoom)
-  const tensions = loadOpenTensions(db, periodStart, periodEnd, scopeKeyContact, scopeKeyRoom)
+/** A daily or Monday–Sunday review rebuilt from currently visible evidence on every read. */
+export function readDiaryReview(db: Db, input: GenerateDiaryInput & { period: 'day' | 'week' }) {
+  const now = input.now ?? new Date()
+  const timezone = input.timezone?.trim() || 'Asia/Shanghai'
+  const selected = resolveDiaryDate(now, timezone, input.date?.trim() || undefined).localDate
+  const firstDay = new Date(`${selected}T00:00:00Z`)
+  if (input.period === 'week') firstDay.setUTCDate(firstDay.getUTCDate() - (firstDay.getUTCDay() + 6) % 7)
+  const dates = Array.from({ length: input.period === 'week' ? 7 : 1 }, (_, index) => {
+    const day = new Date(firstDay)
+    day.setUTCDate(day.getUTCDate() + index)
+    return day.toISOString().slice(0, 10)
+  })
+  if (!derivedAccessCurrent(input.scope)) return null
+  const desktop = input.scope.surface === 'personal' && input.scope.platform === 'desktop'
+  return db.transaction(() => {
+    const days = dates.flatMap(date => {
+      if (!derivedAccessCurrent(input.scope)) return []
+      const { periodStart, periodEnd } = resolveDiaryDate(now, timezone, date)
+      const events = loadDayEvents(db, periodStart, periodEnd, input.scope, true)
+      const activities = desktop ? diaryActivityReceipts(db, now.getTime(),
+        events.filter(event => event.type === 'action_result').map(event => event.eventId)) : []
+      const receipts = new Map(activities.map(activity => [activity.eventId, activity]))
+      const artifacts = loadDayArtifacts(db, periodStart, periodEnd, input.scope, true)
+      const tensions = loadOpenTensions(db, periodStart, periodEnd, input.scope)
+      const shell = input.period === 'day' ? loadDiaryByKey(db, diaryScopeKey(input.scope), date) : null
+      const saved = shell && readDiary(db, shell.diaryId, shell.headVersion, input.scope)?.version
+      const entry = (val: DayArtifact): DiaryReviewEntry => ({ text: clip(val.statement, 150),
+        ref: { refType: 'artifact', refId: val.artifactId, refRevision: val.revision } })
+      const decisions = artifacts.filter(row => row.decision).map(entry)
+      const experiences: DiaryReviewEntry[] = []
+      const seen = new Set(decisions.map(row => row.text))
+      const candidates = [...events.map(row => {
+        const receipt = receipts.get(row.eventId)
+        const text = receipt ? `${receipt.evidence.result} · ${receipt.evidence.title || receipt.evidence.domain}` : row.text
+        return { text: clip(text, 150), ref: { refType: 'event' as const, refId: row.eventId } }
+      }),
+        ...artifacts.filter(row => !row.decision).map(entry)]
+      for (const candidate of candidates) {
+        if (!candidate.text || seen.has(candidate.text)) continue
+        seen.add(candidate.text)
+        experiences.push(candidate)
+      }
+      const pending: DiaryReviewEntry[] = tensions.map(row => ({ text: `${clip(row.left, 70)} / ${clip(row.right, 70)}`,
+        ref: { refType: 'tension', refId: row.tensionId, refRevision: row.version } }))
+      const oneLine = (decisions[0] ?? experiences[0])?.text ?? null
+      return oneLine || pending.length || saved ? [{ date, oneLine, experiences: experiences.slice(0, 4),
+        ...(activities.length ? { activities } : {}),
+        decisions: decisions.slice(0, 3), pending, saved: saved ? { revision: saved.version, body: saved.body.slice(0, 6_000) } : null }] : []
+    })
+    // This is a current projection, never materialized as evidence in the selected day.
+    const currentUnderstanding = desktop
+      ? readConfirmedGrowthChanges(db, { limit: 3, requirePersonalEvidence: true })
+        .map(({ statement, decidedAt }) => ({ statement, decidedAt }))
+      : []
+    return derivedAccessCurrent(input.scope)
+      ? { period: input.period, selected, start: dates[0] ?? selected, end: dates.at(-1) ?? selected, timezone, days,
+          ...(currentUnderstanding.length ? { currentUnderstanding } : {}) } : null
+  })
+}
+
+function skipped(reason: NonNullable<DiaryGenerationResult['skipped']>, tensionCount = 0) {
+  return { diaryId: null, version: null, created: false, updated: false, skipped: reason, sourceCount: 0, tensionCount }
+}
+
+function writeDiary(db: Db, scope: DiaryScope, localDate: string, periodStart: number, periodEnd: number, timezone: string, now: Date) {
+  const events = loadDayEvents(db, periodStart, periodEnd, scope)
+  const artifacts = loadDayArtifacts(db, periodStart, periodEnd, scope)
+  const tensions = loadOpenTensions(db, periodStart, periodEnd, scope)
 
   if (events.length === 0 && artifacts.length === 0) {
-    return {
-      diaryId: null,
-      version: null,
-      created: false,
-      updated: false,
-      skipped: 'no-content',
-      sourceCount: 0,
-      tensionCount: tensions.length,
-    }
+    return skipped('no-content', tensions.length)
   }
 
   const refs: DiarySourceRef[] = [
@@ -149,16 +223,17 @@ export async function generateDiary(db: Db, input: GenerateDiaryInput): Promise<
       refRevision: item.revision,
     })),
     ...events.map((item) => ({ refType: 'event' as const, refId: item.eventId, refRevision: null })),
-    ...tensions.map((item) => ({ refType: 'tension' as const, refId: item.tensionId, refRevision: null })),
+    ...tensions.map((item) => ({ refType: 'tension' as const, refId: item.tensionId, refRevision: item.version })),
   ]
   const tensionRefs = tensions.map((item) => item.tensionId)
 
   const sections: string[] = []
-  sections.push(`${localDate} · ${scopeLabel(input.scope)}`, '')
+  sections.push(`${localDate} · ${scopeLabel(scope)}`, '')
   if (events.length > 0) {
     sections.push('【这一天】')
     for (const event of events) {
-      sections.push(`- ${clockOf(event.at, timezone)} 你说：「${clip(event.text, 60)}」 [${event.eventId}]`)
+      const text = event.type === 'action_result' ? clip(event.text, 60) : `你说：「${clip(event.text, 60)}」`
+      sections.push(`- ${clockOf(event.at, timezone)} ${text} [${event.eventId}]`)
     }
     sections.push('')
   }
@@ -182,8 +257,9 @@ export async function generateDiary(db: Db, input: GenerateDiaryInput): Promise<
   const contentHash = digestOf(body, refs, tensionRefs)
   const sourceDigest = createHash('sha256').update(JSON.stringify(refs)).digest('hex').slice(0, 32)
 
+  if (!derivedAccessCurrent(scope)) return skipped('access-unavailable')
   const written = upsertDiary(db, {
-    scope: input.scope,
+    scope,
     localDate,
     periodStart,
     periodEnd,
@@ -197,132 +273,72 @@ export async function generateDiary(db: Db, input: GenerateDiaryInput): Promise<
     now: now.toISOString(),
   })
 
-  // 只有真正新增了版本才记决策回执；同 hash 重跑不产生第二条回执。
-  if (written.created || written.updated) {
-    await recordDiaryDecision(db, {
-      diaryId: written.diaryId,
-      version: written.version,
-      refs: refs.map((item) => ({ refType: item.refType, refId: item.refId, refRevision: item.refRevision ?? null })),
-      tensionRefs,
-      sourceDigest,
-      now: now.toISOString(),
-    })
-  }
-
-  return {
-    diaryId: written.diaryId,
-    version: written.version,
-    created: written.created,
-    updated: written.updated,
-    sourceCount: refs.length,
-    tensionCount: tensions.length,
-  }
+  return { ...written, refs, sourceDigest, tensionCount: tensions.length }
 }
 
 function loadDayEvents(
   db: Db,
   start: number,
   end: number,
-  contactId: string | null,
-  roomId: string | null,
+  scope: DiaryScope,
+  review = false,
 ): DayEvent[] {
-  const startIso = new Date(start).toISOString()
-  const endIso = new Date(end).toISOString()
-  const rows = db.all<Record<string, unknown>>(
-    `SELECT event_id, type, at, text, room_id, subject_refs
-       FROM events
-      WHERE kind = 'interaction' AND at >= ? AND at < ?
-        AND NOT EXISTS (SELECT 1 FROM room_message_seq m WHERE m.event_id=events.event_id)
-      ORDER BY at ASC, event_id ASC
-      LIMIT 400`,
-    [startIso, endIso],
+  const visible = derivedEventVisible('e', scope)
+  return db.all<DayEvent>(
+    `SELECT e.event_id AS eventId,e.at,e.text,e.type FROM events e
+      WHERE e.kind='interaction' AND e.at>=? AND e.at<? AND (${visible.sql})
+      ORDER BY CASE WHEN ?=1 AND e.type='action_result' THEN 0 ELSE 1 END, e.at, e.event_id LIMIT ?`,
+    [new Date(start).toISOString(), new Date(end).toISOString(), ...visible.params, Number(review), MAX_EVENTS],
   )
-  const filtered = rows.filter((row) => {
-    if (contactId) {
-      const subjects = String(row.subject_refs ?? '')
-      return subjects.includes(contactId) || !subjects.includes('ct_')
-    }
-    if (roomId) {
-      return row.room_id === roomId || row.room_id == null
-    }
-    return true
-  })
-  return filtered.slice(0, MAX_EVENTS).map((row) => ({
-    eventId: String(row.event_id),
-    type: String(row.type),
-    at: String(row.at),
-    text: String(row.text ?? ''),
-    roomId: row.room_id == null ? null : String(row.room_id),
-  }))
 }
 
 function loadDayArtifacts(
   db: Db,
   start: number,
   end: number,
-  contactId: string | null,
-  roomId: string | null,
+  scope: DiaryScope,
+  review = false,
 ): DayArtifact[] {
-  const startIso = new Date(start).toISOString()
-  const endIso = new Date(end).toISOString()
-  const rows = db.all<Record<string, unknown>>(
-    `SELECT r.artifact_id, r.revision, r.statement, r.state, r.subject_refs
+  const visible = derivedArtifactVisible('r.artifact_id', 'r.revision', scope)
+  const decision = review ? decisionVisible(scope) : { sql: '0', params: [] }
+  return db.all<DayArtifact>(
+    `SELECT r.artifact_id AS artifactId, r.revision, r.statement, (${decision.sql}) AS decision
        FROM artifact_revisions r
        JOIN artifacts a ON a.artifact_id = r.artifact_id
       WHERE r.created_at >= ? AND r.created_at < ?
         AND a.kind <> 'relationship'
         AND r.revision = (SELECT MAX(x.revision) FROM artifact_revisions x WHERE x.artifact_id = r.artifact_id)
-        AND r.state IN ('active', 'challenged')
-      ORDER BY r.created_at ASC, r.artifact_id ASC
-      LIMIT 200`,
-    [startIso, endIso],
+        AND (${visible.sql})
+      ORDER BY decision DESC, r.created_at, r.artifact_id LIMIT ?`,
+    [...decision.params, new Date(start).toISOString(), new Date(end).toISOString(), ...visible.params, MAX_ARTIFACTS],
   )
-  const filtered = rows.filter((row) => {
-    const subjects = String(row.subject_refs ?? '')
-    if (contactId) return subjects.includes(contactId) || !subjects.includes('ct_')
-    if (roomId) return true
-    return true
-  })
-  return filtered.slice(0, MAX_ARTIFACTS).map((row) => ({
-    artifactId: String(row.artifact_id),
-    revision: Number(row.revision),
-    statement: String(row.statement ?? ''),
-    state: String(row.state),
-  }))
+}
+
+function decisionVisible(scope: DiaryScope) {
+  const inputs = decisionInputsVisible(scope)
+  return { sql: `EXISTS (SELECT 1 FROM decision_runs run
+    WHERE run.result_artifact_id=r.artifact_id AND run.result_revision=r.revision AND run.status='committed'
+      AND run.kind IN ('stance', 'revise', 'review')
+      AND (${inputs.sql}))`, params: inputs.params }
 }
 
 function loadOpenTensions(
   db: Db,
   start: number,
   end: number,
-  contactId: string | null,
-  roomId: string | null,
+  scope: DiaryScope,
 ): OpenTension[] {
-  const startIso = new Date(start).toISOString()
-  const endIso = new Date(end).toISOString()
-  const rows = db.all<Record<string, unknown>>(
-    `SELECT t.tension_id, t.kind, t.status, t.left_statement, t.right_statement, t.left_subjects, t.right_subjects
+  const visible = derivedTensionVisible('t', scope)
+  return db.all<OpenTension>(
+    `SELECT t.tension_id AS tensionId,t.version,t.kind,t.status,t.left_statement AS "left",t.right_statement AS "right"
        FROM tension_versions t
       WHERE t.version = (SELECT MAX(x.version) FROM tension_versions x WHERE x.tension_id = t.tension_id)
         AND t.status IN ('open', 'investigating', 'parked')
         AND t.changed_at >= ? AND t.changed_at < ?
-      ORDER BY t.changed_at ASC
-      LIMIT 100`,
-    [startIso, endIso],
+        AND (${visible.sql})
+      ORDER BY t.changed_at,t.tension_id LIMIT ?`,
+    [new Date(start).toISOString(), new Date(end).toISOString(), ...visible.params, MAX_TENSIONS],
   )
-  const filtered = rows.filter((row) => {
-    const subjects = `${String(row.left_subjects ?? '')}${String(row.right_subjects ?? '')}`
-    if (contactId) return subjects.includes(contactId) || !subjects.includes('ct_')
-    if (roomId) return true
-    return true
-  })
-  return filtered.slice(0, MAX_TENSIONS).map((row) => ({
-    tensionId: String(row.tension_id),
-    kind: String(row.kind),
-    left: String(row.left_statement ?? ''),
-    right: String(row.right_statement ?? ''),
-    status: String(row.status),
-  }))
 }
 
 /**
@@ -335,7 +351,6 @@ async function recordDiaryDecision(
     diaryId: string
     version: number
     refs: Array<{ refType: string; refId: string; refRevision: number | null }>
-    tensionRefs: string[]
     sourceDigest: string
     now: string
   },

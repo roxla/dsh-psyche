@@ -10,6 +10,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { SCHEMA_VERSION } from '../dist/lib/schema.js'
 import { openDatabase, migrate } from '../dist/lib/adapter.js'
 import { Core } from '../dist/lib/store.js'
 import { rebuildFtsIndex, searchFts, verifyFtsIndex } from '../dist/lib/fts.js'
@@ -199,7 +200,7 @@ ok('rebuild 后 integrity 通过', verified.integrityOk)
 // ── 7. 新库 schema ───────────────────────────────────────────────────
 const columns = db.all(`PRAGMA table_info(artifact_revisions)`).map((row) => row.name)
 ok('artifact_revisions 有 disclosure 列', columns.includes('disclosure'))
-eq('user_version 是 48', db.get(`PRAGMA user_version`).user_version, 48)
+eq('user_version 与当前 Schema 一致', db.get(`PRAGMA user_version`).user_version, SCHEMA_VERSION)
 
 console.log(`\n[P2-FTS5 E3] ${passed} 通过 ${failed} 失败`)
 db.close()

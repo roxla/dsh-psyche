@@ -21,6 +21,9 @@ import {
   recurringThemes,
 } from '../dist/lib/intention-providers.js'
 import { runIntentionTick } from '../dist/lib/intention-tick.js'
+import { sessionProjectBranch } from '../dist/lib/project-brief.js'
+import { readOpenProjectPlans, readProjectPlanIntention } from '../dist/lib/project-plan-intention.js'
+import { bindSession, ensureProject, saveCheckpoint, unbindSession } from '../packages/core/dist/project-handoff-store.js'
 
 let passed = 0
 const test = async (name: string, fn: () => void | Promise<void>): Promise<void> => {
@@ -63,12 +66,12 @@ async function setup(): Promise<Fixture> {
   }
 }
 
-function addSource(db: Fixture['db'], id: string, capturedAt: string, independenceKey = id, metadata = '{}'): void {
+function addSource(db: Fixture['db'], id: string, capturedAt: string, independenceKey = id, metadata = '{}', personal = false): void {
   db.run(
     `INSERT INTO sources
        (source_id, persona_id, platform, channel, origin, kind, text, independence_key, metadata, captured_at, created_at)
-     VALUES (?, ?, 'qq', 'private', 'user', 'message', ?, ?, ?, ?, ?)`,
-    [id, personaId, `记录 ${id}`, independenceKey, metadata, capturedAt, capturedAt],
+     VALUES (?, ?, ?, ?, 'user', 'message', ?, ?, ?, ?, ?)`,
+    [id, personaId, personal ? 'dsh-session' : 'qq', personal ? 'desktop' : 'private', `记录 ${id}`, independenceKey, metadata, capturedAt, capturedAt],
   )
 }
 
@@ -124,8 +127,8 @@ function addTheme(db: Fixture['db'], artifactId: string, sourceIds: string[], di
   db.run(
     `INSERT INTO artifact_revisions
        (artifact_id, revision, state, statement, payload, confidence, basis_count, independent_evidence_count,
-        salience, temporal, created_at, updated_at)
-     VALUES (?, 1, 'active', ?, ?, 'medium', ?, ?, 0.5, '{}', ?, ?)`,
+        salience, temporal, created_at, updated_at, disclosure)
+     VALUES (?, 1, 'active', ?, ?, 'medium', ?, ?, 0.5, '{}', ?, ?, ?)`,
     [
       artifactId,
       '对夜里散步这件事反复提起',
@@ -134,6 +137,7 @@ function addTheme(db: Fixture['db'], artifactId: string, sourceIds: string[], di
       sourceIds.length,
       at,
       at,
+      disclosure,
     ],
   )
   for (const sourceId of sourceIds) {
@@ -177,10 +181,23 @@ async function run(): Promise<void> {
     addSource(fixture.db, 'src_t2', iso(NOW_MS - 5 * HOUR))
     addSource(fixture.db, 'src_t3', iso(NOW_MS - 4 * HOUR))
     addTheme(fixture.db, 'art_t1', ['src_t1', 'src_t2', 'src_t3'])
+    assert.equal(recurringThemes(fixture.db, personaId, NOW).length, 0, '私聊来源不能建立个人主题')
+    const personal = ['src_d1', 'src_d2', 'src_d3']
+    for (const id of personal) addSource(fixture.db, id, iso(NOW_MS - HOUR), id, '{}', true)
+    addTheme(fixture.db, 'art_desktop', personal)
+    addTheme(fixture.db, 'art_restricted', personal, 'restricted')
     const themes = recurringThemes(fixture.db, personaId, NOW)
     await test('反复主题需要三个独立来源', () => {
       assert.equal(themes.length, 1)
       assert.equal(themes[0]?.count, 3)
+      assert.ok(themes[0]?.evidenceIds.includes('theme:1:art_desktop'))
+      assert.equal(runIntentionTick({ db: fixture.db, now: NOW, personaId }).created, 1)
+      const read = () => readLatestIntentionLine(fixture.db, { personaId, personalOnly: true, now: NOW_MS })
+      assert.ok(read()?.includes('夜里散步'))
+      fixture.db.run(`INSERT INTO artifact_revisions
+        (artifact_id,revision,state,statement,confidence,basis_count,independent_evidence_count,disclosure,created_at,updated_at)
+        VALUES ('art_desktop',2,'active','已更正','medium',0,0,'public',?,?)`, [NOW, NOW])
+      assert.equal(read(), null)
     })
 
     addSource(fixture.db, 'src_s1', iso(NOW_MS - 3 * HOUR), 'ind:same', JSON.stringify({ disclosure: 'secret' }))
@@ -314,6 +331,89 @@ async function run(): Promise<void> {
     fixture.close()
   }
 
+  fixture = await setup()
+  try {
+    const { db } = fixture
+    const projectId = 'plan-project'
+    const sessionId = 'plan-session'
+    const bindingId = 'plan-binding'
+    const generation = 'plan-generation'
+    const checkpointAt = iso(NOW_MS - 26 * HOUR)
+    const deps = { now: () => checkpointAt }
+    ensureProject(db, { projectId, canonicalName: '有据项目', deps })
+    bindSession(db, { projectId, bindingId, sessionRef: sessionId, grantGeneration: generation, platform: 'desktop', deps })
+    bindSession(db, { projectId, bindingId: 'other-binding', sessionRef: 'other-session', grantGeneration: generation,
+      platform: 'desktop', deps })
+    const sourceId = 'plan-source'
+    const captured = iso(NOW_MS - 27 * HOUR)
+    db.run(`INSERT INTO sources
+      (source_id, persona_id, platform, channel, origin, kind, text, session_ref, captured_at, created_at)
+      VALUES (?, 'main', 'desktop', 'desktop', 'user', 'message', '迁移讨论', ?, ?, ?)`,
+    [sourceId, sessionId, captured, captured])
+    let trusted = true
+    const access = { sessionId, bindingId, generation, isCurrent: () => trusted }
+    const revision = (requestId: string, nextSteps: string[], expectedRevision: number, generator = 'manual-v1', branchKey = '') => saveCheckpoint(db, {
+      projectId, bindingId, branchKey, mode: 'manual', requestId, payloadHash: requestId, fromSeq: 1, toSeq: 1, expectedRevision,
+      algorithmVersion: 'manual-v1', digest: { bodyJson: '{}', sourceIds: [sourceId] },
+      revision: { generator, nextSteps, completed: ['已校验'] }, references: [{ itemKey: 'task', sourceId }],
+      now: new Date(checkpointAt),
+    })
+    const checkpoint = revision('first', ['核对迁移回执', '已校验'], 0)
+    const planNow = Date.now() + 26 * HOUR
+    await test('受信手动项目 Checkpoint 产生尚未完成的项目专属意愿', () => {
+      assert.deepEqual(readOpenProjectPlans(db, access).map(plan => plan.statement), ['核对迁移回执'])
+      const tick = runIntentionTick({ db, now: iso(planNow), personaId, project: access })
+      assert.equal(tick.error, undefined)
+      assert.ok(tick.created > 0)
+      const item = listIntentions(db, { personaId }).find(row => row.scope === `project:${checkpoint.checkpointId}`)
+      assert.equal(item?.type, 'open-plan')
+      assert.equal(item?.status, 'internal')
+      assert.equal(readProjectPlanIntention(db, access, planNow), '本项目待跟进：核对迁移回执')
+      assert.equal(readLatestIntentionLine(db, { now: planNow, personaId, personalOnly: true }), null)
+    })
+    await test('换会话、过期绑定和当前权限失效均无法读回', () => {
+      assert.equal(readProjectPlanIntention(db, { ...access, sessionId: 'other-session', bindingId: 'other-binding' }, planNow), null)
+      assert.equal(readProjectPlanIntention(db, { ...access, generation: 'not-current' }, planNow), null)
+      trusted = false
+      assert.deepEqual(readOpenProjectPlans(db, access), [])
+      assert.equal(readProjectPlanIntention(db, access, planNow), null)
+      trusted = true
+    })
+    await test('来源隔离后立即停止使用已保存的计划意愿', () => {
+      db.run('INSERT INTO quarantined_sources (source_id,reason,quarantined_at) VALUES (?,?,?)',
+        [sourceId, 'fixture revocation', iso(planNow)])
+      assert.deepEqual(readOpenProjectPlans(db, access), [])
+      assert.equal(readProjectPlanIntention(db, access, planNow), null)
+      db.run('DELETE FROM quarantined_sources WHERE source_id=?', [sourceId])
+      assert.equal(readProjectPlanIntention(db, access, planNow), '本项目待跟进：核对迁移回执')
+    })
+    await test('保存具名分支立即切换计划，隔离同项目其他会话，自动摘要不切换分支', () => {
+      const branch = revision('branch', ['核对上线说明'], 0, 'manual-v1', 'release')
+      assert.equal(sessionProjectBranch(db, { bindingId, projectId }), 'release')
+      assert.equal(sessionProjectBranch(db, { bindingId: 'other-binding', projectId }), '')
+      assert.equal(readProjectPlanIntention(db, access, planNow), null)
+      assert.deepEqual(readOpenProjectPlans(db, access).map(row => row.statement), ['核对上线说明'])
+      runIntentionTick({ db, now: iso(planNow), personaId, project: access })
+      assert.equal(readProjectPlanIntention(db, access, planNow), '本项目待跟进：核对上线说明')
+      revision('automatic', ['后台摘要'], 0, 'auto', 'third')
+      assert.equal(sessionProjectBranch(db, { bindingId, projectId }), 'release')
+      revision('finished', [], branch.revision, 'manual-v1', 'release')
+      assert.deepEqual(readOpenProjectPlans(db, access), [])
+      assert.equal(readProjectPlanIntention(db, access, planNow), null)
+    })
+    await test('更新 Checkpoint 先隐藏旧意愿，真实新证据再更新', () => {
+      revision('second', ['整理验收清单'], checkpoint.revision)
+      assert.equal(readProjectPlanIntention(db, access, planNow), null)
+      runIntentionTick({ db, now: iso(planNow), personaId, project: access })
+      assert.equal(readProjectPlanIntention(db, access, planNow), '本项目待跟进：整理验收清单')
+      const retired = listIntentions(db, { personaId, statuses: ['abandoned'] })
+      assert.equal(retired.filter(item => item.reasonCode === 'checkpoint-superseded').length, 2)
+      assert.equal(unbindSession(db, { bindingId }), true)
+      assert.equal(readProjectPlanIntention(db, access, planNow), null)
+    })
+  } finally {
+    fixture.close()
+  }
   console.log(`intention-providers: ${passed} 通过`)
 }
 

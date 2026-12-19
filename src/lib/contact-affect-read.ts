@@ -4,7 +4,7 @@
 // - 身份只来自 Host 可信 Agent/Session（调用方传入 contactId），不读文本/发送者。
 // - 读不到就是 null（调用方按 0 处理），不回退到上一轮、不跨 Contact。
 // - 只复用 Core 冻结的冷却规则 effectiveAffectValues，不另起评分。
-import { effectiveAffectValues, type ContactAffectValues } from 'dsh-psyche-core'
+import { effectiveAffectValues, type ContactAffectValues, type Db } from 'dsh-psyche-core'
 
 export interface ContactAffectRowLike {
   dimension?: unknown
@@ -12,9 +12,7 @@ export interface ContactAffectRowLike {
   updated_at?: unknown
 }
 
-export interface ContactAffectDbLike {
-  all?: <T>(sql: string, params?: unknown[]) => T[]
-}
+export type ContactAffectDbLike = Partial<Pick<Db, 'all'>>
 
 /**
  * 读取某个 Contact 的当下五维感受（已按各自半衰期冷却到 now）。

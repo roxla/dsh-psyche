@@ -35,6 +35,7 @@ export interface UsageSample {
   at: number;
   model?: string;
   usage: UsageBuckets;
+  costSnapshot?: UsageCost | null;
   turn?: number;
   step?: number;
   retry?: number;
@@ -62,6 +63,7 @@ export interface UsageCostSum {
   peak: number;
   off: number;
   estimatedCount: number;
+  pricedCalls: number;
 }
 
 /**
@@ -96,6 +98,7 @@ export interface HourBucket {
   tokens: number;
   cost: number;
   calls: number;
+  pricedCalls: number;
   tier: PriceTier;
 }
 
@@ -125,6 +128,9 @@ export interface UsageTotals {
  */
 export interface UsagePayload {
   ok: boolean;
+  unavailableCalls?: number;
+  unpricedCalls?: number;
+  ledger?: Omit<ReturnType<typeof import('./self-usage.js').readSelfUsage>, 'samples'>;
   at: number;
   windowHours: number;
   priceTable: {
@@ -156,7 +162,8 @@ export const EMPTY_COST: UsageCostSum = {
   symbol: DEFAULT_PRICE_TABLE.symbol,
   peak: 0,
   off: 0,
-  estimatedCount: 0
+  estimatedCount: 0,
+  pricedCalls: 0
 };
 
 /**
@@ -172,7 +179,8 @@ function addCost(into: UsageCostSum, cost: UsageCost): UsageCostSum {
     symbol: cost.symbol || into.symbol,
     peak: into.peak + (cost.tier === 'peak' ? cost.total : 0),
     off: into.off + (cost.tier === 'off' ? cost.total : 0),
-    estimatedCount: into.estimatedCount + (cost.estimated ? 1 : 0)
+    estimatedCount: into.estimatedCount + (cost.estimated ? 1 : 0),
+    pricedCalls: into.pricedCalls + 1
   };
 }
 
@@ -236,6 +244,8 @@ export interface AggregateOptions {
   /** 只看最近多少小时；0 或省略表示全部。 */
   hours?: number;
   table?: PriceTable;
+  /** 只切换金额明细的币种，所有分桶仍按完整用量计数。 */
+  detailCurrency?: string;
   /** 每小时最多几个桶，用来在界面上控制横轴密度。 */
   maxBuckets?: number;
   /**
@@ -280,10 +290,17 @@ export function aggregateUsage(samples: readonly UsageSample[], options: Aggrega
   let totalsCost = { ...EMPTY_COST };
   const allTurns = new Set<string>();
   const allSteps = new Set<string>();
+  const currencies = new Set(inWindow.flatMap(sample => {
+    if (sample.costSnapshot === undefined) return [table.currency];
+    return sample.costSnapshot ? [sample.costSnapshot.currency] : [];
+  }));
+  const detailCurrency = currencies.size > 1 ? options.detailCurrency : [...currencies][0];
 
   for (const sample of inWindow) {
     // 每条采样用**自己的** at 计价：跨 10:00 的对话前半段空闲价、后半段高峰价。
-    const cost = priceUsage(sample.usage, { model: sample.model, at: sample.at, table });
+    const snapshot = sample.costSnapshot === undefined ? priceUsage(sample.usage, { model: sample.model, at: sample.at, table })
+      : sample.costSnapshot;
+    const cost = snapshot?.currency === detailCurrency ? snapshot : null;
     // 分组键：有 purpose 就按用途分组（插件的自用调用），否则按会话分组（对话消耗）。
     // 前缀是必要的——否则一个叫 `diary` 的会话 id 会和用途 `diary` 撞成同一行。
     const key = sample.purpose ? `purpose:${sample.purpose}` : sample.sessionId;
@@ -309,13 +326,13 @@ export function aggregateUsage(samples: readonly UsageSample[], options: Aggrega
     target.turns.add(turnKey);
     target.steps.add(stepKey);
     target.buckets = addBuckets(target.buckets, sample.usage);
-    target.cost = addCost(target.cost, cost);
+    if (cost) target.cost = addCost(target.cost, cost);
     // lastAt 取最大；虽然上面已按 at 升序排过，这条不变量仍显式保证，不依赖遍历顺序。
     target.lastAt = Math.max(target.lastAt, sample.at);
     sessions.set(key, target);
 
     totalsBuckets = addBuckets(totalsBuckets, sample.usage);
-    totalsCost = addCost(totalsCost, cost);
+    if (cost) totalsCost = addCost(totalsCost, cost);
     allTurns.add(turnKey);
     allSteps.add(stepKey);
 
@@ -326,11 +343,12 @@ export function aggregateUsage(samples: readonly UsageSample[], options: Aggrega
       tokens: 0,
       cost: 0,
       calls: 0,
+      pricedCalls: 0,
       // 档位按桶的整点算：整点本身就是档位边界，所以「这一小时是什么价」是确定的。
       tier: (isPeakAt(hourKey, table) ? 'peak' : 'off') as PriceTier
     };
     bucket.tokens += totalTokensOf(sample.usage);
-    bucket.cost += cost.total;
+    if (cost) { bucket.cost += cost.total; bucket.pricedCalls += 1; }
     bucket.calls += 1;
     hourly.set(hourKey, bucket);
   }
@@ -378,7 +396,7 @@ export function aggregateUsage(samples: readonly UsageSample[], options: Aggrega
   // 下面这份是「现在」的单价摘要，只用于展示：金额已在循环里按各采样的时刻算完，别拿它乘总量。
   const nowRates = ratesAt(undefined, now, table);
   const estimated = totalsCost.estimatedCount > 0;
-  if (estimated) notes.push('价目表没覆盖会话用的模型，这几条按兜底价估算（界面标「估算」）。');
+  if (estimated) notes.push('金额按参考价目估算。');
   if (inWindow.length === 0) notes.push(options.emptyNote ?? '还没有可统计的用量：会话产生一次模型调用后，这里才会出现数据。');
 
   return {

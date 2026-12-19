@@ -55,6 +55,19 @@ async function main(): Promise<void> {
   check('必需索引都在', good.facts.indexes > 0, good.facts.indexes)
 
   // ── 2. 缺触发器 = 只追加不变量失效，必须拦 ────────────────────────────────
+  const incomplete = cloneDb(baseFile, 'missing-recent-schema')
+  {
+    const db = new DatabaseSync(incomplete)
+    db.exec('DROP TABLE project_compaction_receipts')
+    db.exec('DROP TRIGGER trg_topic_follow_no_delete')
+    db.exec('DROP INDEX idx_recall_response')
+    db.close()
+  }
+  const checked = checkDatabaseFile({ file: incomplete, expectedVersion: SCHEMA_VERSION, personaId: 'main' })
+  for (const name of ['project_compaction_receipts', 'trg_topic_follow_no_delete', 'idx_recall_response']) {
+    check(`缺少 ${name} 时拒绝恢复`, !checked.ok && checked.problems.some(item => item.detail.includes(name)))
+  }
+
   const noTrigger = cloneDb(baseFile, 'no-trigger')
   {
     const db = new DatabaseSync(noTrigger)

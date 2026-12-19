@@ -79,7 +79,7 @@ console.log('[P5-1a persona-runtime]')
 // A. 状态矩阵
 {
   const { dir } = makeDir()
-  const text = '我是灵伴。\n我会先接住情绪，再一起想办法。'
+  const text = '我是心灵。\n我会先接住情绪，再一起想办法。'
   writeLocked(dir, text)
   const p = readPersonaProjection({ dataDir: dir })
   check('locked+hash -> ready', p.status === 'ready', p.status)
@@ -229,7 +229,7 @@ check('估算随长度单调', estimatePersonaTokens('字'.repeat(100)) > estima
 // E. P5-1b：延迟 dataDir、Agent 绑定、收紧上限、热重载
 {
   const { dir } = makeDir()
-  const text = '我是灵伴（P5-1b marker）。'
+  const text = '我是心灵（P5-1b marker）。'
   writeLocked(dir, text)
   let currentDir = ''
   let provider: ((assembly?: { agent?: { id?: string } }) => string) | null = null

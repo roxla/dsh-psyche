@@ -180,11 +180,11 @@ async function main(): Promise<void> {
   ok('旧实现（只比覆盖层现存的键）会漏掉残留旧值', sameContactLimits({}, { 'private:10001': 10, 'private:10002': 5 }) === false)
   eq('桥判定索引里 A 已是新值 10、B 仍是 5', contactLimitsInEffect(merged), { 'private:10001': 10, 'private:10002': 5 })
   eq('未应用时索引还是旧值（3 / 5）', contactLimitsInEffect(started), { 'private:10001': 3, 'private:10002': 5 })
-  const service = readFileSync('src/lib/qq-admin-service.ts', 'utf8')
+  const service = readFileSync('packages/qq/src/business/qq-admin-service.ts', 'utf8')
   ok('接口按预期有效值核对（sameEffectiveContactLimits）', service.includes('sameEffectiveContactLimits('))
   ok('缺宿主读回判「未核验」而不是当成空表', service.includes('host-readback-missing') && service.includes('contactLimitsInEffect?.') === false)
   ok('接口不再只看「桥有没有这个能力」', service.includes('hasContactLimits') === false)
-  const bridgeSource = readFileSync('src/lib/qq-bridge.ts', 'utf8')
+  const bridgeSource = readFileSync('packages/qq/src/business/qq-bridge.ts', 'utf8')
   ok('桥交出判定索引里的实际值', bridgeSource.includes('contactLimitsInEffect(): Record<string, number>'))
   const client = readFileSync('src/client/tabs/qq.ts', 'utf8')
   ok('界面写「已保存，运行时未核验」', client.includes('（已保存，运行时未核验）'))
@@ -192,11 +192,13 @@ async function main(): Promise<void> {
 
   // ③ 路由接线：必须挂在 guardAdmin 之后，且 GET/POST 都走同一服务
   const index = readFileSync('src/index.ts', 'utf8')
-  const at = index.indexOf("path: '/api/psyche/qq/admin/contact-limits'")
-  ok('原生路由已注册', at >= 0)
-  const head = index.slice(at, at + 700)
-  ok('路由在 guardAdmin 之后闸门', head.includes('guardAdmin(request, response'))
-  ok('GET 走 contactLimitsView、POST 走 saveContactLimit', /contactLimitsView\(\)/.test(index) && /saveContactLimit\(body\)/.test(index))
+  const routes = readFileSync('packages/qq/src/business/qq-admin-routes.ts', 'utf8')
+  const at = routes.indexOf("route('contact-limits',")
+  ok('原生路由已注册', at >= 0 && index.includes('...createQqAdminRoutes<HttpRequest, HttpResponse>'))
+  const head = routes.slice(at, routes.indexOf('\n    route(', at + 1))
+  ok('路由在 guardAdmin 之后闸门', index.includes('if (!guardAdmin(request, response, { method })) return null') &&
+    routes.includes('const owner = options.owner(request, response, method)') && head.includes('withService'))
+  ok('GET 走 contactLimitsView、POST 走 saveContactLimit', /contactLimitsView\(\)/.test(head) && /saveContactLimit\(body\)/.test(head))
 
   console.log(`[qq-contact-limits] ${passed} 通过 / ${failed} 失败`)
   if (failed > 0) process.exitCode = 1

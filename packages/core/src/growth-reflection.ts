@@ -4,7 +4,7 @@
  * 边界（冻结契约，docs/design/p5-growth-reflection-contract.md；
  * Schema v29 细节 docs/design/p5-r2-schema-v29-freeze.md）：
  * - 只生成候选：不确认、不生效、不改 identity.md、不投影 Prompt；
- * - 只从「本次未处理、非助手」的 Source 与 fact / stance revision 生成；
+ * - 从本次未处理的非助手 Source 和 fact / stance 生成。belief 仅限有桌面本人原话支持的表达偏好。
  * - scope 取全部证据可见域的交集，空交集失败关闭（no_change），不提升 global；
  * - 独立性按等价类（independence_key）归并，不凭不同 source_id 冒充独立；
  * - 水位是逐条 Source 的已处理账本，不再比较时间；只有 proposed/no_change 写 processed；
@@ -21,6 +21,9 @@
 import { createHash } from 'node:crypto'
 import type { Db } from './adapter.js'
 import { PREFIX, newId } from './ids.js'
+import { andMemoryActive } from './memory-hygiene.js'
+import { sameScopeEvidenceActive } from './derived-access.js'
+import { desktopExpressionSources, stableExpression } from './expression-preference.js'
 import { isGrowthCandidateWorthy } from './growth-candidate-filter.js'
 
 export type GrowthReflectionStatus =
@@ -140,6 +143,10 @@ function mergeScopes(scopes: Array<string | null>): { scope: string | null; conf
 
 function sha256(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+
+export function growthSemanticKey(type: string, artifactId: string, scope: string): string {
+  return sha256(`${type}\n${artifactId}\n${scope}`)
 }
 
 function triggerKeyOf(personaId: string, sourceIds: string[]): string {
@@ -413,7 +420,14 @@ export function reflectGrowthCandidates(db: Db, options: ReflectGrowthOptions = 
       `SELECT r.artifact_id, r.revision, r.statement, r.subject_refs, a.kind
          FROM artifact_revisions r
          JOIN artifacts a ON a.artifact_id = r.artifact_id
-        WHERE a.persona_id=? AND a.kind IN ('fact','stance')
+        WHERE a.persona_id=? AND a.kind IN ('fact','stance','belief')
+          AND r.state='active' AND r.revision=(SELECT MAX(h.revision) FROM artifact_revisions h WHERE h.artifact_id=a.artifact_id)
+          ${andMemoryActive('a')}
+          AND NOT EXISTS (
+            SELECT 1 FROM artifact_evidence basis JOIN sources s ON s.source_id=basis.source_id
+            WHERE basis.artifact_id=r.artifact_id AND basis.revision=r.revision
+              AND NOT (${sameScopeEvidenceActive('s', 'growth')})
+          )
           AND EXISTS (
             SELECT 1 FROM artifact_evidence e
              WHERE e.artifact_id=r.artifact_id AND e.revision=r.revision
@@ -428,12 +442,13 @@ export function reflectGrowthCandidates(db: Db, options: ReflectGrowthOptions = 
     let rejected = 0
 
     for (const revision of revisions) {
-      const type: GrowthCandidateType | null =
-        revision.kind === 'fact' ? 'new_fact' : revision.revision > 1 ? 'revise_stance' : null
+      const preference = stableExpression(revision.statement)
+      const type: GrowthCandidateType | null = preference ? 'new_habit'
+        : revision.kind === 'fact' ? 'new_fact' : revision.kind === 'stance' && revision.revision > 1 ? 'revise_stance' : null
       if (!type) continue
 
       // P2：只收有独立命题的 statement；碎片/纯话语/临时指令不进入候选账本。
-      if (options.candidateFilter !== false && !isGrowthCandidateWorthy(revision.statement, type)) {
+      if (!preference && options.candidateFilter !== false && !isGrowthCandidateWorthy(revision.statement, type)) {
         rejected += 1
         continue
       }
@@ -447,6 +462,16 @@ export function reflectGrowthCandidates(db: Db, options: ReflectGrowthOptions = 
             AND s.source_id IN (${placeholders})`,
         [revision.artifact_id, revision.revision, ...originalIds],
       )
+      if (preference) {
+        const all = db.all<{ source_id: string }>(
+          'SELECT source_id FROM artifact_evidence WHERE artifact_id=? AND revision=?', [revision.artifact_id, revision.revision])
+        // Promotion may require separate activity windows. Check the entire
+        // artifact but only attribute this reflection's own session below.
+        if (!evidenceSources.length || !desktopExpressionSources(db, all.map(row => row.source_id), revision.statement)) {
+          rejected += 1
+          continue
+        }
+      }
       const merged = mergeScopes(evidenceSources.map(scopeOf))
       if (merged.conflict) {
         scopeConflict = true
@@ -458,7 +483,7 @@ export function reflectGrowthCandidates(db: Db, options: ReflectGrowthOptions = 
       }
 
       const keys = new Set(evidenceSources.map(independenceOf).filter((key): key is string => Boolean(key)))
-      const semanticKey = sha256(`${type}\n${revision.artifact_id}\n${merged.scope}`)
+      const semanticKey = growthSemanticKey(type, revision.artifact_id, merged.scope)
       const existingCandidate = db.get<{ candidate_id: string; independent_count: number }>(
         `SELECT candidate_id, independent_count FROM growth_candidates
           WHERE persona_id=? AND semantic_key=? AND status='proposed'
@@ -504,7 +529,7 @@ export function reflectGrowthCandidates(db: Db, options: ReflectGrowthOptions = 
           semanticKey,
           type,
           revision.subject_refs || '[]',
-          revision.kind === 'fact' ? 'fact' : 'stance',
+          preference ? 'desktop-expression' : revision.kind === 'fact' ? 'fact' : 'stance',
           revision.statement,
           merged.scope,
           keys.size,

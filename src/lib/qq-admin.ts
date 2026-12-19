@@ -7,6 +7,11 @@
 // 设计冻结：`docs/design/p4-a-3-admin-page.md`。
 
 import { redactSecrets } from './secret-redact.js'
+import type { QqProtocolStatus } from 'dsh-psyche-qq/business/qq-protocol-status'
+export type { QqProtocolStatus } from 'dsh-psyche-qq/business/qq-protocol-status'
+import { maskQqId } from 'dsh-psyche-qq'
+
+export { maskQqId }
 
 export type QqAdminLevel = 'info' | 'warn' | 'error'
 
@@ -55,7 +60,9 @@ export function logExtraFromDetail(detail: Record<string, unknown> | undefined):
 export interface QqBridgeAdminSnapshot {
   running: boolean
   connection: QqAdminConnection
+  protocol?: QqProtocolStatus
   accountOnline: boolean | null
+  accountView?: string
   selfId: string | null
   nickname: string | null
   allowFromValid: boolean
@@ -88,12 +95,15 @@ export interface QqBridgeAdminSnapshot {
 export interface QqAdminPayload {
   ok: true
   enabled: boolean
+  blockedReason?: string | null
+  configuredProvider?: import('dsh-psyche-qq').QqConnectionProvider | 'invalid'
   /** 桥接启动失败的原因；`enabled: false` 且这里非空，说明是故障不是没开。 */
   startError?: string | null
   /** 启动失败累计次数。 */
   failedEpoch?: number
   connection: QqAdminConnection
-  account: { uinMasked: string | null; nickname: string | null; online: boolean | null }
+  protocol?: QqProtocolStatus
+  account: { uinMasked: string | null; nickname: string | null; online: boolean | null; view?: string }
   allowFrom: {
     ownerConfigured: boolean
     ownerMasked: string | null
@@ -124,15 +134,6 @@ export interface QqAdminPayload {
 }
 
 const LONG_NUMBER = /\b[1-9]\d{4,11}\b/g
-
-/** QQ 号脱敏：保留前 3 位与末 2 位；太短的值整体打码。 */
-export function maskQqId(value: string | null | undefined): string | null {
-  if (value === null || value === undefined) return null
-  const text = String(value).trim()
-  if (text === '') return null
-  if (text.length <= 5) return '*'.repeat(text.length)
-  return `${text.slice(0, 3)}****${text.slice(-2)}`
-}
 
 /**
  * 日志脱敏。发生在进入环形缓冲之前，而不是 UI 渲染时；因此缓冲里也不留原文。
@@ -233,6 +234,8 @@ export function formatQqLogLine(message: string, detail?: Record<string, unknown
 
 export function buildQqAdminPayload(input: {
   enabled: boolean
+  blockedReason?: string | null
+  configuredProvider?: QqAdminPayload['configuredProvider']
   /**
    * 桥接最近一次的启动错误。
    *
@@ -252,6 +255,8 @@ export function buildQqAdminPayload(input: {
     return {
       ok: true,
       enabled: false,
+      ...(input.configuredProvider ? { configuredProvider: input.configuredProvider } : {}),
+      ...(input.blockedReason ? { blockedReason: input.blockedReason } : {}),
       startError: input.startError ?? null,
       failedEpoch: input.failedEpoch ?? 0,
       connection: 'unknown',
@@ -276,11 +281,14 @@ export function buildQqAdminPayload(input: {
   return {
     ok: true,
     enabled: true,
+    ...(input.configuredProvider ? { configuredProvider: input.configuredProvider } : {}),
     connection: snapshot.connection,
+    ...(snapshot.protocol === undefined ? {} : { protocol: snapshot.protocol }),
     account: {
       uinMasked: maskQqId(snapshot.selfId),
       nickname: snapshot.nickname,
       online: snapshot.accountOnline,
+      ...(snapshot.accountView === undefined ? {} : { view: snapshot.accountView }),
     },
     allowFrom: {
       ownerConfigured: snapshot.allowFromOwner !== null && snapshot.allowFromOwner.trim() !== '',

@@ -60,7 +60,10 @@ for(const [label,groups,value] of [
  let release;let writes=0
  const held=new Promise((r)=>{release=r})
  const h=harness(config(),async(_input,isActive)=>{await held;if(!isActive())return null;writes++;return {retained:false,replayed:false}})
- h.socket.message(event());h.socket.message(event('late'));await flush();await h.bridge.stop();release();await flush()
+ h.socket.message(event());h.socket.message(event('late'));await flush()
+ const stopping = h.bridge.stop()
+ release()
+ await stopping
  eq('卸载后迟到准备和队列不写库',writes,0)
 }
 {

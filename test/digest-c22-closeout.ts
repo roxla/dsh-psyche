@@ -313,9 +313,9 @@ try {
 
     const upgraded = await openFile(file)
     eq(
-      'v42→v47 应用迁移链 43..48',
+      'v42→v66 应用迁移链 43..66',
       upgraded.applied.map((m) => m.version).join(','),
-      '43,44,45,46,47,48',
+      '43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66',
     )
     eq('v42→v46 后 user_version', upgraded.db.userVersion(), SCHEMA_VERSION)
     // 表数与「同样迁移到 v46 的全新库」自比，避免把 FTS 影子表算进来
@@ -324,7 +324,7 @@ try {
     check('v42→v46 后表数不少于 83', tableCount(upgraded.db) >= EXPECTED_TABLE_COUNT, {
       tables: tableCount(upgraded.db),
     })
-    eq('v42→v46 后触发器数 55', triggerCount(upgraded.db), 55)
+    eq('v42→v66 后触发器数 70', triggerCount(upgraded.db), 70)
     eq(
       'v42→v46 后旧业务数据仍在',
       String(upgraded.db.get<{ n?: string | null }>(`SELECT canonical_name AS n FROM projects WHERE project_id = 'p_v42'`)?.n ?? ''),
@@ -354,9 +354,9 @@ try {
       raw.close()
     }
     const resumed = await openFile(interruptFile)
-    eq('中断后重新打开只补 v46、v47、v48 三条', resumed.applied.map((m) => m.version).join(','), '46,47,48')
+    eq('中断后重新打开只补 v46 至 v66', resumed.applied.map((m) => m.version).join(','), '46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66')
     eq('中断恢复后 user_version', resumed.db.userVersion(), SCHEMA_VERSION)
-    eq('中断恢复后触发器数 55', triggerCount(resumed.db), 55)
+    eq('中断恢复后触发器数 70', triggerCount(resumed.db), 70)
     check('中断恢复后文件存在', existsSync(interruptFile))
   }
   // ── ④ 第 103/8 轮补证：V1 在租约恢复与重新排队两条路径上的隔离 + 结构化阻塞原因

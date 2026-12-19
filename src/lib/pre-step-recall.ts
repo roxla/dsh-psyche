@@ -17,6 +17,10 @@
  * 拿不到唯一可归属的输入就不要猜。
  */
 
+import { hasLegacyMemoryBlock, isHostConversationMessage } from './final-check.js'
+import { retiredContext } from './continuity-surface.js'
+import { randomUUID } from 'node:crypto'
+
 /** 注入块的来源标记；摘旧块时只认它，不看正文（正文可被复制或伪造）。 */
 export const RECALL_INJECTION = 'conversation-recall'
 
@@ -163,18 +167,161 @@ export function extractRecallQuery(input: {
   }
 }
 
+/** 是否是本插件注入的日常召回块：只认 id 前缀和来源标记，不看正文。 */
+function isRecallBlock(raw: unknown): boolean {
+  if (raw === null || typeof raw !== 'object') return false
+  const id = idOf(raw)
+  if (isHostConversationMessage(raw)) return false
+  const kind = sourceKindOf(raw)
+  if ((kind === null || kind === 'psyche-memory') && id?.startsWith(RECALL_MESSAGE_PREFIX)) return true
+  const source = (raw as RawMessage).source
+  if (source === null || typeof source !== 'object') return false
+  const marker = (source as { psyche?: unknown }).psyche
+  if (marker === null || typeof marker !== 'object') return false
+  return (marker as { injection?: unknown }).injection === RECALL_INJECTION
+}
+
 /** 摘掉历史里的旧召回块（含本次要重写的那一块）。 */
 export function stripRecallBlocks(messages: unknown[]): unknown[] {
-  return messages.filter((raw) => {
-    const id = idOf(raw)
-    if (id !== null && id.startsWith(RECALL_MESSAGE_PREFIX)) return false
-    if (raw === null || typeof raw !== 'object') return true
-    const source = (raw as RawMessage).source
-    if (source === null || typeof source !== 'object') return true
-    const marker = (source as { psyche?: unknown }).psyche
-    if (marker === null || typeof marker !== 'object') return true
-    return (marker as { injection?: unknown }).injection !== RECALL_INJECTION
+  return messages.filter((raw) => !isRecallBlock(raw))
+}
+
+export interface ConversationRecallGrant {
+  messageId: string
+  content: string
+  canRead(): boolean
+}
+
+/** 一次最终请求复核的结果：既给出应保留的消息，也说明本请求的召回块是否被保留。 */
+export interface ConversationRecallScope {
+  /** 去掉旧块、改过的块、重复块和已失效块后的消息。 */
+  messages: unknown[]
+  /** 需要移除的消息数。 */
+  removed: number
+  /** 与本请求 grant 的 id 和正文都一致的召回块数。 */
+  matchedGrant: number
+  /** 复核后是否保留了一个本请求 grant 的召回块。 */
+  keptGrant: boolean
+}
+
+/** 复核本请求的召回块：只保留当前请求签发、正文未改且仍可读的那一块。 */
+export function scopeConversationRecall(messages: unknown[], grant?: ConversationRecallGrant): ConversationRecallScope {
+  const ordinary = new Set(stripRecallBlocks(messages))
+  let retained = false
+  let matchedGrant = 0
+  const scoped = messages.filter((message) => {
+    if (ordinary.has(message)) return true
+    const record = message as RawMessage
+    if (grant === undefined || record.id !== grant.messageId || JSON.stringify(record.content) !== grant.content) return false
+    matchedGrant += 1
+    if (retained) return false
+    try { retained = grant.canRead() } catch { return false }
+    return retained
   })
+  return { messages: scoped, removed: messages.length - scoped.length, matchedGrant, keptGrant: retained }
+}
+
+/** Recheck the single block issued for this request, keeping all ordinary messages. */
+export function verifyConversationRecall(messages: unknown[], grant?: ConversationRecallGrant): unknown[] {
+  return scopeConversationRecall(messages, grant).messages
+}
+
+export interface ConversationRecallEnforcement {
+  /** 有任何失效块残留都必须拒绝，包括旧轮、撤权、重复及内容变化。 */
+  ok: boolean
+  /** 是否真的原地改写了请求消息数组。 */
+  applied: boolean
+  /** 需要移除的消息数。 */
+  removed: number
+  /** 与本请求 grant 的 id 和正文都一致的召回块数。 */
+  matchedGrant: number
+  /** 复核后是否保留了一个本请求 grant 的召回块。 */
+  keptGrant: boolean
+}
+
+// 一次清理后只允许复核，不循环重写或重放模型调用。
+export function enforceConversationRecall(messages: unknown[], grant?: ConversationRecallGrant): ConversationRecallEnforcement {
+  const scope = scopeConversationRecall(messages, grant)
+  const base = { removed: scope.removed, matchedGrant: scope.matchedGrant, keptGrant: scope.keptGrant }
+  if (scope.removed === 0) return { ok: true, applied: false, ...base }
+  if (Object.isFrozen(messages)) return { ok: false, applied: false, ...base }
+  try {
+    messages.splice(0, messages.length, ...scope.messages)
+    return { ok: scopeConversationRecall(messages, grant).removed === 0, applied: true, ...base }
+  } catch {
+    return { ok: false, applied: false, ...base }
+  }
+}
+
+// pre-step 的输入和已持久化的 Surface 是两条路径，两边都要先摘除旧派生消息。
+function isStructuredMemory(message: unknown): boolean {
+  const record = message as { source?: { psyche?: { injection?: unknown } } } | null
+  if (record?.source?.psyche?.injection === 'memory-context' || hasLegacyMemoryBlock(message)) return true
+  if (isHostConversationMessage(message)) return false
+  const kind = sourceKindOf(message)
+  return (kind === null || kind === 'psyche-memory') && /^msg_psyche_[0-9a-f-]{36}$/iu.test(idOf(message) ?? '')
+}
+
+export function stripPreviousMemory(messages: unknown[]): unknown[] {
+  return messages.filter(message => !isRecallBlock(message) && !isStructuredMemory(message))
+}
+
+interface RecallSurfaceSession {
+  readonly surface?: { readonly nodes?: readonly number[] }
+  eventAt?(seq: number): unknown
+  append?(type: string, data: unknown, opts?: unknown): unknown
+}
+
+/**
+ * 在请求构建之前把会话表面里的旧召回块换成空 user 消息（surface replace）。
+ *
+ * 不能用 system/message：DSH 的会话格式要求 system/message 必须落在已打开的
+ * turn/step 内，而 pre-step 执行时 step/start 还没写进日志，追加出来的
+ * system/message 会让下一次历史加载报 "system/message does not match an open
+ * turn and step"。user/message 没有这条步骤约束；空 content 的 user 消息会被
+ * Provider 适配器跳过（DeepSeek 适配器明确跳过空 user/assistant 消息），所以
+ * 它不进入模型输入，旧块只留在 append-only 日志里供人查看。
+ * 返回成功退休的块数；宿主接口缺失或单块替换失败都不抛出。
+ */
+export function retireRecallSurfaceBlocks(session: unknown, onFailure?: (error: unknown) => void): number {
+  const s = session as RecallSurfaceSession | null | undefined
+  const nodes = s?.surface?.nodes
+  const append = s?.append
+  if (s === null || s === undefined || !Array.isArray(nodes) || typeof append !== 'function') return 0
+  let retired = 0
+  for (const seq of [...nodes]) {
+    if (typeof seq !== 'number') continue
+    let event: unknown
+    try { event = typeof s.eventAt === 'function' ? s.eventAt(seq) : undefined } catch (error) { onFailure?.(error); continue }
+    const record = event as { type?: unknown; data?: unknown } | null | undefined
+    if (record?.type !== 'user/message') continue
+    if (sourceKindOf(record.data) === 'runtime-context') {
+      try {
+        const context = retiredContext(record.data)
+        if (context) {
+          append.call(s, 'user/message', context, {
+            surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq],
+          })
+          retired += 1
+        }
+      } catch (error) { onFailure?.(error) }
+      continue
+    }
+    if (!isRecallBlock(record.data) && !isStructuredMemory(record.data)) continue
+    try {
+      append.call(s, 'user/message', {
+        id: `msg_psyche_retired_${randomUUID()}`,
+        role: 'user',
+        content: [],
+        source: { kind: 'psyche-memory', form: 'notice', summary: '已退休的对话召回' },
+      }, { surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] })
+      retired += 1
+    } catch (error) {
+      onFailure?.(error)
+      // 单个旧块退休失败不打断本轮；最终请求复核仍会拒绝残留的失效块。
+    }
+  }
+  return retired
 }
 
 /**
@@ -189,7 +336,7 @@ export function buildRecallMessage(input: {
   sourceIds: string[]
   sessionRef: string | null
   id: string
-}): unknown {
+}) {
   return {
     id: `${RECALL_MESSAGE_PREFIX}${input.id}`,
     role: 'user',

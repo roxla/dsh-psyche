@@ -138,6 +138,12 @@ export function recordExternalSource(db: Db, input: ExternalSourceInput): Record
       if (!same) throw new Error('E_SOURCE_IMMUTABLE')
       return { row: { ...existing, deletion_action: deletionActionOf(db, input.sourceId) }, created: false }
     }
+    // Transport retries can assign a fresh source ID to the same withdrawn item.
+    const withdrawn = db.get(`SELECT 1 FROM external_sources x
+      JOIN external_source_deletion_events d ON d.source_id=x.source_id
+      WHERE x.kind=? AND x.provenance=? AND x.content_sha256=? AND x.scope=? AND x.scope_ref IS ?
+      LIMIT 1`, [input.kind, provenance, contentSha, input.scope, scopeRef])
+    if (withdrawn) throw new Error('E_SOURCE_WITHDRAWN')
     db.prepare(
       `INSERT INTO external_sources (
          source_id, kind, provenance, content_sha256, risk_flags,
@@ -174,37 +180,58 @@ export function andExternalSourceActive(alias = 'e'): string {
   return `NOT EXISTS (SELECT 1 FROM external_source_deletion_events d WHERE d.source_id = ${alias}.source_id)`
 }
 
-/**
- * Recall 侧统一谓词：头版本证据里含已删除外部来源的 Artifact 不参与召回。
- * 只检查当前头版本（与 FTS/LIKE/listHeads/final-check 的读取口径一致），
- * 历史 revision 的删除不必让整条记忆永久消失。
- */
-export function andHeadEvidenceSourcesActive(artifactAlias = 'a', revisionExpr = 'r.revision'): string {
-  if (!ALIAS_RE.test(artifactAlias)) throw new Error('E_ALIAS_INVALID')
-  if (!/^[A-Za-z_][A-Za-z0-9_.]*$/.test(revisionExpr)) throw new Error('E_ALIAS_INVALID')
-  return `NOT EXISTS (
-    SELECT 1 FROM artifact_evidence ae
-    JOIN external_source_deletion_events d
-      ON d.source_id = ae.source_id
-     AND d.event_id = (SELECT MAX(x.event_id) FROM external_source_deletion_events x WHERE x.source_id = ae.source_id)
-    WHERE ae.artifact_id = ${artifactAlias}.artifact_id
-      AND ae.revision = ${revisionExpr}
+// Walk back only from the proposed inputs. UNION also terminates cyclic quotations
+// and lineage imported from older databases.
+function withdrawnEvidence(roots: string, lineage = ''): string {
+  return `EXISTS (SELECT 1 FROM external_source_deletion_events) AND EXISTS (
+    WITH RECURSIVE ${lineage} evidence_sources(id) AS (
+      ${roots}
+      UNION SELECT ref.value FROM evidence_sources es JOIN sources src ON src.source_id=es.id
+        JOIN json_each(CASE WHEN json_valid(src.quoted_source_refs) THEN src.quoted_source_refs ELSE '[]' END) ref
+    )
+    SELECT 1 FROM evidence_sources es JOIN external_source_deletion_events d ON d.source_id=es.id
   )`
 }
 
-/** 单条 Artifact 头版本是否引用了已删除的外部来源（final-check 用）。 */
+export function sourceEvidenceWithdrawn(db: Pick<Db, 'get'>, ids: readonly string[]): boolean {
+  return ids.length > 0 && !!db.get(
+    `SELECT 1 WHERE ${withdrawnEvidence('SELECT value FROM json_each(?)')}`, [JSON.stringify(ids)])
+}
+
+// Keep this traversal symmetric with affectedBy in erase-projections. A rebuilt
+// fact with independent evidence has no lineage back to the redacted version.
+function revisionWithdrawn(id: string, revision: string): string {
+  return withdrawnEvidence(`
+    SELECT ae.source_id FROM ancestors p JOIN artifact_evidence ae
+      ON ae.artifact_id=p.id AND ae.revision=p.rev
+    UNION SELECT ev.source_id FROM ancestors p JOIN artifact_trigger_events t
+      ON t.artifact_id=p.id AND t.revision=p.rev JOIN event_sources ev ON ev.event_id=t.event_id`,
+    `ancestors(id,rev) AS (
+      SELECT ${id},${revision}
+      UNION SELECT r.artifact_id,r.revision FROM ancestors p JOIN artifact_lineage l
+        ON l.artifact_id=p.id AND l.revision=p.rev JOIN artifact_revisions r
+        ON r.artifact_id=l.from_artifact_id AND (l.from_revision IS NULL OR r.revision=l.from_revision)
+    ),`)
+}
+
+export function andEventSourcesActive(alias = 'events'): string {
+  if (!ALIAS_RE.test(alias)) throw new Error('E_ALIAS_INVALID')
+  const roots = `SELECT source_id FROM event_sources WHERE event_id=${alias}.event_id`
+  return `NOT (${withdrawnEvidence(roots)})`
+}
+
+export function andHeadEvidenceSourcesActive(artifactAlias = 'a', revisionExpr = 'r.revision'): string {
+  if (!ALIAS_RE.test(artifactAlias)) throw new Error('E_ALIAS_INVALID')
+  if (!/^[A-Za-z_][A-Za-z0-9_.]*$/.test(revisionExpr)) throw new Error('E_ALIAS_INVALID')
+  return `NOT (${revisionWithdrawn(artifactAlias + '.artifact_id', revisionExpr)})`
+}
+
 export function revisionHasDeletedExternalSource(db: Db, artifactId: string, revision: number): boolean {
-  const row = db.get<{ n: number }>(
-    `SELECT COUNT(*) AS n FROM artifact_evidence ae
-       WHERE ae.artifact_id = ? AND ae.revision = ?
-         AND EXISTS (SELECT 1 FROM external_source_deletion_events d WHERE d.source_id = ae.source_id)`,
-    [artifactId, revision],
-  ) as { n: number } | undefined
-  return Number(row?.n ?? 0) > 0
+  return !!db.get(`SELECT 1 WHERE ${revisionWithdrawn('?', '?')}`, [artifactId, revision])
 }
 
 export function listExternalSources(
-  db: Db,
+  db: Pick<Db, 'all'>,
   options: { kind?: ExternalSourceKind; includeDeleted?: boolean } = {},
 ): ExternalSourceRow[] {
   const where: string[] = []
@@ -221,7 +248,7 @@ export function listExternalSources(
     FROM external_sources e
     ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
     ORDER BY e.created_at DESC, e.source_id`
-  return db.prepare(sql).all(...params) as ExternalSourceRow[]
+  return db.all<ExternalSourceRow>(sql, params)
 }
 
 export interface DeletionResult {

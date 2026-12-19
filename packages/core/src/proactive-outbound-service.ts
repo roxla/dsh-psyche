@@ -20,6 +20,7 @@ import {
 } from './proactive-outbox.js'
 import type { ChatTarget, ChatTransport } from './chat-transport.js'
 import { CODE, PsycheError, invalid } from './errors.js'
+import { ActivityBudgetExceededError, readActivityBudgetLimits, runBudgetedActivity } from './activity-budget.js'
 
 export interface OutboundServiceOptions {
   readonly store: OutboxStore
@@ -140,10 +141,18 @@ export class OutboundService {
       }
       let result
       try {
-        result = await this.transport.send(this.#targetOf(row), { text: row.payloadText })
-      } catch {
-        // 请求已发出但结果不可知：只能核验，不能自动重发。
-        result = { outcome: 'unknown' as const, errorCode: 'transport_exception' }
+        const db = this.store.db
+        result = await runBudgetedActivity(db, () => readActivityBudgetLimits(db), 'proactive-send', new AbortController().signal,
+          () => this.transport.send(this.#targetOf(row), { text: row.payloadText }), {
+            outcome: ({ outcome, errorCode }) => ({
+              state: outcome === 'accepted' ? 'consumed' : outcome === 'permanent' ||
+                (outcome === 'retryable' && (errorCode === 'rate_limited' || errorCode === 'retcode:429')) ? 'refunded' : 'unknown',
+            }),
+          })
+      } catch (error) {
+        result = error instanceof ActivityBudgetExceededError
+          ? { outcome: 'permanent' as const, errorCode: 'activity_budget_exhausted' }
+          : { outcome: 'unknown' as const, errorCode: 'transport_exception' }
       }
       const applied = this.store.applyResult(row.outboxId, result, now)
       if (!applied.applied) continue

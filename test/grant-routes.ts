@@ -13,9 +13,24 @@
  *
  * 跑法：`node test/grant-routes.ts`（要求先 `npm run build`）。
  */
-import { buildGrantRoutes, grantErrorStatus, HOST_GRANTOR } from '../dist/lib/grant-routes.js'
+import { createHash, generateKeyPairSync } from 'node:crypto'
+import { buildGrantRoutes, grantErrorStatus } from '../dist/lib/grant-routes.js'
 import type { GrantRouteDeps } from '../dist/lib/grant-routes.js'
 import { buildTools } from '../dist/lib/tools.js'
+import { OwnerHttpAuthority } from '../dist/lib/owner-http.js'
+import { EcosystemOwner } from '../dist/lib/ecosystem-owner.js'
+import { AdminTokenHolder } from '../dist/lib/qq-admin-auth.js'
+import { createOwnerHttpClient } from '../tools/lib/owner-http-client.mjs'
+
+const keys = generateKeyPairSync('ed25519')
+const publicDer = keys.publicKey.export({ type: 'spki', format: 'der' })
+const HOST_GRANTOR = `host:owner:${createHash('sha256').update(publicDer).digest('hex')}`
+const authority = new OwnerHttpAuthority(new EcosystemOwner(publicDer.toString('base64url')), new AdminTokenHolder())
+const client = createOwnerHttpClient(keys.privateKey, async (target, method, body, headers) => {
+  const response = { statusCode: 0, body: '', end(value: string) { this.body = value } }
+  await authority.gateway().handler({ url: target, method, body, headers: { host: '127.0.0.1:32100', ...headers } }, response)
+  return { status: response.statusCode, body: JSON.parse(response.body) }
+})
 
 let pass = 0
 let fail = 0
@@ -37,15 +52,25 @@ interface FakeResponse {
 }
 
 const makeResponse = (): FakeResponse => ({ statusCode: 0, headers: {}, body: '' })
-const send = (response: FakeResponse, statusCode: number, body: unknown): void => {
+const send = (response: FakeResponse & { end(value: string): void }, statusCode: number, body: unknown): void => {
   response.statusCode = statusCode
-  response.body = JSON.stringify(body)
+  response.end(JSON.stringify(body))
 }
-const sendJson = (response: FakeResponse, body: unknown): void => send(response, 200, body)
+const sendJson = (response: Parameters<typeof send>[0], body: unknown): void => send(response, 200, body)
 const bodyOf = (response: FakeResponse): any => JSON.parse(response.body || '{}')
 
 const makeRequest = (method: string, body?: unknown, url?: string): any =>
   url === undefined ? { method, body } : { method, body, url }
+
+async function invoke(route: ReturnType<typeof buildGrantRoutes>[number], request: any, response: FakeResponse) {
+  const dispose = authority.register(route)
+  try {
+    const received = await client.call(request.url ?? route.path, { method: request.method,
+      body: request.method === 'GET' ? null : request.body ?? {}, token: await client.session() })
+    response.statusCode = received.status
+    response.body = JSON.stringify(received.body)
+  } finally { dispose() }
+}
 
 const readJsonBody = async (request: any): Promise<Record<string, unknown>> => {
   if (request.body && typeof request.body === 'object' && !Array.isArray(request.body)) return request.body
@@ -135,7 +160,7 @@ async function main(): Promise<void> {
     const { core, calls } = makeCore()
     const routes = buildGrantRoutes(depsFor(core))
     const response = makeResponse()
-    await routes[0].handler(
+    await invoke(routes[0],
       makeRequest('POST', { artifactId: 'art_1', grantedBy: 'model:evil', granted_by: 'model:evil' }) as never,
       response as never,
     )
@@ -151,14 +176,14 @@ async function main(): Promise<void> {
   {
     const routes = buildGrantRoutes(depsFor(makeCore().core))
     const response = makeResponse()
-    await routes[0].handler(makeRequest('POST', {}) as never, response as never)
+    await invoke(routes[0], makeRequest('POST', {}) as never, response as never)
     check('既无 artifactId 也无 statement → 400', response.statusCode === 400, bodyOf(response))
   }
   {
     const routes = buildGrantRoutes(depsFor(makeCore().core))
     const response = makeResponse()
-    await routes[0].handler(makeRequest('GET') as never, response as never)
-    check('GET 签发口 → 405', response.statusCode === 405)
+    await invoke(routes[0], makeRequest('GET') as never, response as never)
+    check('GET 签发口 → 403', response.statusCode === 403)
   }
 
   // ── 4. 错误码映射 ───────────────────────────────────────────────────
@@ -179,7 +204,7 @@ async function main(): Promise<void> {
     })
     const routes = buildGrantRoutes(depsFor(core))
     const response = makeResponse()
-    await routes[0].handler(makeRequest('POST', { artifactId: 'art_1' }) as never, response as never)
+    await invoke(routes[0], makeRequest('POST', { artifactId: 'art_1' }) as never, response as never)
     check('Core 抛 E_STATE → 409', response.statusCode === 409, bodyOf(response))
     check('错误体带 code', bodyOf(response).code === 'E_STATE')
   }
@@ -188,7 +213,7 @@ async function main(): Promise<void> {
   {
     const routes = buildGrantRoutes(depsFor(null, '记忆引擎没起来'))
     const response = makeResponse()
-    await routes[0].handler(makeRequest('POST', { artifactId: 'art_1' }) as never, response as never)
+    await invoke(routes[0], makeRequest('POST', { artifactId: 'art_1' }) as never, response as never)
     check('Core 为空 → 503', response.statusCode === 503)
     check('503 带原因', bodyOf(response).error === '记忆引擎没起来')
   }
@@ -198,7 +223,7 @@ async function main(): Promise<void> {
     const { core, calls } = makeCore()
     const routes = buildGrantRoutes(depsFor(core))
     const response = makeResponse()
-    await routes[1].handler(makeRequest('POST', { grantId: 'grn_test_1' }) as never, response as never)
+    await invoke(routes[1], makeRequest('POST', { grantId: 'grn_test_1' }) as never, response as never)
     check('撤销 200', response.statusCode === 200, bodyOf(response))
     check('撤销返回 alreadyRevoked=false', bodyOf(response).alreadyRevoked === false)
     check('撤销人由宿主固定', calls[0]?.input?.revokedBy === HOST_GRANTOR)
@@ -206,7 +231,7 @@ async function main(): Promise<void> {
   {
     const routes = buildGrantRoutes(depsFor(makeCore().core))
     const response = makeResponse()
-    await routes[1].handler(makeRequest('POST', {}) as never, response as never)
+    await invoke(routes[1], makeRequest('POST', {}) as never, response as never)
     check('撤销缺 grantId → 400', response.statusCode === 400)
   }
 
@@ -215,7 +240,7 @@ async function main(): Promise<void> {
     const { core, calls } = makeCore()
     const routes = buildGrantRoutes(depsFor(core))
     const response = makeResponse()
-    await routes[2].handler(
+    await invoke(routes[2],
       makeRequest('GET', undefined, '/api/psyche/disclosure/grants?artifactId=art_1&limit=10') as never,
       response as never,
     )
@@ -224,6 +249,27 @@ async function main(): Promise<void> {
     check('列表返回行', Array.isArray(body.rows) && body.rows.length === 1)
     check('列表按 artifactId 过滤', calls[0]?.input?.artifactId === 'art_1')
     check('列表不含正文', !JSON.stringify(body).includes('statement'))
+  }
+
+  {
+    const { core, calls } = makeCore()
+    const dependencies = depsFor(core)
+    const didEnter = Promise.withResolvers<void>()
+    const ready = Promise.withResolvers<void>()
+    const [route] = buildGrantRoutes({ ...dependencies, ready: ready.promise })
+    const dispose = authority.register({ ...route, handler(request, response) {
+      didEnter.resolve()
+      return route.handler(request, response)
+    } })
+    try {
+      const token = await client.session()
+      const late = client.call(route.path, { method: 'POST', body: { artifactId: 'art_1' }, token })
+      await didEnter.promise
+      const locked = await client.call('/api/psyche/owner/logout', { method: 'POST', body: {}, token })
+      ready.resolve()
+      const denied = await late
+      check('签名通过后锁定面板，在途签发也不能落库或读回', locked.status === 200 && denied.status === 403 && calls.length === 0)
+    } finally { dispose() }
   }
 
   // ── 8. 授权入口不是模型工具 ─────────────────────────────────────────

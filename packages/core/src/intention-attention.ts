@@ -53,11 +53,11 @@ export const ATTENTION_KIND_ORDER: readonly AttentionKind[] = Object.freeze([
   'idle-window',
 ])
 
-export type AttentionScopeKind = 'personal' | 'contact' | 'room'
+export type AttentionScopeKind = 'personal' | 'contact' | 'room' | 'project'
 
 export interface AttentionScope {
   kind: AttentionScopeKind
-  /** contact/room 作用域必填；personal 不得填写。 */
+  /** contact、room 和 project 均有范围标识。 */
   id?: string
 }
 
@@ -103,10 +103,12 @@ export interface OpenItemSignal {
   updatedAt: string
   dueAt?: string
   evidenceIds: readonly string[]
+  scope?: AttentionScope
 }
 
 export interface ThemeSignal {
   key: string
+  followed?: boolean
   statement?: string
   count: number
   lastSeenAt: string
@@ -172,9 +174,9 @@ function validEvidence(ids: readonly string[] | undefined): string[] {
   return [...seen].sort()
 }
 
-function validScope(scope: AttentionScope): boolean {
+export function validAttentionScope(scope: AttentionScope): boolean {
   if (scope.kind === 'personal') return scope.id === undefined
-  if (scope.kind === 'contact' || scope.kind === 'room') {
+  if (scope.kind === 'contact' || scope.kind === 'room' || scope.kind === 'project') {
     return typeof scope.id === 'string' && scope.id.trim().length > 0
   }
   return false
@@ -200,7 +202,7 @@ export function scanAttention(input: AttentionInput): AttentionScanResult {
   const byId = new Map<string, AttentionItem>()
 
   const push = (item: AttentionItem): void => {
-    if (!validScope(item.scope)) {
+    if (!validAttentionScope(item.scope)) {
       skipped.push({ kind: item.kind, key: item.attentionId, reason: 'invalid-scope' })
       return
     }
@@ -291,10 +293,11 @@ export function scanAttention(input: AttentionInput): AttentionScanResult {
     if (nowMs - updatedMs < MIN_OPEN_ITEM_AGE_MS) return
     const evidenceIds = validEvidence(item.evidenceIds)
     const statement = typeof item.statement === 'string' && item.statement.trim().length > 0 ? item.statement : id
+    const scope: AttentionScope = kind === 'open-plan' ? item.scope ?? { kind: 'personal' } : { kind: 'personal' }
     push({
-      attentionId: stableId(kind, kind, { kind: 'personal' }, id),
+      attentionId: stableId(kind, kind, scope, id),
       kind,
-      scope: { kind: 'personal' },
+      scope,
       title: cleanText(statement, 80),
       evidenceIds,
       confidence: kind === 'open-commitment' ? 0.8 : 0.65,
@@ -314,7 +317,7 @@ export function scanAttention(input: AttentionInput): AttentionScanResult {
       skipped.push({ kind: 'recurring-theme', key, reason: 'invalid-time' })
       continue
     }
-    if (nowMs - lastMs > THEME_LOOKBACK_MS) continue
+    if (lastMs > nowMs || (!theme.followed && nowMs - lastMs > THEME_LOOKBACK_MS)) continue
     const evidenceIds = validEvidence(theme.evidenceIds)
     const label = theme.statement && theme.statement.trim().length > 0 ? theme.statement : key
     push({

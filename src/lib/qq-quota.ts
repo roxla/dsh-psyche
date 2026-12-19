@@ -23,45 +23,9 @@ export interface QqQuotaDb {
   transaction<T>(fn: () => T): T
 }
 
-export type QqQuotaScope = 'private' | 'group'
-export type QqQuotaPeriod = 'minute' | 'hour' | 'day'
-
-/** 额度对象键：登录账号 + 私聊/群聊 + 对象稳定 ID（群取群号，同群共用）。 */
-export interface QqQuotaTarget {
-  accountId: string
-  scope: QqQuotaScope
-  objectId: string
-}
-
-/** 三周期上限；`null` = 该周期不限。 */
-export interface QqQuotaLimits {
-  maxPerMinute: number | null
-  maxPerHour: number | null
-  maxPerDay: number | null
-}
-
-/**
- * 预占的结果。`reused` 表示同投递键已有行（幂等命中），没有新扣一次。
- *
- * `claimToken` 是这一轮预占的领取凭据（Schema v48）：派发与放弃都必须带上它。
- * 幂等命中且原行仍在 `reserved` 时返回 `null`——凭据已被上一次领取拿走，
- * 同一个 key 的重复 `reserve` 不能把别人的凭据再递出来。
- */
-export type QqQuotaReserveResult =
-  | { ok: true; reservationId: string; reused: boolean; state: string; claimToken: string | null }
-  | { ok: false; reason: 'quota-exceeded'; period: QqQuotaPeriod }
-
-/**
- * 派发许可的结果。只有 `granted: true` 才允许外发一次。
- *
- * `quota-exceeded` 是第 187 轮要求分开的那一类：派发时重核三窗发现已满，
- * 它与「回复时段关闭」不是一回事，诊断要能分辨。
- */
-export type QqQuotaDispatchResult =
-  | { granted: true; reservationId: string }
-  | { granted: false; reason: 'not-reserved' | 'expired' | 'window-closed' | 'revoked' | 'quota-exceeded' | 'stale-executor' | 'stale-claim'; period?: QqQuotaPeriod }
-
-export type QqQuotaSettleOutcome = 'sent' | 'released' | 'unknown'
+import type { QqQuotaDispatchResult, QqQuotaLimits, QqQuotaPeriod, QqQuotaReserveResult, QqQuotaScope, QqQuotaSettleOutcome, QqQuotaTarget } from 'dsh-psyche-qq/business/qq-quota-policy'
+export type { QqQuotaDispatchResult, QqQuotaLimits, QqQuotaPeriod, QqQuotaReserveResult, QqQuotaScope, QqQuotaSettleOutcome, QqQuotaTarget } from 'dsh-psyche-qq/business/qq-quota-policy'
+export { qqReplyDeliveryKey, resolveQqQuotaLimits } from 'dsh-psyche-qq/business/qq-quota-policy'
 
 /** 未结算预占的存活期：只用于回收**从未进入 dispatching** 的行。 */
 export const QQ_QUOTA_TTL_MS = 10 * 60 * 1000
@@ -85,26 +49,6 @@ let quotaClaimSeq = 0
 function newClaimToken(at: number): string {
   quotaClaimSeq += 1
   return `qc_${at.toString(36)}_${quotaClaimSeq.toString(36)}_${Math.random().toString(36).slice(2, 10)}`
-}
-
-/**
- * 普通回复的投递键（第 188 轮第 1 条）。
- *
- * 由「登录账号 + 私聊/群聊 + 对象稳定 ID + 已验证的入站 message_id + 用途 + 段号」组成：
- * 同一条入站消息的回复被重试时键不变，账本据此只授予一次派发许可。
- * 段号留给将来的长文本/图片拆分（首条拆分路径接入时逐段递增）。
- */
-export function qqReplyDeliveryKey(input: {
-  accountId: string
-  kind: 'private' | 'group'
-  peerId: string
-  inReplyTo: string
-  purpose?: string
-  segment?: number
-}): string {
-  const purpose = input.purpose ?? 'reply'
-  const segment = input.segment ?? 0
-  return `${input.accountId}|${input.kind}|${input.peerId}|in${input.inReplyTo}|${purpose}|s${segment}`
 }
 
 /** 计费行（占额度的状态）。`unknown` 也占额度，直到窗口把它的 charged_at 移出去。 */
@@ -189,7 +133,7 @@ const ALL_PERIODS: readonly QqQuotaPeriod[] = ['minute', 'hour', 'day']
  */
 export class QqQuotaLedger {
   readonly #db: QqQuotaDb
-  readonly #timeZone: string
+  #timeZone: string
   readonly #clock: () => number
   #executorId: string
   #epoch = 0
@@ -290,6 +234,30 @@ export class QqQuotaLedger {
       return this.#highWater
     }
     return at
+  }
+
+  /** 生效的自然日时区（第 216 轮 C2）。 */
+  timeZone(): string {
+    return this.#timeZone
+  }
+
+  /**
+   * 切换自然日时区。
+   *
+   * 语义：**新账**按新时区算自然日；既有行的 `charged_at` 原值不动，所以历史记录
+   * 在新时区下的归属会跟着变——这正是「切换时区」该有的效果，不是数据迁移。
+   * 滚动 60 秒 / 3600 秒窗口与时区无关，不受影响。
+   */
+  setTimeZone(timeZone: string): void {
+    const zone = timeZone.trim()
+    if (zone === '') throw new Error('timeZone 不能为空')
+    // 时区名交给 Intl 判定：账本不猜，也不接受 Asia/China 这种近似写法。
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: zone })
+    } catch {
+      throw new Error(`不是有效的 IANA 时区：${zone}`)
+    }
+    this.#timeZone = zone
   }
 
   /** 某对象在某周期的已用量（诊断与界面用）。 */
@@ -521,6 +489,57 @@ export class QqQuotaLedger {
    * 只允许 `unknown → sent / released`，一次为限；`sent` 保留占用，`released` 退额。
    */
   /**
+   * 按「对端号 + 提醒 id」找可能的额度行（Owner 裁决用）。
+   *
+   * 队列行里没有登录账号，拼不出完整投递键；这里按投递键的固定后缀
+   * （`|inreminder:<id>|reminder|s0`）在该对端号上找候选。返回多行说明分不清是哪一笔——
+   * 调用方必须停下来，不许挑一行猜。
+   */
+  findReminderCandidates(
+    objectId: string,
+    reminderId: string,
+  ): Array<{ reservationId: string; accountId: string; deliveryKey: string; state: string }> {
+    const suffix = `|inreminder:${reminderId}|reminder|s0`
+    const rows = this.#db.all<{
+      reservation_id: string
+      account_id: string
+      delivery_key: string
+      state: string
+    }>(
+      `SELECT reservation_id, account_id, delivery_key, state FROM qq_quota_reservations
+        WHERE scope = 'private' AND object_id = ?
+          AND substr(delivery_key, -length(?)) = ?
+        ORDER BY reservation_id ASC`,
+      [objectId, suffix, suffix],
+    )
+    return rows.map((row) => ({
+      reservationId: row.reservation_id,
+      accountId: row.account_id,
+      deliveryKey: row.delivery_key,
+      state: row.state,
+    }))
+  }
+
+  /**
+   * 在**调用方已开的事务里**收敛一条 unknown（不自己开事务）。
+   *
+   * 队列行与额度行必须一起落地：任一侧没写成就整体回滚，
+   * 不能出现「队列判了已送达、额度还挂着 unknown」这种半成品。
+   */
+  settleUnknownInTx(reservationId: string, verdict: 'sent' | 'released', reason: string): boolean {
+    const at = Math.max(this.#clock(), this.#highWater)
+    const changed = this.#db.run(
+      `UPDATE qq_quota_reservations
+          SET state = ?, settled_at = ?, reason = ?
+        WHERE reservation_id = ? AND state = 'unknown' AND settled_at IS NULL`,
+      [verdict, at, reason, reservationId],
+    )
+    if (changed.changes !== 1) return false
+    this.#bumpHighWater(at)
+    return true
+  }
+
+  /**
    * 按投递身份定位一行（只读，不返回凭据）。
    *
    * Owner 裁决片用它把「队列行上可恢复的投递身份」换成额度行的 `reservation_id`：
@@ -717,24 +736,5 @@ export class QqQuotaLedger {
     if (at <= this.#highWater) return
     this.#highWater = at
     this.#db.run('UPDATE qq_quota_meta SET clock_high_water = ? WHERE id = 1 AND clock_high_water < ?', [at, at])
-  }
-}
-
-/**
- * 把「既有小时上限 + 新增分钟/每日」合成三周期。
- *
- * 配置优先级见契约 §6.2：`unlimited` 覆盖既有小时值；缺项按缺省（继承）处理。
- */
-export function resolveQqQuotaLimits(input: {
-  maxPerHour?: number | null
-  quota?: { mode: 'limited' | 'unlimited'; maxPerMinute?: number; maxPerDay?: number } | null
-}): QqQuotaLimits {
-  if (input.quota?.mode === 'unlimited') {
-    return { maxPerMinute: null, maxPerHour: null, maxPerDay: null }
-  }
-  return {
-    maxPerMinute: input.quota?.maxPerMinute ?? null,
-    maxPerHour: input.maxPerHour ?? null,
-    maxPerDay: input.quota?.maxPerDay ?? null,
   }
 }

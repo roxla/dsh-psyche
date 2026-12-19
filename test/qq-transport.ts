@@ -129,6 +129,13 @@ function makeDeps(overrides = {}) {
   })
   const thrown = await createQqTransport(throwingDeps.deps).send(privateTarget, { text: 'x' })
   ok('D9 异常 unknown（不得当成失败重发）', thrown.outcome === 'unknown' && thrown.errorCode === 'send-exception')
+
+  const gatedDeps = makeDeps()
+  const gated = createQqTransport({ ...gatedDeps.deps, capabilities: () => ({ text: true, image: false,
+    replyQuote: false, proactive: false }) }, { purpose: 'proactive' })
+  const resultBeforeDispatch = await gated.send(privateTarget, { text: '未派发' })
+  ok('D10 能力撤回后主动发送明确未派发', resultBeforeDispatch.outcome === 'permanent' &&
+    resultBeforeDispatch.errorCode === 'capability-unavailable' && gatedDeps.calls.length === 0)
 }
 
 // E. close 不关闭共享连接

@@ -111,6 +111,59 @@ runtimeInputs.bind(createHostBindingCapability({ sessionId: 'session-B', platfor
   trustedSource: 'channel-adapter',
 })
 
+await fact(['token-1', 'token-2'], '雪山练习' + '测试'.repeat(710), { subjectRefs: ['ct_aaaa1'] })
+const over = new PreStepInjector({ db, runtimeInputs, maxChars: 4000 }).inject(
+  { id: 'session-A' }, userMessage('雪山练习'), { turn: 1, step: 0 })
+ok('含来源标签的实际序列化结果受 token 上限约束', !over.injected && over.composed?.items.length === 0 && over.manifest === null)
+const genuine = { ...userMessage('团子')[0], id: 'msg_psyche_user', source: { kind: 'user' } }
+const freshInput = new PreStepInjector({ db, runtimeInputs }).inject({ id: 'session-A' }, [genuine], { turn: 10, step: 0 })
+ok('保留与旧记忆前缀重名的真人输入', freshInput.injected && freshInput.messages[0] === genuine)
+const coverageInjector = new PreStepInjector({ db, runtimeInputs, maxItems: 2, aliases: [['bluewhale', '项目代号']] })
+const multi = (text: string) => coverageInjector.inject({ id: 'session-A' }, userMessage(text), { turn: 15, step: 0 })
+eq('排除同组中文名后英文别名不反向带回中文事实', multi('我问的不是项目代号，是bluewhale').injected, false)
+eq('带引号的同组改口不会反向命中', multi('我想问的不是“项目代号”，而是「bluewhale」。').injected, false)
+eq('同组改口仍可直接命中明确指定的中文名', multi('不是bluewhale，我问的是项目代号').injected, true)
+for (const text of ['项目代号，这条已失效。', '项目代号；别提了', '别再提项目代号了', '项目代号，刚刚说错了',
+  '项目代号这条不算了', '项目代号，刚才那条当我没说', '项目代号先别提了', '项目代号以后不要再提啦',
+  '项目代号：这条撤回吧', '项目代号？算了', '项目代号，我刚才说错啦']) {
+  eq('明确撤回避免自动注入 ' + text, multi(text).injected, false)
+}
+await fact(['overlap-1', 'overlap-2'], '柠檬工坊与松鼠仓库共用编号。')
+const distinguish = new PreStepInjector({ db, runtimeInputs, aliases: [['柠檬工坊', '松鼠仓库']] })
+eq('自动注入排除混合事实', distinguish.inject({ id: 'session-A' },
+  userMessage('我问的不是松鼠仓库，是柠檬工坊'), { turn: 16, step: 0 }).injected, false)
+const plain = await fact(['plain-1', 'plain-2'], '柠檬工坊的营业时间是上午九点。', { subjectRefs: ['ct_aaaa1'] })
+eq('无别名时明确改口只注入新话题', multi('我问的不是松鼠仓库，是柠檬工坊').composed?.items.map(item => item.artifactId), [plain])
+eq('无别名且后置撤回时不注入', multi('不是松鼠仓库，我问的是柠檬工坊；先别提了').injected, false)
+const mixed = multi('bluewhale；团子是我；煤球是我')
+const picked = mixed.composed?.items.map(item => item.artifactId) ?? []
+ok('自动注入按分句覆盖不同事项和别名，跨联系人结果不占位',
+  picked.length === 2 && picked.includes(globalId) && picked.includes(privateAId) && !picked.includes(privateBId), picked)
+eq('否定条件不拆开检索', multi('项目代号；不要团子是我').injected, false)
+eq('排他条件不拆开检索', multi('项目代号；只要煤球是我').injected, false)
+eq('重复别名和原词仅占一项', multi('bluewhale；项目代号').composed?.items.length, 1)
+
+eq('改口不能单独召回前半句', multi('项目代号；改成新的').injected, false)
+eq('后置否定不能拆成单独的别名', multi('bluewhale；别提这个').injected, false)
+eq('后置更正不能拆成单独的别名', multi('bluewhale；我说错了').injected, false)
+for (const restriction of ['当时的名字', '最初怎么叫的', '原来叫什么', '这个说法已过期', '这条已经失效']) {
+  eq('后置历史或失效条件需要完整匹配 ' + restriction, multi('bluewhale；' + restriction).injected, false)
+}
+eq('口语否定不能丢失', multi('项目代号；没这么说').injected, false)
+const scopedInjector = new PreStepInjector({ db, runtimeInputs, scopedAliases: [
+  { surface: 'personal', targetId: 'ct_aaaa1', terms: ['鲸鱼代称', '项目代号'] },
+] })
+for (const id of ['session-A', 'session-B']) {
+  const result = scopedInjector.inject({ id }, userMessage('鲸鱼代称'), { turn: 16, step: 0 })
+  eq('自动注入仅使用当前联系人别名 ' + id, result.injected, id === 'session-A')
+  const question = scopedInjector.inject({ id }, userMessage('你还记得鲸鱼代称吗？'), { turn: 17, step: 0 })
+  eq('口语别名自动注入仍按联系人隔离 ' + id, question.injected, id === 'session-A')
+  const colloquial = scopedInjector.inject({ id }, userMessage('鲸鱼代称指的是什么？'), { turn: 18, step: 0 })
+  eq('完整别名释义问句仍按联系人隔离 ' + id, colloquial.injected, id === 'session-A')
+  const corrected = scopedInjector.inject({ id }, userMessage('我说错了，我问的是鲸鱼代称。'), {turn:19,step:0})
+  eq('明确改口只展开当前联系人对应的别名 ' + id, corrected.injected, id === 'session-A')
+}
+
 const injector = new PreStepInjector({ db, runtimeInputs })
 const agentA = { id: 'session-A' }
 const agentB = { id: 'session-B' }
@@ -186,6 +239,10 @@ ok('伪造标记不影响幂等判断（仍注入）', forgedResult.injected, fo
 
 // ── C-INJ-07：无 user 消息 → 不注入 ─────────────────────────────────────
 eq('无用户文本 → no-query', injector.inject(agentB, [{ role: 'assistant', content: '嗯。' }], { turn: 2, step: 0 }).skipped, 'no-query')
+eq('独立问候在自动结构化召回前结束',
+  injector.inject(agentB, userMessage('Ｈｅｌｌｏ！'), { turn: 2, step: 1 }).skipped, 'greeting')
+ok('问候后带主题不会触发问候短路',
+  injector.inject(agentB, userMessage('你好，检查已记录的决策。'), { turn: 2, step: 2 }).skipped !== 'greeting')
 
 // ── C-INJ-08：无命中 → 不注入 ───────────────────────────────────────────
 eq('无命中 → empty', injector.inject(agentB, userMessage('量子力学薛定谔'), { turn: 3, step: 0 }).skipped, 'empty')

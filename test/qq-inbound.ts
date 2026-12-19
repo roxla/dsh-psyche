@@ -58,6 +58,16 @@ const unknownCq = oneBotMessage({ raw_message: '[CQ:trace,file=/etc/passwd]hi' }
 ok('cq unknown placeholder', unknownCq.text === '[消息]hi', unknownCq.text)
 ok('cq unknown no path', !unknownCq.text.includes('/etc/passwd'))
 
+const stringCq = oneBotMessage({ message: '[CQ:image,file=/tmp/secret.png,url=https://example.org]说明', raw_message: '后备正文' })
+ok('字符串 message 与 raw_message 共用媒体脱敏', stringCq.text === '[图片]说明' && !JSON.stringify(stringCq).includes('secret'))
+ok('区分字符串兜底和原始段', !stringCq.structured && mixed.structured)
+const malformed = oneBotMessage({ message: '[CQ:at,qq=12345,name=%][CQ:text,text=50%][CQ:constructor,x=private]' })
+ok('异常百分号与未知标签可读', malformed.text === '@%50%[消息]' && !malformed.media.length)
+const invalidRef = oneBotMessage({ message: [{ type: 'reply', data: { id: '/tmp/ref' } }, { type: 'at', data: { name: '小明' } }] })
+ok('缺少有效身份的段不产生引用或提及事实', invalidRef.replyToMessageId === null && invalidRef.mentions === 0)
+const literal = oneBotMessage({ message: [{ type: 'text', data: { text: '@小明 [CQ:image]' } }] })
+ok('结构化正文中的字面量只作文字', literal.text === '@小明 [CQ:image]' && !literal.media.length && !literal.mentions)
+
 // 6. 纯媒体消息仍有可读正文；纯空消息为空。
 const imageOnly = oneBotMessage({ message: [{ type: 'image', data: { file: 'x.jpg' } }] })
 ok('media only text', imageOnly.text === '[图片]', imageOnly.text)

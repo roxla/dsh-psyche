@@ -4,6 +4,7 @@
 // 画面层的滚动位置恢复用「ref 指到可读写 scrollTop 的假节点」验时序，不依赖真实 DOM（见第 ⑤ 段）。
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
+import { openRunningQqPanel } from './helpers/running-panel.mjs'
 
 let passed = 0
 const failures = []
@@ -58,7 +59,7 @@ const baseAnswer = url => {
   // 先匹配 diagnostics：`/api/psyche/qq/diagnostics` 也包含 `/api/psyche/qq`，
   // 顺序反了会把它当成主视图，`diag.items` 就成 undefined。
   if (url.includes('/diagnostics')) return { ok: true, available: true, items: [] }
-  if (url.includes('/qq/workspace')) return { ok: true, available: true, state: 'ready' }
+  if (url.includes('/qq/workspace') || url.includes('/qq/admin/workspace')) return { ok: true, available: true, state: 'ready' }
   if (url.includes('/api/psyche/qq')) {
     return {
       ok: true, enabled: true, connection: 'connected',
@@ -86,7 +87,8 @@ function createPage() {
   }
   vm.runInNewContext(readFileSync('dist/client/index.js', 'utf8'), context)
   plugin.apply({ slots: { inject(_name, cb) { return cb() }, register(meta, component) { if (meta.name === 'main') Page = component; return () => {} } } })
-  const child = Page({}).props.children[0]
+  const unwrapHost = el => { let node = el; while (node && node.type?.prototype?.render) node = Array.isArray(node.props.children) ? node.props.children[0] : node.props.children; return node }
+  const child = unwrapHost(Page({}).props.children[0])
   const page = mount(child.type)
   const open = id => { find(page.render(), n => n.props?.id === 'lb-tab-' + id).props.onClick(); page.render() }
   const settle = async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); page.render() }
@@ -96,7 +98,7 @@ function createPage() {
 
 const harness = async () => {
   const p = createPage()
-  p.open('qq')
+  await openRunningQqPanel(p)
   const node = find(p.page.render(), n => n.type?.name === 'QqAdminTab')
   if (!node) throw new Error('QqAdminTab not mounted')
   const qq = mount(node.type, node.props)

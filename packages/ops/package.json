@@ -3,7 +3,7 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
-  "description": "灵伴桌面操作能力：只执行、不判断，sent 与 observed 分开。P1-1 骨架。",
+  "description": "心灵桌面操作能力：只执行、不判断，sent 与 observed 分开。P1-1 骨架。",
   "license": "MIT",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

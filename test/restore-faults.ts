@@ -7,10 +7,10 @@
 // 4. pending 后目标被外部改过 → 拒绝替换，记 recovery_required；
 // 5. 恢复库自检失败 → 回滚旧目录，不良库不进入正常运行；
 // 6. 完成后再 apply → no-op，不重复换目录；
-// 7. journal 文件损坏 → 当作没有任务，不猜、不动库。
+// 7. journal 文件损坏 → 阻断启动并保全数据库。
 //
 // 直接对着构建产物跑：node test/restore-faults.ts（需先 npm run build）
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -24,6 +24,7 @@ import {
   prepareRestorePackage,
   readRestoreJournal,
   restoreJournalPath,
+  restoreStatus,
 } from '../dist/lib/restore.js'
 
 let passed = 0
@@ -61,7 +62,7 @@ async function makePackage(name) {
   const { dir, db } = await makeDataDir(name)
   const core = new Core({ db, config: {}, dataDir: dir })
   await core.capture({ text: '主人喜欢深海和鲸鱼', channel: 'desktop', sessionRef: 'sess-fault-src', origin: 'user' })
-  writeFileSync(join(dir, 'identity.md'), '# 灵伴\n\n她是深海里的鲸。\n', 'utf8')
+  writeFileSync(join(dir, 'identity.md'), '# 心灵\n\n她是深海里的鲸。\n', 'utf8')
   const archive = createArchive({
     db,
     dataDir: dir,
@@ -174,14 +175,32 @@ async function main() {
     ok('数据仍是包里的', countSources(target.dir) === 1)
   }
 
-  // 7) journal 损坏：当作没有任务，不猜、不动库
+  // 7) journal 损坏：停在恢复门禁并保留数据
   {
     const target = await makeDataDir('broken-journal')
     writeFileSync(restoreJournalPath(target.dir), '{ not json', 'utf8')
     const outcome = applyPendingRestore({ dataDir: target.dir })
-    ok('损坏 journal 视为无任务', outcome.ok && outcome.applied === false && outcome.reason === 'no-pending', outcome.reason)
+    ok('损坏 journal 阻止业务启动', !outcome.ok && outcome.applied === false && outcome.reason === 'recovery-required', outcome.reason)
+    const status = restoreStatus({ dataDir: target.dir })
+    ok('损坏记录在查询时提示核对并禁止再次准备', !status.ok && !status.target && status.note.includes('核对'))
     ok('损坏 journal 不动库', countSources(target.dir) === 0)
     target.db.close()
+  }
+
+  {
+    const parent = join(sandbox, 'sibling-journals')
+    const target = join(parent, 'target')
+    const sibling = join(parent, 'other-profile')
+    const plan = prepareRestorePackage({ dataDir: target, file: pkg, schemaVersion: SCHEMA_VERSION })
+    const legacy = join(parent, '.psyche-restore-state.json')
+    renameSync(restoreJournalPath(target), legacy)
+    ok('同级资料目录忽略其他目标的旧恢复记录', applyPendingRestore({ dataDir: sibling }).reason === 'no-pending')
+    ok('旧恢复记录仍由原目标读取', readRestoreJournal(target)?.restoreId === plan.restoreId)
+    mkdirSync(target)
+    writeFileSync(join(target, 'identity.md'), '准备恢复后另行建立的人格', 'utf8')
+    const result = grab(() => confirmRestore({ dataDir: target, restoreId: plan.restoreId, schemaVersion: SCHEMA_VERSION }))
+    ok('空目录导入确认时复核目标仍为空', result instanceof Error && readRestoreJournal(target)?.phase === 'prepared')
+    ok('确认失败保留新写入的人格', readFileSync(join(target, 'identity.md'), 'utf8') === '准备恢复后另行建立的人格')
   }
 
   console.log(`[E6-B3] ${passed} 通过 ${failed} 失败`)

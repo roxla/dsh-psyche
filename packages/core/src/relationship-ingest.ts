@@ -39,7 +39,7 @@ export interface AffectSignalRule {
   readonly dimensions: Partial<Record<AffectDimensionKey, number>>
   /**
    * 是否要求句子里有第二人称指向（「你 / 您」）。负向规则默认要求：
-   * 抱怨必须先指向灵伴，才谈得上「对这个人不满」。
+   * 抱怨必须先指向心灵，才谈得上「对这个人不满」。
    */
   readonly requiresAddressee?: boolean
 }
@@ -62,7 +62,7 @@ export const AFFECT_SIGNAL_RULES: readonly AffectSignalRule[] = Object.freeze([
     polarity: 'positive',
     baseDelta: 3,
     // 故意不用裸的「不错 / 厉害 / 挺好」：它们太泛，「今天天气不错」也会命中，
-    // 而那句话跟灵伴没有关系。夸到灵伴头上时，主语几乎总在关键词里。
+    // 而那句话跟心灵没有关系。夸到心灵头上时，主语几乎总在关键词里。
     keywords: ['做得好', '做得不错', '厉害了', '你真棒', '你厉害', '很靠谱'],
     dimensions: { warmth: 0.8, irritation: -0.3 },
   },
@@ -79,15 +79,15 @@ export const AFFECT_SIGNAL_RULES: readonly AffectSignalRule[] = Object.freeze([
     baseDelta: 4,
     keywords: ['烦死', '很烦', '生气', '失望', '气死', '不爽'],
     dimensions: { irritation: 1, tension: 0.8 },
-    // 第 37 轮外部评审 P1（05）：负向信号必须**指向灵伴**才记账。
-    // 「编译器又崩了，我很烦」是在说别的事，记成「对灵伴不满」是错的——
+    // 第 37 轮外部评审 P1（05）：负向信号必须**指向心灵**才记账。
+    // 「编译器又崩了，我很烦」是在说别的事，记成「对心灵不满」是错的——
     // 用户会看到一段他并没有的感情。正向表达（谢谢/夸赞）自带指向，
     // 负向表达必须靠第二人称或明确短语带出来。
     requiresAddressee: true,
   },
 ])
 
-/** 第二人称指向：有它才算「在说灵伴」。 */
+/** 第二人称指向：有它才算「在说心灵」。 */
 const ADDRESSEE = /[你您]/
 /** 紧挨关键词之前的否定词：命中就跳过（「我没有生你的气」不是抱怨）。 */
 const NEGATION = /(?:没|不|别|无|甭)[^。！？!?；;]{0,6}$/
@@ -96,7 +96,7 @@ const NEGATION = /(?:没|不|别|无|甭)[^。！？!?；;]{0,6}$/
 export function detectAffectSignal(text: string): AffectSignalRule | null {
   const normalized = text.toLowerCase()
   for (const rule of AFFECT_SIGNAL_RULES) {
-    // 负向规则要求明确指向灵伴：整句里得有「你 / 您」。
+    // 负向规则要求明确指向心灵：整句里得有「你 / 您」。
     if (rule.requiresAddressee === true && !ADDRESSEE.test(normalized)) continue
     for (const keyword of rule.keywords) {
       const at = normalized.indexOf(keyword.toLowerCase())

@@ -202,7 +202,8 @@ const hasErrorLog = (logs, needle) =>
   eq('A2 不再调用 agents.create', ctx.calls.create, 0)
   eq('A3 消息投递一次', ctx.calls.followup, 1)
   eq('A4 覆盖层模型补写到新会话', ctx.selects, [
-    { sessionId: 'qq-private-10001', provider: 'test-provider', model: 'test-model' },
+    // 第 206 轮：私聊会话 id 带上登录账号（10001 对端、99999 是这台的登录号）。
+    { sessionId: 'qq-private-99999-10001', provider: 'test-provider', model: 'test-model' },
   ])
   // A5：会话已经活在 live 表里，第二条消息直接命中 get，不重复创建。
   ctx.socket.emit(privateEvent('10001'))

@@ -21,7 +21,7 @@ const B = await core.resolveContact({ platform: 'qq', stableUserId: '10002' })
 const D = await core.resolveContact({ platform: 'desktop', stableUserId: 'owner' })
 const T0 = '2026-11-13T01:00:00.000Z'
 const NOW = '2026-11-13T02:00:00.000Z'
-const GRANT = '同意灵伴主动测试至 2026-11-13T12:00:00+08:00；时区 Asia/Shanghai'
+const GRANT = '同意心灵主动测试至 2026-11-13T12:00:00+08:00；时区 Asia/Shanghai'
 let seq = 0
 async function source(text: string, extra: Record<string, unknown> = {}) {
   seq++
@@ -35,13 +35,13 @@ eq('A1 未授权没有同意', read().reason, 'missing')
 eq('A2 Contact 不存在', read('not-a-contact').reason, 'contact-not-found')
 eq('A3 其他平台 Contact 不参与', read(D.contactId).reason, 'contact-not-found')
 eq('A4 带 IANA 和明确截止时间的完整指令', parseConsentCommand(GRANT, T0)?.kind, 'grant')
-eq('A5 没有 IANA 不猜测', parseConsentCommand('同意灵伴主动测试至 2026-11-13T12:00:00+08:00', T0), null)
+eq('A5 没有 IANA 不猜测', parseConsentCommand('同意心灵主动测试至 2026-11-13T12:00:00+08:00', T0), null)
 eq('A6 不接受模糊时区简称', parseConsentCommand(GRANT.replace('Asia/Shanghai', 'CST'), T0), null)
 eq('A7 不存在的 IANA 拒绝', parseConsentCommand(GRANT.replace('Asia/Shanghai', 'Asia/Invalid'), T0), null)
 eq('A8 超过 24h 拒绝', parseConsentCommand(GRANT.replace('2026-11-13', '2026-11-15'), T0), null)
 eq('A9 到期在捕获前拒绝', parseConsentCommand(GRANT.replace('T12:00:00', 'T08:00:00'), T0), null)
 eq('A10 无时区的 ISO 拒绝', parseConsentCommand(GRANT.replace('+08:00', ''), T0), null)
-eq('A11 非法日期不由 Date.parse 归一化', parseConsentCommand('同意灵伴主动测试至 2026-02-30T10:00:00Z；时区 UTC', '2026-02-28T01:00:00Z'), null)
+eq('A11 非法日期不由 Date.parse 归一化', parseConsentCommand('同意心灵主动测试至 2026-02-30T10:00:00Z；时区 UTC', '2026-02-28T01:00:00Z'), null)
 eq('A12 引用转述不算明确指令', parseConsentCommand(`他说：${GRANT}`, T0), null)
 
 const granted = await source(GRANT)
@@ -55,9 +55,9 @@ await source(GRANT, { origin: 'self', kind: 'model' })
 eq('B7 助手重复不构成新授权', read().consent?.sourceId, granted.sourceId)
 await source(GRANT, { channel: 'group' })
 eq('B8 群来源不进入私聊同意', read().consent?.sourceId, granted.sourceId)
-await source('撤回灵伴主动测试')
+await source('撤回心灵主动测试')
 eq('B9 本人撤回生效', read().reason, 'revoked')
-await source('同意灵伴主动测试至 明天；时区 Asia/Shanghai')
+await source('同意心灵主动测试至 明天；时区 Asia/Shanghai')
 eq('B10 非法新授予不回退旧授权', read().reason, 'invalid-command')
 await source(GRANT, { sessionRef: 'qq-private-10002' })
 eq('B11 会话与 Contact 不匹配拒绝', read().reason, 'invalid-source')

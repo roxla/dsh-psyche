@@ -9,6 +9,10 @@
  * - 同一时刻只取一条：score 最高、created_at 最新。
  */
 
+import { seaHeadJoin } from './sea-visibility.js'
+import type { Db } from './adapter.js'
+import { derivedArtifactVisible, derivedSourceVisible } from 'dsh-psyche-core'
+
 export const INTENTION_LINE_MAX_CHARS = 120
 
 export interface IntentionContextRow {
@@ -19,9 +23,7 @@ export interface IntentionContextRow {
   expires_at: number
 }
 
-export interface IntentionContextDb {
-  get?: <T>(sql: string, params?: unknown[]) => T | undefined
-}
+export type IntentionContextDb = Partial<Pick<Db, 'get'>>
 
 const SYSTEM_VOICE = /检测到|内部触发|系统播报|已生成/g
 
@@ -37,6 +39,64 @@ export function normalizeIntentionStatement(statement: string): string {
     .trim()
   if (collapsed.length <= INTENTION_LINE_MAX_CHARS) return collapsed
   return `${collapsed.slice(0, INTENTION_LINE_MAX_CHARS - 1)}…`
+}
+
+export function readPersonalIntention(db: IntentionContextDb, options: {
+  now: number; personaId: string; target?: { intentionId: string; revision: number }
+}): string | null {
+  return personalStatement(db, options, 'internal')
+}
+
+/** Deferred and abandoned rows are for Owner history only. Execution always calls readPersonalIntention. */
+export function personalDecisionHistory(db: Db, now: number) {
+  const rows = db.all<{ intentionId: string; revision: number; status: 'deferred' | 'abandoned'; reason: string;
+    updatedAt: number; reevaluateAt: number | null }>(
+    `SELECT intention_id AS intentionId, revision, status, reason_code AS reason, updated_at AS updatedAt,
+      reevaluate_at AS reevaluateAt FROM intentions WHERE persona_id='main' AND scope='personal'
+      AND ((status='deferred' AND expires_at>?) OR (status='abandoned' AND terminal_at>=?))
+      AND updated_at<=? ORDER BY updated_at DESC, intention_id LIMIT 12`, [now, now - 7 * 86400000, now])
+  return rows.flatMap(row => {
+    const statement = personalStatement(db, { now, personaId: 'main', target: row }, row.status)
+    return statement ? [{ statement, status: row.status, reason: row.reason, updatedAt: row.updatedAt,
+      reevaluateAt: row.status === 'deferred' ? row.reevaluateAt : null }] : []
+  })
+}
+
+function personalStatement(db: IntentionContextDb, options: {
+  now: number; personaId: string; target?: { intentionId: string; revision: number }
+}, status: 'internal' | 'deferred' | 'abandoned'): string | null {
+  const evidence = "CASE WHEN json_valid(i.evidence_json) AND substr(ltrim(i.evidence_json),1,1)='[' THEN i.evidence_json ELSE '[]' END"
+  const target = options.target
+  const access = { surface: 'personal' as const }
+  const source = derivedSourceVisible('s.source_id', access)
+  const artifact = derivedArtifactVisible('a.artifact_id', 'r.revision', access)
+  const row = db.get?.<{ statement: string }>(
+    `SELECT i.statement FROM intentions i
+      WHERE i.persona_id = ? AND i.status = ? AND (i.status='abandoned' OR i.expires_at > ?) AND i.scope = 'personal'
+        AND i.created_at <= ? AND i.updated_at <= ?
+        ${target ? 'AND i.intention_id=? AND i.revision=?' : ''}
+        AND length(trim(i.statement)) > 0 AND json_array_length(${evidence}) > 0
+        AND (i.type <> 'recurring-theme' OR
+          (SELECT COUNT(*) FROM json_each(${evidence}) j WHERE j.value GLOB 'theme:*') = 1)
+        AND NOT EXISTS (
+          SELECT 1 FROM json_each(${evidence}) j WHERE j.type <> 'text' OR NOT (
+            (i.type='recurring-theme' AND j.value GLOB 'theme:*' AND EXISTS (
+              SELECT 1 FROM artifacts a ${seaHeadJoin('a', 'r')}
+              WHERE a.artifact_id=substr(j.value, instr(substr(j.value,7), ':') + 7)
+                AND j.value='theme:' || r.revision || ':' || a.artifact_id AND r.state='active' AND (${artifact.sql})
+            ))
+            OR EXISTS (SELECT 1 FROM global_mood_history h
+              WHERE h.persona_id = i.persona_id AND j.value = 'moodhist:' || h.history_id)
+            OR EXISTS (SELECT 1 FROM sources s WHERE s.source_id = j.value AND (${source.sql}))
+            OR EXISTS (SELECT 1 FROM artifacts a ${seaHeadJoin('a', 'r')}
+              WHERE a.artifact_id = j.value AND (${artifact.sql}))
+          )
+        )
+      ORDER BY i.score DESC, i.created_at DESC, i.intention_id ASC LIMIT 1`,
+    [options.personaId, status, options.now, options.now, options.now, ...(target ? [target.intentionId, target.revision] : []),
+      ...artifact.params, ...source.params, ...artifact.params],
+  )
+  return row ? normalizeIntentionStatement(row.statement) || null : null
 }
 
 function parseEvidenceIds(json: string): string[] {
@@ -82,10 +142,14 @@ function evidenceStillExists(db: IntentionContextDb, evidenceIds: readonly strin
  */
 export function readLatestIntentionLine(
   db: IntentionContextDb | null,
-  options: { now: number; personaId: string },
+  options: { now: number; personaId: string; personalOnly?: boolean },
 ): string | null {
   if (db === null || typeof db.get !== 'function') return null
   try {
+    if (options.personalOnly) {
+      const statement = readPersonalIntention(db, options)
+      return statement === null ? null : `此刻的念头：${statement}`
+    }
     const row = db.get<IntentionContextRow>(
       `SELECT intention_id, type, statement, evidence_json, expires_at
          FROM intentions

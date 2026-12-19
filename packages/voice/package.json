@@ -1,0 +1,20 @@
+{
+  "name": "dsh-psyche-voice",
+  "version": "0.1.4",
+  "type": "module",
+  "description": "Optional local speech synthesis, recognition and CPU voice cloning for Psyche.",
+  "license": "MIT",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./plugin": { "types": "./dist/plugin.d.ts", "default": "./dist/plugin.js" },
+    "./package.json": "./package.json"
+  },
+  "files": ["dist", "README.md", "cordis.patch.yml", "moss-onnx.py"],
+  "bin": { "psyche-voice": "./dist/cli.js" },
+  "scripts": { "build": "tsc -p tsconfig.json", "typecheck": "tsc -p tsconfig.json --noEmit" },
+  "devDependencies": { "dsh-psyche-contract": "workspace:*" },
+  "engines": { "node": ">=24.9.0", "dsh": "0.2.2-rc.5 || 0.3.0-rc.2" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

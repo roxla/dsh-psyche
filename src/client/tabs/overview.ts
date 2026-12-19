@@ -1,4 +1,4 @@
-// 灵伴 · 浏览器半侧：概览页（状态卡、初始化横幅、备份恢复、状态详情）
+// 心灵 · 浏览器半侧：概览页（状态卡、初始化横幅、备份恢复、状态详情）
 
 
 // ── 面板通用件 ────────────────────────────────────────────────
@@ -267,8 +267,7 @@ function InitBanner(props: { data: PanelData; onChanged: () => void }): any {
   React.useEffect(() => {
     if (!needPresets) return undefined
     let alive = true
-    browser
-      .fetch('/api/psyche/init', { headers: { accept: 'application/json' } })
+    ownerHttpFetch('/api/psyche/init', { headers: { accept: 'application/json' } })
       .then((response: any) => (response.ok ? response.json() : Promise.reject(new Error(`HTTP ${response.status}`))))
       .then((body: any) => {
         if (!alive) return
@@ -296,20 +295,7 @@ function InitBanner(props: { data: PanelData; onChanged: () => void }): any {
   const send = (path: string, payload: Record<string, unknown>): void => {
     setBusy(true)
     setError(null)
-    browser
-      .fetch(path, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify(payload),
-      })
-      .then((response: any) =>
-        response.json().then((body: any) => {
-          if (!response.ok || (body && body.ok === false)) {
-            throw new Error(errorMessageOf(body, `HTTP ${response.status}`))
-          }
-          return body
-        }),
-      )
+    postLocalAdminJson(path, props.data.bootstrap?.protectedExisting ? { ...payload, confirmExisting: true } : payload)
       .then(() => {
         setConfirming('')
         props.onChanged()
@@ -432,7 +418,7 @@ function InitBanner(props: { data: PanelData; onChanged: () => void }): any {
             ),
           ),
       confirming === 'init'
-        ? confirmBlock(`确认把人格锁定到「${selected ? selected.name : chosen}」？锁定后只能走显式的重开流程。`, () =>
+        ? confirmBlock(`${props.data.bootstrap?.protectedExisting ? '保留已有数据。' : ''}确认把人格锁定到「${selected ? selected.name : chosen}」？`, () =>
             send('/api/psyche/init/preset', { presetId: chosen }),
           )
         : h(
@@ -453,28 +439,22 @@ function InitBanner(props: { data: PanelData; onChanged: () => void }): any {
       importedFrom ? h('div', { style: { fontSize: 12, color: FAINT } }, `已从 ${importedFrom} 读入，确认前可以继续改。`) : null,
       h('input', {
         type: 'text',
+        className: 'lb-input',
+        'aria-label': '人格名称',
         value: customName,
         disabled: busy,
         placeholder: '名字（可选，缺省「自定义人格」）',
         onChange: (event: any) => setCustomName(event.target.value),
-        style: { padding: '6px 8px', borderRadius: 6, border: '1px solid rgba(127,127,127,.35)', background: 'transparent', color: 'inherit' },
       }),
       h('textarea', {
+        className: 'lb-input',
+        'aria-label': '人格身份正文',
         value: customIdentity,
         disabled: busy,
         rows: 10,
         placeholder: '身份正文…',
         onChange: (event: any) => setCustomIdentity(event.target.value),
-        style: {
-          padding: '6px 8px',
-          borderRadius: 6,
-          border: '1px solid rgba(127,127,127,.35)',
-          background: 'transparent',
-          color: 'inherit',
-          resize: 'vertical',
-          fontFamily: 'inherit',
-          lineHeight: 1.6,
-        },
+        style: { resize: 'vertical', lineHeight: 1.6 },
       }),
       h(
         'div',
@@ -534,8 +514,10 @@ function InitBanner(props: { data: PanelData; onChanged: () => void }): any {
     return bannerShell(
       'warn',
       '初始化没有走完',
-      `上次初始化停在半路（${when}，${who}${alive ? '，进程还活着' : ''}）。数据不会被自动改写，也不会被当成已锁定；请等进程结束后人工收尾（CLI 收尾命令在 I-8 提供），不要重复点初始化。`,
-      null,
+      `上次初始化未完成（${when}，${who}）。${alive ? '请等待该进程结束。' : '继续前会再次校验原文。'}`,
+      !alive && snapshot?.actions.includes('finish') ? h('div', { className: 'lb-qq-actions' },
+        uiButton('继续初始化', () => send('/api/psyche/init/finish', { confirmExisting: true }), { disabled: busy }),
+        error ? h('span', { role: 'alert' }, error) : null) : null,
       null,
     )
   }
@@ -569,6 +551,16 @@ function InitBanner(props: { data: PanelData; onChanged: () => void }): any {
           ),
     )
     return bannerShell('warn', '人格原文被改过', snapshot ? snapshot.detail : '', body, null)
+  }
+
+  if (snapshot?.files.identity && !snapshot.files.persona && !snapshot.claim) {
+    return bannerShell('warn', '补全现有人格', '确认后锁定现有原文，保留已有数据。',
+      h('div', { className: 'lb-qq-actions' },
+        h('button', { type: 'button', disabled: busy, style: buttonStyle(OK), onClick: () => {
+          if (confirming === 'adopt') send('/api/psyche/init/adopt-existing', { confirmExisting: true })
+          else setConfirming('adopt')
+        } }, confirming === 'adopt' ? '确认锁定现有原文' : '使用现有人格原文'),
+        error ? h('span', { role: 'alert' }, error) : null), null)
   }
 
   // damaged：只给原因与人工路径，不提供任何「自动修复/恢复默认」按钮。
@@ -641,7 +633,7 @@ function buttonStyle(color?: string): Record<string, any> {
  * 为什么不在按钮里直接换目录：Windows 上库文件被插件自己打开着就改不了名，
  * 所以恢复必须「在线准备、离线应用」两段，面板只做前半段。
  */
-function RestoreCard(props: { stamp: number; archives: ArchivesView | null }): any {
+function RestoreCard(props: { stamp: number; archives: ArchivesView | null; allowFilePath?: boolean; onChanged?: () => void }): any {
   // 恢复块嵌在运维页里，跟着深色控制台走；逻辑与取数完全不动。
   const BAD = '#f0a0a0'
   const OK = SET_GREEN
@@ -654,15 +646,22 @@ function RestoreCard(props: { stamp: number; archives: ArchivesView | null }): a
   const table = consoleTable
   const empty = darkEmpty
 
-  const status = useEndpoint<RestoreStatusView>('/api/psyche/restore/status', props.stamp)
+  const [revision, setRevision] = React.useState(0)
+  const status = useEndpoint<RestoreStatusView>('/api/psyche/restore/status', props.stamp + revision)
   const [busy, setBusy] = React.useState(false)
   const [note, setNote] = React.useState(null as string | null)
   const [failure, setFailure] = React.useState(null as string | null)
   const [file, setFile] = React.useState('')
   const [word, setWord] = React.useState('')
+  const [acceptedImpact, setAcceptedImpact] = React.useState('')
 
   const view = status.data
-  const journal = view && view.journal ? view.journal : null
+  const journal = view?.journal ?? null
+  const readFailure = status.error || (view?.ok === false ? view.note : null)
+  React.useEffect(() => {
+    setWord('')
+    setAcceptedImpact('')
+  }, [journal?.restoreId])
   const target = view && view.target ? view.target : null
   const rows = (props.archives && props.archives.rows) || []
   // 默认选中最新一个（列表本身按时间倒序），用户不选也能一键准备。
@@ -672,7 +671,7 @@ function RestoreCard(props: { stamp: number; archives: ArchivesView | null }): a
     setBusy(true)
     setFailure(null)
     setNote(null)
-    postJson(path, body)
+    postLocalAdminJson(path, body)
       .then((payload: any) => {
         const lines: string[] = []
         if (payload && typeof payload.note === 'string' && payload.note) lines.push(payload.note)
@@ -680,9 +679,12 @@ function RestoreCard(props: { stamp: number; archives: ArchivesView | null }): a
           for (const item of payload.notes) lines.push(String(item))
         }
         setNote(lines.join('\n') || `${label}完成`)
+        setRevision((value: number) => value + 1)
+        props.onChanged?.()
       })
       .catch((cause: any) => {
         setFailure(`${label}失败：${cause && cause.message ? cause.message : String(cause)}`)
+        setRevision((value: number) => value + 1)
       })
       .finally(() => setBusy(false))
   }
@@ -710,7 +712,7 @@ function RestoreCard(props: { stamp: number; archives: ArchivesView | null }): a
   const line = (text: string, color?: string): any =>
     h(
       'div',
-      { style: { fontSize: 13, lineHeight: 1.7, color: color || MUTED, whiteSpace: 'pre-wrap' } },
+      { style: { fontSize: 13, lineHeight: 1.7, color: color || MUTED, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } },
       text,
     )
 
@@ -724,7 +726,13 @@ function RestoreCard(props: { stamp: number; archives: ArchivesView | null }): a
           : '判定不出来：导入会被拒绝（先修好库再来）'
 
   const children: any[] = [line(`当前数据：${stateText}`)]
-  if (status.error) children.push(line(`读恢复状态失败：${status.error}`, BAD))
+  if (readFailure) {
+    return card('恢复（导入迁移包）', h(React.Fragment, null,
+      line(readFailure, BAD),
+      btn('重新读取', () => setRevision((value: number) => value + 1)),
+    ), pill('需核对', BAD))
+  }
+  if (!view) return card('恢复（导入迁移包）', line('正在读取恢复记录…'))
   if (view && view.boot && view.boot.restoreError) {
     children.push(line(`上次启动的恢复门禁没通过：${view.boot.restoreError}`, BAD))
   }
@@ -732,36 +740,47 @@ function RestoreCard(props: { stamp: number; archives: ArchivesView | null }): a
   if (journal) {
     children.push(
       line(
-        `待恢复任务：${journal.restoreId} · 包 ${journal.packageId} · 阶段 ${journal.phase}`,
+        `恢复包 ${journal.packageId} · 任务 ${journal.restoreId}`,
         journal.phase === 'pending' ? OK : MUTED,
       ),
     )
     if (journal.phase === 'prepared') {
+      children.push(line('恢复后，备份中未使用的一次性披露授权将失效。需要时请重新签发。'))
+      children.push(line('备份中待发送或派发中的消息和未完成的 QQ 提醒会标记为结果未知，避免重复发送。'))
+      children.push(line('恢复后请重新安排网页预约，外部技能需要重新试跑和审批。'))
+      if (journal.mode === 'adopt') children.push(line('本机缺少后续记录，无法核实备份生成后的删除历史。'))
+      const impact = journal.privacyImpact
+      if (impact) {
+        children.push(h('div', { className: 'lb-alert' },
+          impact.forgotten || impact.withdrawn || impact.erasures
+            ? line(`备份缺少当前的 ${impact.forgotten} 条遗忘记录、${impact.withdrawn} 条来源撤回记录、${impact.erasures} 条擦除记录。`) : null,
+          impact.stoppedTopics ? line(`备份缺少 ${impact.stoppedTopics} 条停止关注记录，这些主题可能重新进入活动候选。`) : null,
+          line('恢复前会在暂存库中重新应用本机遗忘、撤回和擦除记录。核验失败时停止恢复。'),
+          h('label', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
+            h('input', { type: 'checkbox', checked: acceptedImpact === impact.fingerprint, disabled: busy,
+              onChange: (event: any) => setAcceptedImpact(event.target.checked ? impact.fingerprint : '') }),
+            '我已核对上述恢复影响。')))
+      }
       if (journal.mode === 'overwrite') {
         children.push(
           h(
             'div',
             { style: { display: 'flex', gap: 8, alignItems: 'center', marginTop: 8, flexWrap: 'wrap' } },
             h('input', {
+              className: 'lb-input',
+              'aria-label': '恢复包 ID',
               value: word,
               onChange: (event: any) => setWord(event.target.value),
               placeholder: `输入完整包 ID：${journal.packageId}`,
-              style: {
-                flex: '1 1 260px',
-                minWidth: 200,
-                padding: '5px 8px',
-                borderRadius: 6,
-                border: LINE,
-                background: 'transparent',
-                color: 'inherit',
-                fontSize: 13,
-              },
+              style: { flex: '1 1 200px' },
             }),
             btn('确认覆盖', () =>
               run('确认', '/api/psyche/restore/confirm', {
                 restoreId: journal.restoreId,
                 confirmation: word,
+                privacyConfirmation: impact ? acceptedImpact : undefined,
               }),
+              !!impact && acceptedImpact !== impact.fingerprint,
             ),
           ),
         )
@@ -776,27 +795,16 @@ function RestoreCard(props: { stamp: number; archives: ArchivesView | null }): a
           ),
         )
       }
-      children.push(
-        h(
-          'div',
-          { style: { marginTop: 8 } },
-          btn('取消这次恢复', () =>
-            run('取消', '/api/psyche/restore/cancel', { restoreId: journal.restoreId }),
-          ),
-        ),
-      )
     }
     if (journal.phase === 'pending') {
-      children.push(
-        line(
-          '已锁定：请**完全关闭 DSH 再重新打开**，插件会在开库之前替换数据目录（当前目录还没动）。',
-          OK,
-        ),
-      )
+      children.push(line('已暂停写入。完全退出 DSH 后重新打开即可应用恢复。', OK))
     }
-    if (journal.phase === 'completed') {
-      children.push(line('这次恢复已经完成，旧目录与预恢复包都保留着，确认没问题可以自行清理。'))
+    if (journal.phase === 'prepared' || journal.phase === 'pending') {
+      children.push(h('div', { style: { marginTop: 8 } },
+        btn('取消这次恢复', () => run('取消', '/api/psyche/restore/cancel', { restoreId: journal.restoreId })),
+      ))
     }
+    if (journal.phase === 'completed') children.push(line('上次恢复已完成。'))
     if (journal.phase === 'recovery_required') {
       children.push(
         line(
@@ -805,7 +813,8 @@ function RestoreCard(props: { stamp: number; archives: ArchivesView | null }): a
         ),
       )
     }
-  } else {
+  }
+  if (!journal || journal.phase === 'completed') {
     children.push(
       h(
         'div',
@@ -829,11 +838,15 @@ function RestoreCard(props: { stamp: number; archives: ArchivesView | null }): a
               },
               rows.map((row) => h('option', { key: row.file, value: row.file }, row.name)),
             )
-          : line('还没有可用的迁移包：先在下面「迁移包」卡片里导出一个。'),
+          : props.allowFilePath ? h('input', {
+            className: 'lb-input', 'aria-label': '备份文件路径', placeholder: '备份文件绝对路径',
+            value: file, onChange: (event: any) => setFile(event.target.value),
+            style: { flex: '1 1 260px', minWidth: 0 },
+          }) : line('还没有可用的迁移包：先在下面「迁移包」卡片里导出一个。'),
         btn(
           '准备导入',
           () => run('准备', '/api/psyche/restore/prepare', { file: chosen }),
-          rows.length === 0 || target == null || target.state === 'unknown',
+          !chosen.trim() || target == null || target.state === 'unknown',
         ),
       ),
     )
@@ -851,7 +864,7 @@ function RestoreCard(props: { stamp: number; archives: ArchivesView | null }): a
           ? pill('已准备', MUTED)
           : journal.phase === 'completed'
             ? pill('已完成', OK)
-            : pill(journal.phase, BAD)
+            : pill(journal.phase === 'recovery_required' ? '需核对' : '恢复中断', BAD)
 
   return card('恢复（导入迁移包）', h(React.Fragment, null, ...children), badge)
 }
@@ -893,6 +906,7 @@ function StatusDetails(props: { data: PanelData; stamp: number }): any {
   // 四块可视图各自的显示方式：图表是默认，数字视图给核对用。
   // 状态放在组件顶层（hooks 不能进条件分支）；数据本身不变，只是换一个出口。
   const [memoryView, setMemoryView] = React.useState('chart' as 'chart' | 'number')
+  const ledgerRevision = useOwnerRevision()
 
   // 启动失败放最前：它通常就解释了后面为什么全是「未就绪」。
   if (data.error) {
@@ -925,6 +939,7 @@ function StatusDetails(props: { data: PanelData; stamp: number }): any {
             ),
             row('上次更新', fmtTime(state.self.updatedAt,'还没更新过')),
             row('阶段自', fmtTime(state.phase.since,'未知')),
+            h(LedgerExport, { key: ledgerRevision, kind: 'persona-brief' }),
           )
         : empty('数据库还没准备好'),
       data.ok ? pill('就绪', OK) : pill('未就绪', BAD),
@@ -1034,7 +1049,7 @@ function StatusDetails(props: { data: PanelData; stamp: number }): any {
           h(
             'div',
             { style: { color: MUTED, fontSize: 12, marginTop: 6, lineHeight: 1.5 } },
-            '采集只产生 Source，不会自动形成结论；注入仍受 Scope、披露与预算约束；最终安全检查是注入链路的 fail-closed 边界，不能通过普通配置关闭。开关在「插件 → 灵伴」设置页修改，重启后生效——本面板只读，不提供第二套配置入口。',
+            '采集只产生 Source，不会自动形成结论；注入仍受 Scope、披露与预算约束；最终安全检查是注入链路的 fail-closed 边界，不能通过普通配置关闭。开关在「插件 → 心灵」设置页修改，重启后生效——本面板只读，不提供第二套配置入口。',
           ),
           behavior.legacy.length > 0
             ? h('div', { style: { color: '#e5c07b', fontSize: 12, marginTop: 6 } }, behavior.legacy.join('；'))
@@ -1284,6 +1299,7 @@ function StatusTab(props: { data: PanelData; stamp: number; stale: boolean; onNa
         uiRow('自动采集', data.behavior ? data.behavior.capture ? '开启' : '关闭' : '未取得数据'),
         uiRow('自动注入', data.behavior ? data.behavior.injection ? '开启' : '关闭' : '未取得数据'),
         uiRow('最终完整性检查', '始终开启')))),
+    h(LifeActivitySection, { onNavigate: props.onNavigate }),
     h('details', { className: 'lb-details', onToggle: (event: any) => setDetails(event.currentTarget.open) },
       h('summary', null, '查看详细数据'),
       details ? h(StatusDetails, { data, stamp: props.stamp }) : null))

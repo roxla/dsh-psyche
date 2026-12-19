@@ -13,7 +13,8 @@
  * - 按完整事项裁剪：一条「下一步」如果被压到无法执行，就整条省略并把
  *   原因写进 warnings，不产出半截句子。
  */
-import { readCheckpoint, type CheckpointView, type Db } from 'dsh-psyche-core'
+import { readCheckpoint, readCheckpointRevision, type CheckpointView, type Db } from 'dsh-psyche-core'
+import { checkpointEvidenceVisible } from './checkpoint-evidence.js'
 
 export const PROJECT_BRIEF_SOFT_CHARS = 500
 export const PROJECT_BRIEF_MIN_CHARS = 300
@@ -23,6 +24,7 @@ export type ProjectBriefSkipReason =
   | 'no-session'
   | 'no-binding'
   | 'no-checkpoint'
+  | 'source-unavailable'
   | 'empty'
 
 export interface ProjectBriefResult {
@@ -40,13 +42,29 @@ export interface ProjectBriefResult {
   hiddenReferences: number
 }
 
-interface BindingRow {
-  projectId: string
-  branchKey: string | null
+export interface ActiveProjectBinding {
+  readonly projectId: string
+  readonly bindingId: string
+  readonly generation: string
 }
 
 /** Brief 只读，不持有连接；这里只要 get/all 两个方法。 */
 type BriefDatabase = Pick<Db, 'get' | 'all'>
+
+/** Only a successful manual handoff in this binding selects a desktop branch.
+ * Use insertion order so equal timestamps or clock adjustments cannot switch it back.
+ * Evidence checks apply to the selected head. Never fall through to another branch on denial. */
+export function sessionProjectBranch(db: BriefDatabase, binding: Pick<ActiveProjectBinding, 'bindingId' | 'projectId'>): string {
+  return db.get<{ branchKey: string }>(
+    `SELECT c.branch_key AS branchKey FROM digest_jobs j
+      JOIN session_digests d ON d.job_id=j.job_id
+      JOIN checkpoint_revisions r ON r.origin_digest_id=d.digest_id
+      JOIN project_checkpoints c ON c.checkpoint_id=r.checkpoint_id
+      WHERE j.binding_id=? AND c.project_id=? AND j.mode='manual' AND j.status='succeeded'
+        AND r.generator='manual-v1' ORDER BY r.rowid DESC LIMIT 1`,
+    [binding.bindingId, binding.projectId],
+  )?.branchKey ?? ''
+}
 
 function skipped(reason: ProjectBriefSkipReason): ProjectBriefResult {
   return {
@@ -65,19 +83,17 @@ function skipped(reason: ProjectBriefSkipReason): ProjectBriefResult {
  * 找出这个会话当前绑定的项目。同一 (persona, platform, session_ref) 只会
  * 有一条 `unbound_at IS NULL` 的行（库里有唯一索引兜着）。
  */
-function activeBinding(
+export function readActiveProjectBinding(
   db: BriefDatabase,
   sessionId: string,
   personaId: string,
   platform: string,
-): BindingRow | null {
-  const row = db.get<{ projectId: string }>(
-    'SELECT project_id AS projectId FROM project_session_bindings ' +
+): ActiveProjectBinding | null {
+  return db.get<ActiveProjectBinding>(
+    'SELECT project_id AS projectId, binding_id AS bindingId, grant_generation AS generation FROM project_session_bindings ' +
       'WHERE persona_id = ? AND platform = ? AND session_ref = ? AND unbound_at IS NULL',
     [personaId, platform, sessionId],
-  )
-  if (row === undefined || typeof row.projectId !== 'string') return null
-  return { projectId: row.projectId, branchKey: null }
+  ) ?? null
 }
 
 /**
@@ -103,28 +119,35 @@ function countHiddenReferences(db: BriefDatabase, references: CheckpointView['re
 interface Section {
   label: string
   lines: string[]
-  /** 裁剪优先级：数字越小越晚被删。 */
-  weight: number
 }
 
 function renderSections(sections: Section[], limit: number): { text: string; dropped: string[] } {
   const dropped: string[] = []
-  const active = sections.filter((section) => section.lines.length > 0)
-  for (;;) {
-    const body = active
-      .map((section) => [`${section.label}：`, ...section.lines.map((line) => `- ${line}`)].join('\n'))
-      .join('\n')
-    if (body.length <= limit) return { text: body, dropped }
-    // 每次砍掉权重最大（最不重要）那一段的最后一条；段落空了就整段省略。
-    let target: Section | undefined
-    for (const section of active) {
-      if (section.lines.length === 0) continue
-      if (target === undefined || section.weight > target.weight) target = section
+  const selected = sections.map(() => [] as string[])
+  let used = 0
+  // 先各保留一个可放入的目标、阻塞、下一步和决策，再补充明细。已完成项最后使用余量。
+  // 同一段按顺序选择，过长的整条跳过，不占用后面较短事项的机会。
+  const take = (index: number, count: number) => {
+    const section = sections[index]
+    const lines = selected[index]
+    while (count > 0 && section.lines.length) {
+      const line = section.lines.shift()!
+      const heading = lines.length ? 0 : section.label.length + 1 + (used ? 1 : 0)
+      const cost = heading + 3 + line.length
+      if (used + cost > limit) {
+        dropped.push(section.label + '/' + line)
+        continue
+      }
+      used += cost
+      lines.push(line)
+      count--
     }
-    if (target === undefined) return { text: body.slice(0, limit), dropped }
-    const removed = target.lines.pop()
-    if (removed !== undefined) dropped.push(`${target.label}/${removed}`)
   }
+  for (const i of [0, 1, 2, 3]) take(i, 1)
+  for (let i = 0; i < sections.length; i++) take(i, Infinity)
+  const text = selected.flatMap((lines, i) => lines.length
+    ? [sections[i].label + '：', ...lines.map(line => '- ' + line)] : []).join('\n')
+  return { text, dropped }
 }
 
 /**
@@ -135,12 +158,17 @@ export function buildProjectBrief(options: {
   sessionId: string | null
   projectId?: string | null
   branchKey?: string | null
+  revision?: number
   personaId?: string
   platform?: string
   softLimit?: number
+  isCurrentPersonalAccess?: () => boolean
+  allowSameSessionManualEvidence?: boolean
 }): ProjectBriefResult {
   const { db, sessionId } = options
   if (db === null) return skipped('no-db')
+  const isCurrent = options.isCurrentPersonalAccess
+  if (isCurrent?.() === false) return skipped('no-binding')
   const personaId = options.personaId ?? 'main'
   const platform = options.platform ?? 'desktop'
 
@@ -149,7 +177,7 @@ export function buildProjectBrief(options: {
   let branchKey = options.branchKey ?? null
   if (projectId === null) {
     if (sessionId === null || sessionId.length === 0) return skipped('no-session')
-    const binding = activeBinding(db, sessionId, personaId, platform)
+    const binding = readActiveProjectBinding(db, sessionId, personaId, platform)
     if (binding === null) return skipped('no-binding')
     projectId = binding.projectId
   }
@@ -157,7 +185,9 @@ export function buildProjectBrief(options: {
   // 2) 读 Checkpoint（head 或指定分支）。
   let view: CheckpointView | null = null
   try {
-    view = readCheckpoint(db, branchKey === null ? { projectId } : { projectId, branchKey })
+    const head = readCheckpoint(db, branchKey === null ? { projectId } : { projectId, branchKey })
+    view = options.revision === undefined ? head : head && options.revision <= head.headRevision
+      ? readCheckpointRevision(db, { checkpointId: head.checkpointId, revision: options.revision }) : null
   } catch {
     return skipped('no-checkpoint')
   }
@@ -165,48 +195,51 @@ export function buildProjectBrief(options: {
   if (branchKey === null) branchKey = view.branchKey
 
   const revision = view.revision
+  if (isCurrent) {
+    const manualSession = platform === 'desktop' && options.allowSameSessionManualEvidence ? sessionId ?? undefined : undefined
+    if (!checkpointEvidenceVisible(db, view, manualSession)) return skipped('source-unavailable')
+    if (!isCurrent() || sessionId === null || readActiveProjectBinding(db, sessionId, personaId, platform)?.projectId !== projectId) {
+      return skipped('no-binding')
+    }
+  }
   const hiddenReferences = countHiddenReferences(db, view.references)
 
-  // 3) 组装。顺序即保留顺序。
+  // 3) 按目标、阻塞、下一步、决策、已完成组装。
   const sections: Section[] = [
     {
       label: '当前任务',
-      weight: 0,
       lines: revision.currentGoal === null || revision.currentGoal.trim().length === 0
         ? []
         : [revision.currentGoal.trim()],
     },
     {
       label: '还卡在哪',
-      weight: 1,
       lines: revision.blockers.map((item) => item.trim()).filter((item) => item.length > 0),
     },
     {
       label: '接下来',
-      weight: 1,
       lines: revision.nextSteps.map((item, index) => `${index + 1}. ${item.trim()}`).filter((item) => item.length > 3),
     },
     {
-      label: '已经完成',
-      weight: 2,
-      lines: revision.completed.map((item) => item.trim()).filter((item) => item.length > 0),
+      label: '已冻结的决策',
+      lines: revision.decisions.map((item) => item.trim()).filter(Boolean),
     },
     {
-      label: '已冻结的决策',
-      weight: 3,
-      lines: revision.decisions.map((item) => item.trim()).filter((item) => item.length > 0),
+      label: '已经完成',
+      lines: revision.completed.map((item) => item.trim()).filter(Boolean),
     },
   ]
 
   const limit = options.softLimit ?? PROJECT_BRIEF_SOFT_CHARS
+  if (!Number.isSafeInteger(limit) || limit <= 0) return skipped('empty')
   const header = `项目 ${projectId}${branchKey === null || branchKey.length === 0 ? '' : ` / 分支 ${branchKey}`}` +
-    `（Checkpoint ${view.checkpointId} r${view.headRevision}）`
-  const { text: body, dropped } = renderSections(sections, Math.max(limit - header.length - 1, 80))
-  if (body.length === 0) return skipped('empty')
-
+    `（Checkpoint ${view.checkpointId} r${revision.revision}）`
   const footer = hiddenReferences > 0
     ? `\n（有 ${hiddenReferences} 条引用的来源当前不可读，相关结论按未核实处理）`
     : ''
+
+  const { text: body, dropped } = renderSections(sections, limit - header.length - 1 - footer.length)
+  if (!body) return { ...skipped('empty'), dropped }
 
   return {
     text: `${header}\n${body}${footer}`,
@@ -214,7 +247,7 @@ export function buildProjectBrief(options: {
     projectId,
     branchKey,
     checkpointId: view.checkpointId,
-    revision: view.headRevision,
+    revision: revision.revision,
     dropped,
     hiddenReferences,
   }

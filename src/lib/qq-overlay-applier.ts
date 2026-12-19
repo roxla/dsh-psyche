@@ -16,6 +16,7 @@ import type {
   QqOverlaySnapshot,
   QqReplySchedules,
 } from './qq-settings-overlay.js'
+import type { QqQuotaDefaults, QqQuotaOverride } from './qq-settings-overlay.js'
 import {
   EMPTY_OVERLAY_STATE,
   decideOverlayApply,
@@ -36,6 +37,22 @@ export interface OverlayBridgeLike {
    * 不会放宽准入，所以允许老测试桩不实现。
    */
   applyContactLimits?(limits: Record<string, number>): void
+  /**
+   * 第 213 轮：分钟/每日额度（全局默认 + 按对象覆盖）。
+   *
+   * 与小时上限不同，这一档**不能**允许「桥没实现就跳过」：跳过等于页面显示已保存、
+   * 实际发送完全绕过分钟/每日额度（第 213 轮点名的最大风险），所以有配置却缺实现时抛错。
+   */
+  applyQuotaLimits?(
+    overrides: Record<string, QqQuotaOverride>,
+    defaults: QqQuotaDefaults,
+  ): void
+  /**
+   * 第 216 轮 C2：自然日时区。
+   *
+   * 与额度同理：有配置却应用不了，等于「页面显示改了、账本还按旧时区算自然日」。
+   */
+  applyQuotaTimeZone?(timeZone: string | null): void
   /**
    * 应用黑名单（QQ-UI-2e）。传 null 表示没有黑名单。
    *
@@ -119,6 +136,7 @@ export function createOverlayApplier(options: OverlayApplierOptions): OverlayApp
       // 应用后重新可信；只有「本来可信、应用过程中变不可信」才必须失败关闭。
       const wasTrusted = bridge.configTrust().trusted
       try {
+        const retryingAccess = bridge.accessEpochPersistFailed?.() === true
         bridge.applyAccess(snapshot.hasAccessOverride ? snapshot.access : null)
         bridge.applyModelSelection(snapshot.hasModelOverride ? snapshot.modelSelection : null)
         bridge.applyReplySchedules(snapshot.replySchedules)
@@ -151,8 +169,27 @@ export function createOverlayApplier(options: OverlayApplierOptions): OverlayApp
         // 第 164/8 轮：每对象小时上限。桥没实现就当作「全部继承」——缺省不改变判定，
         // 所以这里不抛错（与 blocked/revoked 的语义不同：少一层限流不会放宽准入）。
         bridge.applyContactLimits?.(snapshot.contactLimits ?? {})
+        // 第 213 轮：分钟/每日额度。桥没实现就不能静默跳过——那会变成「保存成功但绕过额度」。
+        const quotaOverrides = snapshot.quotaLimits ?? {}
+        const quotaDefaults = snapshot.quotaDefaults ?? {}
+        if (bridge.applyQuotaLimits === undefined) {
+          if (Object.keys(quotaOverrides).length > 0 || Object.keys(quotaDefaults).length > 0) {
+            throw new Error('桥未实现 applyQuotaLimits，分钟/每日额度无法生效')
+          }
+        } else {
+          bridge.applyQuotaLimits(quotaOverrides, quotaDefaults)
+        }
+        // 第 218 轮：undefined / 空串都表示「回到默认时区」，要真的把 null 送下去，
+        // 否则用户清空输入后账本还在用上一份自定义时区。只有「配了值但桥没法」才失败关闭。
+        const quotaTimeZone = quotaDefaults.timeZone
+        const effectiveZone = typeof quotaTimeZone === 'string' && quotaTimeZone !== '' ? quotaTimeZone : null
+        if (bridge.applyQuotaTimeZone !== undefined) {
+          bridge.applyQuotaTimeZone(effectiveZone)
+        } else if (effectiveZone !== null) {
+          throw new Error('桥未实现 applyQuotaTimeZone，自然日时区无法生效')
+        }
         // 第 61/8 轮第 1 条：代次没落库 = 配置没真正生效，必须失败关闭。
-        if (bridge.accessEpochPersistFailed?.() === true) {
+        if (!retryingAccess && bridge.accessEpochPersistFailed?.() === true) {
           throw new Error('授权代次落库失败，配置未生效')
         }
         if (wasTrusted && !bridge.configTrust().trusted) {
@@ -170,9 +207,10 @@ export function createOverlayApplier(options: OverlayApplierOptions): OverlayApp
       // 确认恢复成功——这些都做完了，才允许把桥重新标成可信并推进水位。
       // 否则就是「授权还没恢复、收发已经开放」，违反失败关闭契约。
       const recovered = bridge.reapplyAccess?.()
-      if (recovered !== undefined && !recovered.ok) {
-        bridge.markConfigUntrusted(`授权恢复失败：${recovered.peers.join(',')}`)
-        throw new Error(`授权恢复失败：${recovered.peers.join(',')}`)
+      if (recovered?.ok === false || bridge.accessEpochPersistFailed?.()) {
+        const reason = recovered?.peers.length ? `授权恢复失败：${recovered.peers.join(',')}` : '授权代次仍未成功保存'
+        bridge.markConfigUntrusted(reason)
+        throw new Error(reason)
       }
       bridge.markConfigTrusted()
       applied = rememberApplied(applied, snapshot)

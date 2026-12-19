@@ -14,6 +14,7 @@
 //   - 修订只追加，活动由 project_checkpoints.head_revision 指向；
 //   - head 更新用 CAS（checkpoint_id + expected head_revision），changes !== 1 抛 revisionConflict；
 //   - committed_to_seq 只按「连续覆盖」推进，手动保存留下的空洞不推高它。
+import { referencesWithdrawnSource } from './erase-projections.js'
 import { nowIso } from './adapter.js'
 import type { Db } from './adapter.js'
 import { CODE, PsycheError } from './errors.js'
@@ -602,6 +603,13 @@ export function saveCheckpoint(db: Db, input: SaveCheckpointInput): SaveCheckpoi
       )
     }
 
+    const sources = [...(input.digest.sourceIds ?? [])]
+    const digests: string[] = []
+    for (const reference of input.references ?? []) {
+      if (reference.sourceId) sources.push(text(reference.sourceId, 200))
+      if (reference.digestId) digests.push(text(reference.digestId, 200))
+    }
+    if (referencesWithdrawnSource(db, sources, digests, jobId)) throw new PsycheError(CODE.state, '交接证据已撤回')
     const digestId = `dig_${jobId}_${at}`.slice(0, 200)
     db.run(
       'INSERT INTO session_digests (digest_id, job_id, body_json, source_ids_json, created_at) VALUES (?, ?, ?, ?, ?)',

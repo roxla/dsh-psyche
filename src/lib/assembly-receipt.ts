@@ -1,3 +1,5 @@
+import type { ProjectionSnapshotView } from './projection-snapshot.js'
+
 /**
  * 组装回执：记下「这一轮到底往提示里放了什么」。
  *
@@ -25,6 +27,7 @@
 export const ASSEMBLY_BLOCK_NAMES = [
   'memoryDiscipline',
   'persona',
+  'wakeCard',
   'projectBrief',
   'growth',
   'mood',
@@ -80,6 +83,7 @@ export interface AssemblyReceipt {
   /** 项目块读到的 Checkpoint 与修订号。 */
   projectCheckpointId: string | null
   projectRevision: number | null
+  snapshot?: ProjectionSnapshotView
 }
 
 /** 组装回执的采集输入。 */
@@ -98,6 +102,7 @@ export interface AssemblyReceiptInput {
   recallSkipped?: string | null
   projectCheckpointId?: string | null
   projectRevision?: number | null
+  snapshot?: ProjectionSnapshotView
 }
 
 /**
@@ -133,6 +138,7 @@ export interface AssemblyReceiptView {
   warnings: string[]
   recall: { count: number; sessionRef: string | null; skipped: string | null }
   project: { checkpointId: string | null; revision: number | null }
+  snapshot?: ProjectionSnapshotView
 }
 
 /**
@@ -188,6 +194,7 @@ export function assemblyReceiptView(receipt: AssemblyReceipt): AssemblyReceiptVi
       skipped: receipt.recallSkipped,
     },
     project: { checkpointId: receipt.projectCheckpointId, revision: receipt.projectRevision },
+    ...(receipt.snapshot ? { snapshot: receipt.snapshot } : {}),
   }
 }
 
@@ -225,6 +232,12 @@ export class AssemblyReceiptStore {
     return this.#byId.size
   }
 
+  snapshotForExport(assemblyId: string, at: string) {
+    const receipt = this.#byId.get(assemblyId)
+    if (!receipt?.snapshot || receipt.at !== at) return null
+    return { assemblyId, at, snapshot: assemblyReceiptView(receipt).snapshot }
+  }
+
   /** 记一条；返回生成的回执。 */
   record(input: AssemblyReceiptInput): AssemblyReceipt {
     this.#seq += 1
@@ -255,6 +268,7 @@ export class AssemblyReceiptStore {
       recallSkipped: input.recallSkipped ?? null,
       projectCheckpointId: input.projectCheckpointId ?? null,
       projectRevision: input.projectRevision ?? null,
+      ...(input.snapshot ? { snapshot: input.snapshot } : {}),
     }
 
     const key = this.#sessionKey(input.receiver)

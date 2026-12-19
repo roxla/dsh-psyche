@@ -2,21 +2,63 @@
  * 迁移包的**结构级**校验：库文件能不能当真用。
  *
  * 为什么需要单独一个文件：
- *   只查 `integrity_check` 只能证明「文件没坏块」，证明不了「这是一个可用的灵伴记忆库」。
+ *   只查 `integrity_check` 只能证明「文件没坏块」，证明不了「这是一个可用的心灵记忆库」。
  *   缺一张表、缺一个只追加触发器、混进别的 persona 的数据，行数一条不少，但装上去之后
  *   要么工具全报错，要么只追加不变量直接失效（触发器没了，谁来挡 UPDATE/DELETE？）。
  *   所以恢复前必须做**结构对账**，而不是只看哈希和页完整性。
  *
  * 三层判据（对应 §34.12 的 P0-2）：
  *   1. 引擎层：`integrity_check` = ok、`foreign_key_check` 无输出；
- *   2. 结构层：`user_version` 对得上、必需表齐全、**9 个只追加触发器**在、关键索引在；
+ *   2. 结构层：`user_version` 对得上、必需表齐全、版本要求的触发器齐全、关键索引在；
  *   3. 归属层：所有带 `persona_id` 的表只能出现本机人格 id；清单声明的表计数与库内一致。
  *
  * 只读：以 `readOnly: true` 打开，查完立刻关；不建表、不迁移、不写任何页。
  * 失败不改调用方状态：所有问题都收集进 `problems` 一次性返回，便于面板一次列清。
  */
 import { existsSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
+import { Db } from './adapter.js'
+import { inspectErase } from './external-source-erase.js'
+
+// 按备份中的版本校验。新版本的迁移在目录切换后首次打开时才执行。
+const RESTORE_REQUIREMENTS: readonly {
+  since: number; tables?: string[]; indexes?: string[]; triggers?: string[]
+}[] = [
+  { since: 7, tables: ['disclosure_grants'] },
+  { since: 21, tables: ['proactive_outbox'], triggers: ['trg_proactive_outbox_binding_immutable'] },
+  { since: 24, tables: ['qq_reply_outbox'],
+    triggers: ['trg_qq_reply_outbox_binding_immutable', 'trg_qq_reply_outbox_terminal_once'] },
+  { since: 28, tables: ['external_sources', 'external_source_deletion_events'],
+    indexes: ['idx_external_sources_kind', 'idx_external_sources_retention', 'idx_external_source_deletion_source'] },
+  { since: 30, tables: ['external_source_erase_events'], indexes: ['idx_external_erase_source', 'idx_external_erase_action'],
+    triggers: ['trg_external_erase_no_update', 'trg_external_erase_no_delete'] },
+  { since: 34, tables: ['reminders'], indexes: ['ux_reminders_request', 'idx_reminders_due'] },
+  { since: 40, indexes: ['idx_qq_reply_outbox_reminder'] },
+  { since: 47, tables: ['qq_quota_reservations', 'qq_quota_meta'], indexes: ['uq_qq_quota_delivery'] },
+  { since: 50, tables: ['room_message_seq', 'room_account_watermarks'], indexes: ['idx_room_message_account_seq'] },
+  { since: 51, tables: ['activity_runs'], indexes: ['activity_runs_by_start', 'activity_runs_one_dispatch'] },
+  { since: 52, tables: ['self_usage_calls'], indexes: ['self_usage_calls_by_time'] },
+  { since: 53, indexes: ['self_usage_category_time'] },
+  { since: 54, tables: ['activity_feedback'],
+    triggers: ['activity_feedback_no_update', 'activity_feedback_no_delete', 'activity_feedback_revision'] },
+  { since: 55, tables: ['activity_read_policies'],
+    triggers: ['activity_read_policy_no_update', 'activity_read_policy_no_delete', 'activity_read_policy_revision'] },
+  { since: 56, tables: ['project_checkpoint_submissions'], indexes: ['idx_project_intake_pending'],
+    triggers: ['project_intake_immutable', 'project_intake_no_delete'] },
+  { since: 57, tables: ['project_compaction_receipts'] },
+  { since: 58, tables: ['activity_budget_policy', 'activity_budget_runs'],
+    indexes: ['idx_activity_budget_period', 'idx_activity_budget_running'], triggers: ['activity_budget_forward_only'] },
+  { since: 60, tables: ['web_activity_schedule'] },
+  { since: 62, tables: ['memory_priority_events'], indexes: ['idx_memory_priority_latest'],
+    triggers: ['trg_memory_priority_no_update', 'trg_memory_priority_no_delete'] },
+  { since: 63, tables: ['recall_use_events'], indexes: ['idx_recall_response', 'idx_recall_use_latest', 'idx_recall_use_run'] },
+  { since: 64, tables: ['skill_review_events'], indexes: ['idx_skill_review_latest', 'idx_skill_review_history'],
+    triggers: ['trg_skill_review_no_update', 'trg_skill_review_no_delete'] },
+  { since: 65, tables: ['topic_follow_events'], indexes: ['idx_topic_follow_latest'],
+    triggers: ['trg_topic_follow_no_update', 'trg_topic_follow_no_delete'] },
+  { since: 66, indexes: ['uq_erasure_completion'], tables: [] },
+]
 
 /**
  * v1 的三十一张表（§11.2）。
@@ -136,6 +178,7 @@ export const TABLE_ALIASES: Record<string, string> = {
     | 'missing-index'
     | 'persona-mismatch'
     | 'count-mismatch'
+    | 'erase-state'
   detail: string
 }
 
@@ -194,6 +237,7 @@ export function checkDatabaseFile(options: {
   let db: DatabaseSync | null = null
   try {
     db = new DatabaseSync(options.file, { readOnly: true })
+    db.exec('BEGIN')
 
     // ── 1. 引擎层 ──
     const integrity = String(pragmaValue(db, 'integrity_check') ?? '')
@@ -211,19 +255,55 @@ export function checkDatabaseFile(options: {
     }
     const tables = objectNames(db, 'table')
     const tableSet = new Set(tables)
-    const requiredTables = version >= 2 ? REQUIRED_TABLES : REQUIRED_TABLES_V1
+    const additions = RESTORE_REQUIREMENTS.filter(item => version >= item.since)
+    const requiredTables = [
+      ...(version >= 2 ? REQUIRED_TABLES : REQUIRED_TABLES_V1),
+      ...additions.flatMap(item => item.tables ?? []),
+    ]
     for (const table of requiredTables) {
       if (!tableSet.has(table)) problems.push({ code: 'missing-table', detail: `缺表 ${table}` })
     }
     const triggers = new Set(objectNames(db, 'trigger'))
-    for (const trigger of REQUIRED_TRIGGERS) {
-      // 触发器是只追加设计的唯一执行者：缺一个就等于允许改历史
-      if (!triggers.has(trigger)) problems.push({ code: 'missing-trigger', detail: `缺触发器 ${trigger}（只追加不变量会失效）` })
+    for (const trigger of [...REQUIRED_TRIGGERS, ...additions.flatMap(item => item.triggers ?? [])]) {
+      if (!triggers.has(trigger)) problems.push({ code: 'missing-trigger', detail: `缺触发器 ${trigger}` })
     }
     const indexes = new Set(objectNames(db, 'index'))
-    const requiredIndexes = version >= 2 ? [...REQUIRED_INDEXES_V1, ...REQUIRED_INDEXES_V2_ONLY] : REQUIRED_INDEXES_V1
+    const requiredIndexes = [
+      ...REQUIRED_INDEXES_V1,
+      ...(version >= 2 ? REQUIRED_INDEXES_V2_ONLY : []),
+      ...additions.flatMap(item => item.indexes ?? []),
+    ]
     for (const index of requiredIndexes) {
       if (!indexes.has(index)) problems.push({ code: 'missing-index', detail: `缺索引 ${index}` })
+    }
+
+    if (version >= 30 && tableSet.has('external_source_erase_events') &&
+        tableSet.has('external_source_deletion_events') && tableSet.has('sources')) {
+      if (db.prepare(`SELECT 1 FROM external_source_erase_events e WHERE NOT EXISTS (
+        SELECT 1 FROM external_source_deletion_events d WHERE d.source_id=e.source_id) LIMIT 1`).get()) {
+        problems.push({ code: 'erase-state', detail: '擦除记录缺少对应的来源撤回记录' })
+      }
+      const reader = new Db({ driver: 'node:sqlite', file: options.file, handle: db as unknown as Db['handle'] })
+      for (const row of db.prepare(`SELECT e.source_id, e.stage, e.erase_event_id, s.text, e.proof_digest,
+        (SELECT proof_digest FROM external_source_erase_events r WHERE r.source_id=e.source_id
+          AND r.action='erase_request' AND r.proof_digest IS NOT NULL ORDER BY r.erase_event_id LIMIT 1) AS original
+        FROM external_source_erase_events e JOIN sources s ON s.source_id=e.source_id WHERE e.action='erased'`).iterate()) {
+        if (typeof row.proof_digest !== 'string' || !/^[0-9a-f]{64}$/u.test(row.proof_digest)) {
+          problems.push({ code: 'erase-state', detail: '已擦除来源缺少有效的完成证明摘要' })
+          break
+        }
+        if (row.stage === 'verified-v3' &&
+            (version < 66 || inspectErase(reader, String(row.source_id)).receipt?.eraseEventId !== row.erase_event_id)) {
+          problems.push({ code: 'erase-state', detail: '擦除完成记录与派生数据、索引或证明不一致' })
+          break
+        }
+        // Earlier erase requests may lack an original hash. Custom replacement text is supported.
+        if (typeof row.text === 'string' && row.text !== '[erased]' && typeof row.original === 'string' &&
+            createHash('sha256').update(row.text).digest('hex') === row.original) {
+          problems.push({ code: 'erase-state', detail: '已擦除来源仍保留原始正文' })
+          break
+        }
+      }
     }
 
     // ── 3. 归属层：任何带 persona_id 的表都只能出现本机人格 ──

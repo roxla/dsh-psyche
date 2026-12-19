@@ -9,6 +9,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openDatabase, migrate } from '../dist/lib/adapter.js'
+import { buildConversationRecall, conversationRecallEvidenceCurrent } from '../dist/lib/conversation-recall.js'
 import { Core } from '../dist/lib/store.js'
 import { CaptureCursorStore } from '../dist/lib/capture-cursor.js'
 import { RecoveryScanner } from '../dist/lib/recovery-scanner.js'
@@ -105,6 +106,25 @@ function scannerFor(
 
 function identityOf(sessionRef: string) {
   return { platform: 'dsh-session', sessionRef } as const
+}
+
+// Live capture can precede the first recovery cursor by multiple turns.
+{
+  const sessionRef = 'forgotten-recovery'
+  const original = '旧任务代号是青屿七号。'
+  const { sourceId } = await core.capture({ ...identityOf(sessionRef), channel: 'desktop',
+    captureKey: '1', origin: 'user', kind: 'message', text: original })
+  const claim = await core.remember({ kind: 'fact', statement: original, sourceIds: [sourceId], disclosure: 'public' })
+  await core.forget({ artifactId: claim.artifactId })
+  const handle = makeHandle([userEvent(0, '我还有一件无关的工作要做。'), userEvent(1, original),
+    assistantEvent(2, '你告诉我旧任务代号是青屿七号。')])
+  const scan = await scannerFor(sessionRef, handle).scanSession(sessionRef)
+  eq('历史补扫认出遗忘前已捕获的来源', scan.replayed, 1)
+  eq('历史补扫仍可完成其余事件', scan.captured, 2)
+  const access = { personaId: 'main', platform: 'dsh-session', allowedSessionRefs: [sessionRef] }
+  eq('补扫后旧证据继续停用', conversationRecallEvidenceCurrent(db, access, [sourceId]), false)
+  const result = buildConversationRecall({ db, ...access, query: '青屿七号' })
+  eq('悬空的回答不能配给上一条消息', result.text, null)
 }
 
 // ── 1. 正常扫描：三条消息全部落库，水位追到 target，租约释放 ─────────────

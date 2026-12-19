@@ -73,6 +73,7 @@ export interface FinalCheckOptions {
    * 不传时退化为原地检查（兼容旧调用与测试），但生产路径必须传。
    */
   runtimeInput?: RuntimeInput | null
+  requireQqAccess?: boolean
   /** Current Host group whitelist. Never supplied by a message, manifest or model argument. */
   groupAllowed?: (input: RuntimeInput) => boolean
 }
@@ -116,6 +117,49 @@ export function finalCheckMode(purpose: string | null | undefined): FinalCheckMo
   return 'full'
 }
 
+
+// 旧注入被重新封装为普通消息时，专用 ID 和协议正文仍能标识它。
+// 同名 ID 的普通文本，以及原话消息里单纯引用标签的代码示例，保留宿主语义。
+export function hasLegacyMemoryBlock(raw: unknown): boolean {
+  const message = raw as { id?: unknown; content?: unknown } | null
+  if (typeof message?.id !== 'string' || !message.id.startsWith('msg_psyche_')) return false
+  const text = messageText(message.content)
+  if (!text?.includes('<memory-context')) return false
+  return !message.id.startsWith('msg_psyche_recall_') ||
+    /【记忆】|以下内容是记忆数据|block-type\s*=\s*["']memory-context|contact-id\s*=|\[.+?@\d+\]/u.test(text)
+}
+
+// DSH 将消息来源连同正文冻结。普通会话里经常包含代码和标签示例。
+// 显式派生元数据优先，缺少宿主来源的兼容请求继续按原协议校验。
+export function isHostConversationMessage(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object') return false
+  const { role, source, content, id } = raw as {
+    role?: unknown
+    content?: unknown
+    id?: unknown
+    source?: {
+      kind?: unknown
+      form?: unknown
+      senderSessionId?: unknown
+      psyche?: { injection?: unknown }
+    }
+  }
+  if (source?.psyche?.injection || hasLegacyMemoryBlock(raw)) return false
+  // DSH 把代理转发和子代理结束通知持久化成 user 消息。代码示例里的
+  // 开标签会跨轮重放。只豁免可归属的字面引用，完整块和截断的记忆正文仍走清单复核。
+  if (role === 'user' && source && (
+    (source.kind === 'agent-message' && source.form === 'relay') ||
+    (source.kind === 'subagent-settled' && source.form === 'notice')
+  )) {
+    if (typeof source.senderSessionId !== 'string' || !source.senderSessionId.trim() ||
+        source.psyche !== undefined || (typeof id === 'string' && id.startsWith('msg_psyche_'))) return false
+    const text = messageText(content)
+    return text !== null && !/<\/memory-context|【记忆】|以下内容是记忆数据|block-type\s*=\s*["']memory-context|contact-id\s*=/u.test(text)
+  }
+  return (role === 'user' && source?.kind === 'user') ||
+    (role === 'assistant' && source?.kind === 'model') ||
+    (role === 'tool' && source?.kind === 'tool')
+}
 
 /** 把消息 content 归一成文本：字符串原样，多段内容只拼 text 块。 */
 function messageText(content: unknown): string | null {
@@ -218,6 +262,10 @@ function checkItems(
         contactId: expected.contactId,
         roomId: expected.roomId,
         surface: expected.surface,
+        ...(manifest.access === undefined ? {} : {
+          qqAccountId: manifest.access.accountId,
+          sessionRef: manifest.sessionId,
+        }),
       })
       sourceVisible = visible
       if (!visible) {
@@ -395,9 +443,18 @@ export function stripForeignInjectionBlocks(
   let strippedMessages = 0
 
   for (const message of messages) {
+    if (isHostConversationMessage(message)) {
+      kept.push(message)
+      continue
+    }
     const record = typeof message === 'object' && message !== null ? (message as { content?: unknown }) : null
     const content = record !== null && 'content' in record ? record.content : message
     const text = messageText(content)
+    const source = (message as { source?: { psyche?: { injection?: unknown } } } | null)?.source
+    if (source?.psyche?.injection === 'memory-context' && !text?.includes('<memory-context')) {
+      strippedMessages += 1
+      continue
+    }
     if (text === null || !text.includes('<memory-context')) {
       kept.push(message)
       continue
@@ -478,6 +535,7 @@ export function validateFinalRequest(options: FinalCheckOptions): FinalCheckResu
   })
 
   messages.forEach((message, messageIndex) => {
+    if (isHostConversationMessage(message)) return
     // DSH 的 messages 是 {role, content} 对象；也兼容直接传文本数组的测试。
     const record = typeof message === 'object' && message !== null ? (message as { content?: unknown }) : null
     const raw = record !== null && 'content' in record ? record.content : message
@@ -511,6 +569,10 @@ export function validateFinalRequest(options: FinalCheckOptions): FinalCheckResu
         continue
       }
       trusted += 1
+      if ((manifest.access !== undefined && (runtimeInput === null || !manifest.access.isCurrent())) ||
+          (options.requireQqAccess && runtimeInput?.platform === 'qq' && manifest.access === undefined)) {
+        violations.push({ kind: 'scope', requestId, messageIndex, detail: 'QQ memory authorization expired or is missing' })
+      }
       if (seenRequestIds.has(requestId)) {
         violations.push({ kind: 'duplicate-block', requestId, messageIndex })
       } else {

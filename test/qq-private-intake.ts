@@ -42,7 +42,18 @@ async function rejects(label, fn) {
   eq(label, rejected, true)
 }
 
-const first = await core.ingestPrivateMessage(input('m1'))
+await rejects('事务内撤权阻止私聊采集', () => core.ingestPrivateMessage(input('expired'), () => {
+  throw new Error('QQ_PRIVATE_ACCESS_EXPIRED')
+}))
+eq('撤权没有来源和事件', [count('sources'), count('events')], [0, 0])
+
+const first = await core.ingestPrivateMessage(input('m1', { media: [
+  { type: 'image', count: 1, file: 'hidden.png' }, { type: 'image', count: 3, url: 'https://media.invalid' },
+  { type: 'unknown', count: 2 }, { type: 'file', count: 0 }, { type: 'record', count: 100 },
+] }))
+const mediaMetadata = db.get('SELECT metadata FROM sources WHERE source_id=?', [first.sourceId]).metadata
+eq('采集只保留合并后的类型和数量', JSON.parse(mediaMetadata).media, [{ type: 'image', count: 4 }])
+eq('媒体参数未写入来源', /hidden|media\.invalid/.test(mediaMetadata), false)
 eq('首次采集写一条 Source 与一条 Event', [!!first.sourceId, !!first.eventId, count('sources'), count('events')], [true, true, 1, 1])
 eq('Source 归属 qq/private 与会话引用', [db.get('SELECT platform,channel,session_ref FROM sources WHERE source_id=?', [first.sourceId]).platform,
   db.get('SELECT channel FROM sources WHERE source_id=?', [first.sourceId]).channel,
@@ -73,12 +84,25 @@ eq('带 displayName 的新消息会补名字', [!!renamed.sourceId, db.get('SELE
 const custom = await core.ingestPrivateMessage(input('m4', { sessionRef: 'qq-private-custom' }))
 eq('sessionRef 可覆盖', db.get('SELECT session_ref FROM sources WHERE source_id=?', [custom.sourceId]).session_ref, 'qq-private-custom')
 
+// 第 224 轮 D3：事件时间与收到时刻分开落库——拿不到事件时间就记 capture，
+// 拿到就把 captured_at 记成事件时间并标 event（规划层只把 event 当可信时间）。
+const metaOf = (sourceId) => JSON.parse(String(db.get('SELECT metadata FROM sources WHERE source_id=?', [sourceId]).metadata ?? '{}'))
+eq('无事件时间时 captured_at 记收到时刻、标 capture',
+  [db.get('SELECT captured_at FROM sources WHERE source_id=?', [first.sourceId]).captured_at, metaOf(first.sourceId).dsh.timeSource],
+  [T, 'capture'])
+const lateEventAt = '2026-11-30T09:00:00.000Z'
+const late = await core.ingestPrivateMessage(input('m5', { eventAt: lateEventAt }))
+eq('事件时间早于收到时刻时按事件时间落 captured_at',
+  [db.get('SELECT captured_at FROM sources WHERE source_id=?', [late.sourceId]).captured_at,
+    metaOf(late.sourceId).dsh.timeSource, metaOf(late.sourceId).dsh.eventAt, metaOf(late.sourceId).dsh.receivedAt],
+  [lateEventAt, 'event', lateEventAt, T])
+
 await rejects('非 QQ 号身份拒绝', () => core.ingestPrivateMessage(input('m9', { stableUserId: '0abc' })))
 await rejects('消息 id 非法拒绝', () => core.ingestPrivateMessage(input('bad id with space')))
 await rejects('正文超长拒绝', () => core.ingestPrivateMessage(input('m10', { text: 'x'.repeat(20001) })))
 await rejects('采集时间非法拒绝', () => core.ingestPrivateMessage(input('m11', { at: 'not-a-time' })))
 await rejects('会话引用非法拒绝', () => core.ingestPrivateMessage(input('m12', { sessionRef: 'x'.repeat(201) })))
-eq('非法输入没有落任何行', count('sources'), 4)
+eq('非法输入没有落任何行', count('sources'), 5)
 
 const again = new Core({ db, config: {}, logger: log, dataDir: dir })
 const reopened = await again.ingestPrivateMessage(input('m1'))

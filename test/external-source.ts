@@ -278,6 +278,11 @@ async function main(): Promise<void> {
 
   const deleted = requestExternalSourceDeletion(db, { sourceId: webSource, by: OWNER, reason: 'user asked' })
   ok('delete is logical', deleted.logicalOnly)
+  const replayId = addSource(db, { channel: 'web', text: '林烬项目使用 SQLite。' })
+  throws('同一已撤回网页不能用新 ID 重放', () => recordExternalSource(db, {
+    now: NOW, sourceId: replayId, kind: 'web', provenance: 'https://example.com/a',
+    content: '林烬项目使用 SQLite。', scope: 'personal', disclosure: 'private', createdBy: OWNER,
+  }), 'E_SOURCE_WITHDRAWN')
   ok('delete not physical', !deleted.redacted)
   // sources 是 append-only：原文仍保留，但外部来源读取路径必须过滤掉它。
   eq('source text stays append-only', db.prepare('SELECT text FROM sources WHERE source_id = ?').get(webSource).text, '林烬项目使用 SQLite。')

@@ -40,6 +40,7 @@ export type AdminAuthCode =
   | 'origin'
   | 'origin-null'
   | 'origin-missing'
+  | 'fetch-site'
   | 'token'
   | 'session-header'
 
@@ -111,6 +112,48 @@ function baseContentType(raw: string): string {
   return raw.split(';')[0]?.trim().toLowerCase() ?? ''
 }
 
+/** 只列收到的头名（小写、去重、排序），不含任何值；用于「客户端到底带了什么」的拒绝日志。 */
+export function adminRequestHeaderNames(request: AdminAuthRequest): string {
+  const raw = request.headers
+  if (raw === undefined || raw === null) return ''
+  return [...new Set(Object.keys(raw).map((name) => name.toLowerCase()))].sort().join(',')
+}
+
+export type AdminOriginClass = 'absent' | 'null' | 'self' | 'other'
+export type AdminFetchSiteClass = 'same-origin' | 'same-site' | 'cross-site' | 'none'
+
+/**
+ * 只做分类、不做判定：把 Origin / Sec-Fetch-Site 归到有限的几档。
+ * 用于成功路径的一次性诊断日志——记录「宿主通道到底带不带这两个头」，
+ * 不含任何头值，也不含令牌。
+ */
+export function classifyAdminRequestOrigin(request: AdminAuthRequest): {
+  origin: AdminOriginClass
+  fetchSite: AdminFetchSiteClass
+} {
+  const origin = readHeader(request, 'origin')
+  const host = readHeader(request, 'host')
+  let originClass: AdminOriginClass
+  if (origin === '') {
+    originClass = 'absent'
+  } else if (origin === 'null') {
+    originClass = 'null'
+  } else {
+    try {
+      const parsed = new URL(origin)
+      const sameProtocol = parsed.protocol === `${requestProtocol(request)}:`
+      const sameHost = parsed.host.toLowerCase() === host.toLowerCase()
+      originClass = sameProtocol && sameHost ? 'self' : 'other'
+    } catch {
+      originClass = 'other'
+    }
+  }
+  const site = readHeader(request, 'sec-fetch-site').toLowerCase()
+  const fetchSite: AdminFetchSiteClass =
+    site === 'same-origin' || site === 'same-site' || site === 'cross-site' ? site : 'none'
+  return { origin: originClass, fetchSite }
+}
+
 export function checkAdminRequest(
   request: AdminAuthRequest,
   options: AdminGuardOptions,
@@ -128,22 +171,35 @@ export function checkAdminRequest(
     // Host 不是回环地址：可能是 DNS rebinding，也可能是外部访问；两种都拒。
     return { ok: false, code: 'host', message: '只接受本机回环地址的请求' }
   }
+  // QQ-UI-0a 修订（2026-12-02）：DSH 客户端插件页通过宿主提供的 `browser.fetch`
+  // 发管理请求，实测到达服务端时没有 Origin（同一请求的 方法 / Content-Type / Host
+  // 三道都通过，见探针 .tmp-accept/origin-probe.mjs 与 docs/audit/c2-2d-admin-origin-gate.md）。
+  // 所以「缺 Origin」不再直接拒，改用「非简单请求」证据兜底：
+  //   · Content-Type 已必须是 application/json —— 跨站表单发不出这种请求；
+  //   · 自定义头 x-psyche-admin-session / x-psyche-admin 仍必须带 —— 跨站 fetch
+  //     会先预检，而本服务从不回 CORS 允许头，跨站页面既发不出也读不回。
+  // Origin 只要出现（含 null）就仍然严格校验，浏览器跨站场景照旧被挡在下面两道。
   const origin = readHeader(request, 'origin')
-  if (origin === '') {
-    return { ok: false, code: 'origin-missing', message: '缺少 Origin，写请求一律拒绝' }
-  }
   if (origin === 'null') {
     return { ok: false, code: 'origin-null', message: '不接受 Origin: null' }
   }
-  let parsed: URL
-  try {
-    parsed = new URL(origin)
-  } catch {
-    return { ok: false, code: 'origin', message: 'Origin 无法解析' }
+  if (origin !== '') {
+    let parsed: URL
+    try {
+      parsed = new URL(origin)
+    } catch {
+      return { ok: false, code: 'origin', message: 'Origin 无法解析' }
+    }
+    // 精确匹配：协议 + 主机 + 端口都要和请求自身一致。
+    if (parsed.protocol !== `${requestProtocol(request)}:` || parsed.host.toLowerCase() !== host.toLowerCase()) {
+      return { ok: false, code: 'origin', message: 'Origin 与请求自身不一致' }
+    }
   }
-  // 精确匹配：协议 + 主机 + 端口都要和请求自身一致。
-  if (parsed.protocol !== `${requestProtocol(request)}:` || parsed.host.toLowerCase() !== host.toLowerCase()) {
-    return { ok: false, code: 'origin', message: 'Origin 与请求自身不一致' }
+  // 浏览器一定带 Sec-Fetch-Site：明写跨站/同站就拒。缺 Origin 的那条路径也走这里，
+  // 避免「宿主代理吞了 Origin」被跨站页面借用。
+  const fetchSite = readHeader(request, 'sec-fetch-site').toLowerCase()
+  if (fetchSite === 'cross-site' || fetchSite === 'same-site') {
+    return { ok: false, code: 'fetch-site', message: '拒绝跨站请求' }
   }
   if (options.requireSessionHeader === true) {
     if (readHeader(request, ADMIN_SESSION_HEADER) === '') {

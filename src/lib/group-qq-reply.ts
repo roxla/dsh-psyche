@@ -1,8 +1,9 @@
 import {QqBridge,type QqBridgeDeps} from './qq-bridge.js'
+import type { QqConnectionProvider } from 'dsh-psyche-qq'
 /** One RPC per connection. It keeps the logical source Transport, endpoint and account. */
-export function createGroupReplyConnection(options:{wsUrl:string;token:string;account:string;groupId:string;active():boolean;timeoutMs?:number;webSocket?:QqBridgeDeps['webSocket']}) {
+export function createGroupReplyConnection(options:{wsUrl:string;token:string;provider?:QqConnectionProvider;verifiedConnectionScopedAcks?:boolean;account:string;groupId:string;active():boolean;timeoutMs?:number;webSocket?:QqBridgeDeps['webSocket']}) {
   let used=false,closed=false
-  const bridge=new QqBridge({enabled:true,wsUrl:options.wsUrl,accessToken:options.token,provider:'',model:'',receiveMessages:false,singleConnection:true,sendTimeoutMs:options.timeoutMs??10000}, {
+  const bridge=new QqBridge({enabled:true,connectionProvider:options.provider??'snowluma',verifiedConnectionScopedAcks:options.verifiedConnectionScopedAcks,expectedAccountId:options.account,wsUrl:options.wsUrl,accessToken:options.token,provider:'',model:'',receiveMessages:false,singleConnection:true,sendTimeoutMs:options.timeoutMs??10000}, {
     host:{on:()=>()=>{}},adapter:{announce(){throw new Error('GROUP_REPLY_CANNOT_ANNOUNCE')},forget(){},size:()=>0},
     logger:{info(){},warn(){},error(){}},webSocket:options.webSocket,
     setTimeout:(fn,ms)=>setTimeout(fn,ms),clearTimeout:timer=>clearTimeout(timer as ReturnType<typeof setTimeout>),

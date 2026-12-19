@@ -42,6 +42,7 @@ export interface DominanceAgent {
 }
 
 export interface DominanceSection {
+  order?: number
   name: string
   text: string
 }
@@ -130,14 +131,14 @@ export function injectDominanceSections(
   const current = String(targets[0].text ?? '').trim()
   if (!HOST_PREFIX_PATTERN.test(current)) return null
 
-  const next = sections.map((item) => ({ name: item.name, text: item.text }))
-  next[prefixIndex] = { name: targets[0].name, text: HOST_DISCIPLINE_TEXT }
-  next.splice(prefixIndex, 0, { name: PERSONA_SECTION_NAME, text: persona })
+  const next = sections.map(item => ({ ...item }))
+  next[prefixIndex].text = HOST_DISCIPLINE_TEXT
+  next.splice(prefixIndex, 0, { name: PERSONA_SECTION_NAME, order: PERSONA_SECTION_ORDER, text: persona })
 
   const expression = String(expressionText ?? '').trim()
   if (expression.length > 0) {
     const suffixIndex = next.findIndex((item) => item.name === 'deployment:persona-suffix')
-    const entry = { name: PERSONA_EXPRESSION_NAME, text: expression }
+    const entry = { name: PERSONA_EXPRESSION_NAME, order: PERSONA_EXPRESSION_ORDER, text: expression }
     if (suffixIndex >= 0) next.splice(suffixIndex, 0, entry)
     else next.push(entry)
   }

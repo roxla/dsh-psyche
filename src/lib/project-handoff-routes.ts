@@ -10,9 +10,12 @@
 //   2. 同一 draftKey 重复提交走 Core 的 job 重放（唯一索引命中），第二次不新增行；
 //   3. /save 返回的 checkpointId + revision 可用 GET 定点读回，重启后同样成立。
 //
-// 边界：不做身份认证（与 init/grant/remember 路由一致，只挂本机 Web 服务）；
-// 不接收正文与联系人；不写 artifacts / events / fts，因此不影响 Recall。
+// 需要 Owner 证明和宿主确认的桌面会话，草稿绑定会话身份与项目。
 import type { HttpRequest, HttpRoute, HttpResponse } from '@deepseek-ai/cordis'
+import { authenticatedOwner } from './owner-http.js'
+import { buildProjectBrief, sessionProjectBranch } from './project-brief.js'
+import { sourceCanBeDerived } from 'dsh-psyche-core'
+import { checkpointEvidenceVisible } from './checkpoint-evidence.js'
 
 import type { Db } from './adapter.js'
 import {
@@ -36,6 +39,11 @@ const MAX_CANDIDATES = 20
 
 interface Draft {
   sessionId: string
+  sessionIdentity: object
+  ownerIsCurrent: () => boolean
+  bindingId: string | null
+  savedBindingId?: string
+  base?: { checkpointId: string; revision: number }
   fromSeq: number
   toSeq: number
   sourceIds: string[]
@@ -49,6 +57,7 @@ export interface ProjectHandoffRouteDeps {
   ready: Promise<unknown>
   /** 每次请求现取：boot 未完成或引擎失败时返回 null。 */
   db: () => Db | null
+  desktopIdentity(sessionId: string): object | null
   unavailable: () => string | null
   logger: { warn?: (message: string, detail?: unknown) => void }
   send: (response: HttpResponse, statusCode: number, body: unknown) => void
@@ -65,35 +74,6 @@ interface SourceRow {
 
 function text(value: unknown, max: number): string {
   return typeof value === 'string' ? value.trim().slice(0, max) : ''
-}
-
-/**
- * C2-2D D1：绑定平台必须来自该会话的真实采集身份，不能继续硬编码 desktop。
- *
- * 判定顺序固定、可解释：
- * 1. 已经有活动绑定时沿用它的平台 —— 历史绑定不得因为这次保存被静默改写；
- * 2. 否则取该 session_ref 上出现次数最多的采集平台（同一会话跨平台混采时按多数派，
- *    并列时按字典序，保证同一份数据每次算出来一样）；
- * 3. 一条来源都没有时才按 sessionRef 前缀推断（`qq-` / `desktop:`），最后兜底 desktop。
- *
- * 注意：这里不做「多平台合并」。QQ 与 Desktop 仍必须保持隔离，否则平台范围校验形同虚设。
- */
-function resolveSessionPlatform(db: Db, sessionRef: string): string {
-  const existing = db.get<{ platform: string | null }>(
-    'SELECT platform FROM project_session_bindings WHERE session_ref = ? AND unbound_at IS NULL ORDER BY bound_at DESC LIMIT 1',
-    [sessionRef],
-  )
-  const bound = typeof existing?.platform === 'string' ? existing.platform.trim() : ''
-  if (bound !== '') return bound
-  const captured = db.get<{ platform: string | null }>(
-    'SELECT platform FROM sources WHERE session_ref = ? AND platform IS NOT NULL GROUP BY platform ORDER BY COUNT(*) DESC, platform ASC LIMIT 1',
-    [sessionRef],
-  )
-  const platform = typeof captured?.platform === 'string' ? captured.platform.trim() : ''
-  if (platform !== '') return platform
-  if (sessionRef.startsWith('qq-')) return 'qq'
-  if (sessionRef.startsWith('desktop:')) return 'desktop'
-  return PLATFORM
 }
 
 function stringList(value: unknown, max: number): string[] {
@@ -126,6 +106,7 @@ function digestOf(payload: {
   completed: string[]
   blockers: string[]
   nextSteps: string[]
+  decisions: string[]
   itemKey: string
   sourceIds: string[]
 }): string {
@@ -135,6 +116,7 @@ function digestOf(payload: {
     payload.completed,
     payload.blockers,
     payload.nextSteps,
+    ...(payload.decisions.length ? [payload.decisions] : []),
     payload.itemKey,
     [...payload.sourceIds].sort(),
   ])
@@ -167,17 +149,27 @@ function pruneDrafts(now: number): void {
   }
 }
 
-function candidatesFor(db: Db, sessionId: string): SourceRow[] {
+function candidatesFor(db: Db, sessionId: string, projectId: string | null): SourceRow[] {
   // 第 37 轮外部评审 P1（07）：绑定键（规范值 desktop）与来源平台别名是两件事。
   // 真实 Desktop 会话的 Source 记的是 `dsh-session`（实测 486+301 条），只有
   // 少数是 `desktop`。此前这里也用 `platform='desktop'` 查证据，于是出现
   // 「项目已经绑定、聊天也落库了，预览却找不到证据」——用户会以为插件没记住。
   const aliases = ['dsh-session', 'dsh', 'desktop']
   return db.all<SourceRow>(
-    `SELECT source_id AS sourceId, kind, text, captured_at AS capturedAt FROM sources
-     WHERE persona_id = ? AND platform IN (${aliases.map(() => '?').join(', ')}) AND session_ref = ?
-     ORDER BY created_at DESC, source_id ASC LIMIT ?`,
-    [PERSONA_ID, ...aliases, sessionId, MAX_CANDIDATES],
+    `SELECT s.source_id AS sourceId, s.kind, s.text, s.captured_at AS capturedAt FROM sources s
+     WHERE s.persona_id = ? AND s.platform IN (${aliases.map(() => '?').join(', ')}) AND s.session_ref = ?
+       AND s.channel = 'desktop' AND s.origin = 'user' AND s.room_id IS NULL
+       AND ${sourceCanBeDerived('s')}
+       AND json_valid(s.quoted_source_refs) AND json_array_length(s.quoted_source_refs) = 0
+       AND substr(ltrim(s.quoted_source_refs),1,1) = '['
+       AND NOT EXISTS (SELECT 1 FROM quarantined_sources q WHERE q.source_id = s.source_id)
+       AND NOT EXISTS (SELECT 1 FROM external_sources x WHERE x.source_id = s.source_id)
+       AND NOT EXISTS (SELECT 1 FROM project_session_bindings b WHERE b.persona_id = s.persona_id
+         AND b.platform = 'desktop' AND b.session_ref = s.session_ref
+         AND b.bound_at <= s.captured_at AND (b.unbound_at IS NULL OR b.unbound_at > s.captured_at)
+         AND b.project_id IS NOT ?)
+     ORDER BY s.created_at DESC, s.source_id ASC LIMIT ?`,
+    [PERSONA_ID, ...aliases, sessionId, projectId, MAX_CANDIDATES],
   )
 }
 
@@ -208,6 +200,9 @@ function errorStatus(code: string | null): number {
 }
 
 export function registerProjectHandoffRoutes(deps: ProjectHandoffRouteDeps): HttpRoute[] {
+  const deny = (response: HttpResponse) => deps.send(response, 403, {
+    ok: false, code: 'E_PROJECT_SCOPE', error: '当前 Owner 会话没有这项交接操作的权限',
+  })
   const preview: HttpRoute = {
     kind: 'exact',
     path: '/api/psyche/project-handoff/preview',
@@ -229,6 +224,9 @@ export function registerProjectHandoffRoutes(deps: ProjectHandoffRouteDeps): Htt
         deps.send(response, 400, { ok: false, code: 'E_VALIDATION', error: '需要 sessionId' })
         return
       }
+      const owner = authenticatedOwner(request)
+      const sessionIdentity = deps.desktopIdentity(sessionId)
+      if (!owner?.isCurrent() || !sessionIdentity) { deny(response); return }
 
       const now = Date.now()
       pruneDrafts(now)
@@ -244,7 +242,7 @@ export function registerProjectHandoffRoutes(deps: ProjectHandoffRouteDeps): Htt
       }
 
       const binding = activeBinding(db, sessionId)
-      const sources = candidatesFor(db, sessionId)
+      const sources = candidatesFor(db, sessionId, binding?.projectId ?? null)
       const sourceIds = sources.map((row) => row.sourceId)
       // 手动保存没有可重放的区间：fromSeq/toSeq 只记录保存时刻的水位位置，
       // 不推进 committed_to_seq。用「证据条数」推算区间会在零证据、重复选同一来源、
@@ -254,29 +252,18 @@ export function registerProjectHandoffRoutes(deps: ProjectHandoffRouteDeps): Htt
       const toSeq = anchor
 
       const project = binding ? projectRow(db, binding.projectId) : null
-      // 第 37 轮外部评审 P1（06）顺带挖出的真缺陷：这里原先调
-      // `readCheckpoint(db, { projectId })` 没给分支，而 Core 缺省读的是
-      // 通用分支；保存写的却是用户填的分支（通常是 main）。两者永不相等，
-      // 于是 `base` 恒为 null——「重开表单」看不到上一版内容，
-      // 表面症状就是 completed / blockers 每次都被清空。
-      // 第 37 轮追加边界：最近更新的分支未必是用户要编辑的那条。
-      // 显式给 branchKey 就用它；没给才拿最近分支作默认值，并在回包里告诉客户端用的是哪条。
-      const requestedBranch = text(body.branchKey, 120)
-      const latestBranch =
-        binding === null
-          ? null
-          : (db.get<{ branchKey: string }>(
-              'SELECT branch_key AS branchKey FROM project_checkpoints ' +
-                'WHERE project_id = ? ORDER BY updated_at DESC LIMIT 1',
-              [binding.projectId],
-            ) ?? null)
-      const effectiveBranch = requestedBranch !== '' ? requestedBranch : (latestBranch?.branchKey ?? '')
+      const effectiveBranch = typeof body.branchKey === 'string'
+        ? text(body.branchKey, 120)
+        : binding ? sessionProjectBranch(db, binding) : ''
       const draftKey = newId('drf_')
-      drafts.set(draftKey, { sessionId, fromSeq, toSeq, sourceIds, branchKey: effectiveBranch, createdAt: now })
-      const checkpoint =
-        binding !== null && project !== null && effectiveBranch !== ''
+      drafts.set(draftKey, { sessionId, sessionIdentity, ownerIsCurrent: owner.isCurrent, bindingId: binding?.bindingId ?? null,
+        fromSeq, toSeq, sourceIds, branchKey: effectiveBranch, createdAt: now })
+      const previous =
+        binding !== null && project !== null
           ? readCheckpoint(db, { projectId: binding.projectId, branchKey: effectiveBranch })
           : null
+      const checkpoint = previous && checkpointEvidenceVisible(db, previous, sessionId) ? previous : null
+      if (checkpoint) drafts.get(draftKey)!.base = { checkpointId: checkpoint.checkpointId, revision: checkpoint.headRevision }
       // 上一版真实用过的事项标识。客户端此前把它写死成 'u-017'，
       // 结果每次保存都把证据挂到一个跟本次工作无关的事项上。
       // 这里只作默认值回传，用户仍然可以改。
@@ -312,6 +299,7 @@ export function registerProjectHandoffRoutes(deps: ProjectHandoffRouteDeps): Htt
               completed: checkpoint.revision?.completed ?? [],
               blockers: checkpoint.revision?.blockers ?? [],
               nextSteps: checkpoint.revision?.nextSteps ?? [],
+              decisions: checkpoint.revision?.decisions ?? [],
               // 第 37 轮外部评审 P1（06）：此前客户端把事项标识写死成 'u-017'，
               // 于是每次保存都把证据挂到一个跟本次工作无关的事项上。
               // 这里回传上一版真实用过的事项标识，客户端只做默认值，用户可改。
@@ -348,6 +336,14 @@ export function registerProjectHandoffRoutes(deps: ProjectHandoffRouteDeps): Htt
         deps.send(response, 409, { ok: false, code: 'E_STATE', error: '草稿已过期，请重新预览' })
         return
       }
+      const owner = authenticatedOwner(request)
+      const currentBinding = activeBinding(db, draft.sessionId)
+      const projectId = text(body.projectId, 120)
+      if (!owner?.isCurrent() || !draft.ownerIsCurrent() || deps.desktopIdentity(draft.sessionId) !== draft.sessionIdentity ||
+          (currentBinding?.bindingId ?? null) !== (draft.savedBindingId ?? draft.bindingId) ||
+          (projectId !== '' && currentBinding?.projectId !== projectId)) { deny(response); return }
+      const visible = new Set(candidatesFor(db, draft.sessionId, currentBinding?.projectId ?? null).map(row => row.sourceId))
+      if (draft.sourceIds.some(id => !visible.has(id))) { deny(response); return }
       // 期间没有任何其他请求时，pruneDrafts 不会替这里判过期。
       // 保存是唯一的落库入口，TTL 必须在这里再确认一次。
       if (saveNow - draft.createdAt > DRAFT_TTL_MS) {
@@ -359,78 +355,99 @@ export function registerProjectHandoffRoutes(deps: ProjectHandoffRouteDeps): Htt
       const canonicalName = text(body.canonicalName, 200)
       const workspaceKey = text(body.workspaceKey, 200)
       // 请求体没给分支时用预览时看到的那条：否则「预览 main、保存落到 feature」。
-      const branchKey = text(body.branchKey, 120) || draft.branchKey
+      const branchKey = typeof body.branchKey === 'string' ? text(body.branchKey, 120) : draft.branchKey
+      if (draft.base && branchKey !== draft.branchKey) {
+        deps.send(response, 409, { ok: false, code: 'E_REVISION_CONFLICT', error: '请先载入目标分支，再保存进度。' })
+        return
+      }
       const currentGoal = text(body.currentGoal, 2000)
       const completed = stringList(body.completed, 500)
       const blockers = stringList(body.blockers, 500)
       const nextSteps = stringList(body.nextSteps, 500)
+      if (body.decisions !== undefined && (!Array.isArray(body.decisions) || body.decisions.length > 20 ||
+          body.decisions.some(line => typeof line !== 'string' || line.trim().length > 500 || /[\r\n]/u.test(line)))) {
+        deps.send(response, 400, { ok: false, code: 'E_VALIDATION', error: '项目决策最多 20 条，每条不超过 500 字符且不能换行' })
+        return
+      }
+      const decisions = stringList(body.decisions, 500)
+      const evidence = new Set(draft.sourceIds)
+      if (draft.base) {
+        const base = readCheckpointRevision(db, draft.base)
+        if (!base || base.projectId !== currentBinding?.projectId ||
+            !checkpointEvidenceVisible(db, base, draft.sessionId, evidence)) { deny(response); return }
+      }
+      const sourceIds = [...evidence]
       const itemKey = text(body.itemKey, 120) || 'manual'
-      const expectedRevision = typeof body.expectedRevision === 'number' ? body.expectedRevision : undefined
+      const expectedRevision = draft.base?.revision ?? 0
+      if (typeof body.expectedRevision === 'number' && body.expectedRevision !== expectedRevision) {
+        deps.send(response, 409, { ok: false, code: 'E_REVISION_CONFLICT', error: '版本与预览不一致，请重新载入。' })
+        return
+      }
       const references: CheckpointReferenceInput[] = draft.sourceIds.map((sourceId) => ({ itemKey, sourceId }))
 
       // 正文与证据都空：没有可保存的东西，直接拒绝（避免造一条空修订）。
-      const bodyJson = JSON.stringify({ goal: currentGoal, completed, blockers, nextSteps, itemKey })
-      if (currentGoal === '' && completed.length === 0 && blockers.length === 0 && nextSteps.length === 0) {
+      const bodyJson = JSON.stringify({ goal: currentGoal, completed, blockers, nextSteps, decisions, itemKey })
+      if (currentGoal === '' && completed.length === 0 && blockers.length === 0 && nextSteps.length === 0 && decisions.length === 0) {
         deps.send(response, 400, {
           ok: false,
           code: 'E_VALIDATION',
-          error: '至少填一项内容再保存（目标 / 已完成 / 阻塞 / 下一步）',
+          error: '至少填一项内容再保存（目标 / 已完成 / 阻塞 / 下一步 / 决策）',
         })
         return
       }
       // 同一 requestId 的重复提交必须给出同一份内容，否则拒绝——不能悄悄写第二条。
-      const payloadHash = digestOf({ branchKey, currentGoal, completed, blockers, nextSteps, itemKey, sourceIds: draft.sourceIds })
+      const payloadHash = digestOf({ branchKey, currentGoal, completed, blockers, nextSteps, decisions, itemKey, sourceIds })
 
       try {
-        const projectId = text(body.projectId, 120)
-        const resolvedProjectId = projectId !== ''
-          ? projectId
-          : (activeBinding(db, draft.sessionId)?.projectId ?? newId('prj_'))
+        const resolvedProjectId = currentBinding?.projectId ?? newId('prj_')
+        const { binding, result } = db.transaction(() => {
+          if (!currentBinding) {
+            ensureProject(db, {
+              projectId: resolvedProjectId,
+              canonicalName: canonicalName !== '' ? canonicalName : '未命名项目',
+              workspaceKey: workspaceKey !== '' ? workspaceKey : null,
+            })
+          }
 
-        if (projectId === '') {
-          ensureProject(db, {
+          const binding = currentBinding ?? bindSession(db, {
+            bindingId: newId('bdg_'),
             projectId: resolvedProjectId,
-            canonicalName: canonicalName !== '' ? canonicalName : '未命名项目',
-            workspaceKey: workspaceKey !== '' ? workspaceKey : null,
+            platform: PLATFORM,
+            sessionRef: draft.sessionId,
+            // G1-A 手动保存不校验授权代次；接 Host 权限模型时换成真实 generation。
+            grantGeneration: 'manual',
           })
-        }
 
-        const binding = activeBinding(db, draft.sessionId) ?? bindSession(db, {
-          bindingId: newId('bdg_'),
-          projectId: resolvedProjectId,
-          // C2-2D D1：平台来自该会话的真实采集身份；有活动绑定时沿用原平台。
-          platform: resolveSessionPlatform(db, draft.sessionId),
-          sessionRef: draft.sessionId,
-          // G1-A 手动保存不校验授权代次；接 Host 权限模型时换成真实 generation。
-          grantGeneration: 'manual',
-        })
-
-        const result = saveCheckpoint(db, {
-          projectId: resolvedProjectId,
-          branchKey,
-          bindingId: binding.bindingId,
-          // 手动任务：唯一性按 requestId，区间只记水位位置，不推进水位。
-          mode: 'manual',
-          requestId: draftKey,
-          payloadHash,
-          fromSeq: draft.fromSeq,
-          toSeq: draft.toSeq,
-          algorithmVersion: ALGORITHM_VERSION,
-          digest: {
-            bodyJson,
-            sourceIds: draft.sourceIds,
-          },
-          revision: {
-            currentGoal: currentGoal !== '' ? currentGoal : null,
-            completed,
-            blockers,
-            nextSteps,
-            confidence: 'medium',
-            generator: ALGORITHM_VERSION,
-          },
-          references,
-          expectedRevision,
-        })
+          const result = saveCheckpoint(db, {
+            projectId: resolvedProjectId,
+            branchKey,
+            bindingId: binding.bindingId,
+            // 手动任务：唯一性按 requestId，区间只记水位位置，不推进水位。
+            mode: 'manual',
+            requestId: draftKey,
+            payloadHash,
+            fromSeq: draft.fromSeq,
+            toSeq: draft.toSeq,
+            algorithmVersion: ALGORITHM_VERSION,
+            digest: {
+              bodyJson,
+              sourceIds,
+            },
+            revision: {
+              currentGoal: currentGoal !== '' ? currentGoal : null,
+              completed,
+              blockers,
+              nextSteps,
+              decisions,
+              confidence: 'medium',
+              generator: ALGORITHM_VERSION,
+            },
+            references,
+            expectedRevision,
+          })
+          return { binding, result }
+        }, { important: true })
+        draft.savedBindingId = binding.bindingId
 
         // 成功一次就把草稿销掉：重复提交同一 draftKey 会退化成 409，而不是无提示重放。
         // 双击场景里客户端两次请求共用一个 draftKey，第一次成功后若立刻删除，
@@ -438,6 +455,7 @@ export function registerProjectHandoffRoutes(deps: ProjectHandoffRouteDeps): Htt
         deps.sendJson(response, {
           ok: true,
           saved: result.saved,
+          branchKey,
           replayed: result.replayed,
           noChange: result.noChange,
           projectId: resolvedProjectId,
@@ -487,6 +505,29 @@ export function registerProjectHandoffRoutes(deps: ProjectHandoffRouteDeps): Htt
       const revisionRaw = url.searchParams.get('revision')
       const sessionId = text(url.searchParams.get('sessionId'), 200)
       const branchKey = text(url.searchParams.get('branchKey'), 120)
+      const owner = authenticatedOwner(request)
+      const identity = deps.desktopIdentity(sessionId)
+      if (!owner?.isCurrent() || !identity) { deny(response); return }
+      const binding = activeBinding(db, sessionId)
+      if (url.searchParams.has('export')) {
+        const revision = Number(revisionRaw)
+        if (url.searchParams.get('export') !== 'brief' || !checkpointId || !Number.isSafeInteger(revision) || revision < 1 ||
+            sessionId !== url.searchParams.get('sessionId') || checkpointId !== url.searchParams.get('checkpointId') ||
+            !url.searchParams.has('branchKey') || branchKey !== url.searchParams.get('branchKey')) {
+          deps.send(response, 400, { ok: false, code: 'E_VALIDATION', error: '需要明确的分支和检查点版本' })
+          return
+        }
+        const current = () => owner.isCurrent() && deps.desktopIdentity(sessionId) === identity &&
+          deps.db() === db && !!binding && activeBinding(db, sessionId)?.bindingId === binding.bindingId
+        const brief = db.transaction(() => buildProjectBrief({ db, sessionId, branchKey, revision,
+          isCurrentPersonalAccess: current, allowSameSessionManualEvidence: true, softLimit: 64_000 }))
+        if (!current() || !brief.text || brief.checkpointId !== checkpointId || brief.revision !== revision ||
+            brief.branchKey !== branchKey || brief.dropped.length) { deny(response); return }
+        response.setHeader?.('Cache-Control', 'no-store')
+        deps.sendJson(response, { ok: true, filename: 'project-brief.md',
+          content: '# 项目简报\n\n' + brief.text.replace(/\r\n?/gu, '\n').split('\n').map(line => '    ' + line).join('\n') + '\n' })
+        return
+      }
 
       // 定点读取优先：验收要求「重启后按原 Checkpoint ID 和 revision 读回」。
       if (checkpointId !== '') {
@@ -496,7 +537,8 @@ export function registerProjectHandoffRoutes(deps: ProjectHandoffRouteDeps): Htt
           return
         }
         const view = readCheckpointRevision(db, { checkpointId, revision })
-        if (!view) {
+        if (!view || view.projectId !== binding?.projectId || (branchKey !== '' && view.branchKey !== branchKey) ||
+            !checkpointEvidenceVisible(db, view, sessionId)) {
           deps.send(response, 404, { ok: false, code: 'E_NOT_FOUND', error: '找不到该修订' })
           return
         }
@@ -504,12 +546,12 @@ export function registerProjectHandoffRoutes(deps: ProjectHandoffRouteDeps): Htt
         return
       }
 
-      const binding = sessionId !== '' ? activeBinding(db, sessionId) : null
       if (!binding) {
         deps.sendJson(response, { ok: true, bound: false, view: null })
         return
       }
-      const view = readCheckpoint(db, { projectId: binding.projectId, branchKey })
+      const head = readCheckpoint(db, { projectId: binding.projectId, branchKey })
+      const view = head && checkpointEvidenceVisible(db, head, sessionId) ? head : null
       deps.sendJson(response, { ok: true, bound: true, projectId: binding.projectId, view })
     },
   }

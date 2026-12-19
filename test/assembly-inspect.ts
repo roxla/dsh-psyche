@@ -228,6 +228,22 @@ function makeStore(): { store: AssemblyReceiptStore; record: (at: string, sessio
   }
 }
 
+ok('运行快照只导出对应时间的受限投影视图，回执过期后失效', () => {
+  const store = new AssemblyReceiptStore({ total: 1 })
+  const snapshot = { scope: 'personal' as const, personaRevision: 'abc', moodAvailable: true, affectAvailable: false,
+    projectBound: false, contactBound: false, confirmedGrowthCount: 0, intentionAvailable: false,
+    activity: null, capabilities: 1, budget: { maxChars: 8000, maxTokens: 2000 } }
+  const input = { receiver: { channel: 'desktop' as const, delegated: false, delegatedBy: 'none' as const,
+    sessionId: 'sess-private', turnId: 'turn-private' }, inputs: { persona: 'private' }, kept: [], dropped: [],
+    warnings: [], usedChars: 0, usedTokens: 0, recallSourceIds: ['src_private'] }
+  const { assemblyId, at } = store.record({ ...input, snapshot })
+  assert.deepEqual(store.snapshotForExport(assemblyId, at), { assemblyId, at, snapshot })
+  assert.equal(store.snapshotForExport(assemblyId, 'wrong-time'), null)
+  const other = store.record(input)
+  assert.equal(store.snapshotForExport(assemblyId, at), null)
+  assert.equal(store.snapshotForExport(other.assemblyId, other.at), null)
+})
+
 ok('回执表没接线：available=false 且块名清单照样给出来', () => {
   const body = buildAssemblyInspectBody(null, parseAssemblyInspectQuery(() => null))
   assert.equal(body.available, false)

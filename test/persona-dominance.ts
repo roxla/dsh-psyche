@@ -117,6 +117,16 @@ const noExpression = injectDominanceSections(
 )
 check('表达为空时不追加表达段', noExpression?.length === 2 && noExpression[0].name === PERSONA_SECTION_NAME)
 
+const ordered = [
+  { ...suffix.sections[0], order: -30, source: 'deployment' },
+  { ...suffix.sections[1], order: 1100, source: 'suffix' },
+]
+const wrapped = injectDominanceSections(ordered, ready.text, expressionTextFor('balanced'))!
+check('DSH 0.3 全部段保留可序列化序号', wrapped.every(item => Number.isFinite(item.order)))
+check('宿主前缀和后缀保留原始元数据', wrapped[1].order === -30 && wrapped[3].order === 1100 &&
+  wrapped[1].source === 'deployment' && wrapped[3].source === 'suffix')
+check('改写不污染宿主原对象', ordered[0].text.includes('coding agent'))
+
 const noPrefix = assembly([{ name: 'harness:identity', text: 'h' }])
 check('无 prefix 段时原子失败', injectDominanceSections(noPrefix.sections, ready.text, 'x') === null)
 check('失败时原数组不变', noPrefix.sections.length === 1)

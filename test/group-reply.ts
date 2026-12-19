@@ -31,7 +31,7 @@ class Socket {
  }
  close(){this.emit('close')}
 }
-const connection=(active=()=>true,timeoutMs=70)=>createGroupReplyConnection({wsUrl:'ws://127.0.0.1:1',token:'fixture',account:'39999',groupId:'41001',active,timeoutMs,webSocket:Socket})
+const connection=(active=()=>true,timeoutMs=70)=>createGroupReplyConnection({wsUrl:'ws://127.0.0.1:1',token:'fixture',account:'39999',groupId:'41001',active,timeoutMs,verifiedConnectionScopedAcks:true,webSocket:Socket})
 for(const [mode,outcome] of [['ok','sent'],['no-echo','sent'],['wrong-echo','sent'],['deny','failed'],['429','failed'],['drop','unknown'],['missing-status','unknown'],['contradiction','unknown'],['missing-id','sent']]) {
  Socket.mode=mode;const c=connection();eq(mode+' 握手验证账号',await c.connect(),true)
  const s=Socket.all.at(-1),r=await c.send('approved group reply')
@@ -73,11 +73,11 @@ for(const [mode,outcome] of [['ok','sent'],['no-echo','sent'],['wrong-echo','sen
  const dir=mkdtempSync(join(tmpdir(),'psyche-group-send-')),{db}=await openDatabase({file:join(dir,'memory.sqlite3'),logger:{}})
  const core=new Core({db,config:{},logger:{},dataDir:dir}),authority=createGroupProofAuthority(),T=Date.parse('2026-11-14T04:00:00Z')
  let epoch=Number((await core.groupSchedule({kind:'start',ownerId:'owner',now:T})).epoch),now=T,mid=0
- const policy=roomPolicy({externalRoomId:'41001',names:['灵伴'],reply:{enabled:true},silence:{timezone:'UTC'}})
+ const policy=roomPolicy({externalRoomId:'41001',names:['心灵'],reply:{enabled:true},silence:{timezone:'UTC'}})
  const cmd=(kind,extra={})=>core.groupSchedule({kind,ownerId:'owner',epoch,now,...extra})
  const incoming=async(parts,extra={})=>core.ingestGroupMessage({externalRoomId:'41001',stableUserId:'31001',selfId:'39999',messageId:'m'+(++mid),parts,text:groupPartsText(parts),policy,captureMode:policy.captureMode,schedulingReady:true,at:new Date(now).toISOString(),...extra})
  const prepare=async(text)=>{
-  const r=await incoming([{type:'text',text:'灵伴，新请求'}]);now+=2100
+  const r=await incoming([{type:'text',text:'心灵，新请求'}]);now+=2100
   const sealed=await cmd('seal',{roomId:r.roomId,policy,accountKey:groupHash('39999'),transportId:'qq-onebot',provider:'fixed',model:'m'}),id=sealed.batchId
   await cmd('claim',{batchId:id,policy});await cmd('bind-turn',{batchId:id,turn:1,step:1})
   const b=core.readGroupBatch(id).batch,base={batchId:id,epoch,sessionId:b.session_id,messageId:b.message_id,turn:1,step:1,attemptId:'a-'+id,provider:'fixed',model:'m',requestHash:groupHash('input'),projectionHash:b.projection_hash,full:true}
@@ -97,8 +97,13 @@ for(const [mode,outcome] of [['ok','sent'],['no-echo','sent'],['wrong-echo','sen
  eq('他群同ID不能引用',(await incoming([{type:'reply',id:'-123'},{type:'text',text:'wrong room'}],{externalRoomId:'41002',replyToMessageId:'-123',policy:foreign})).retained,false)
  await core.capture({platform:'qq',channel:'group',roomId:first.roomId,origin:'self',messageId:'legacy',text:'old fixture'})
  const legacy=await incoming([{type:'reply',id:'legacy'},{type:'text',text:'legacy reference'}],{replyToMessageId:'legacy'})
- eq('旧self引用仅保留采集兼容',legacy.retained,true)
+ eq('旧self没有账号归属，不能凭引用获得采集许可',legacy.retained,false)
  eq('旧self不能授予唤醒',db.get('SELECT COUNT(*) AS n FROM room_triggers WHERE room_id=? AND room_seq=?',[legacy.roomId,legacy.roomSeq]).n,0)
+ const independentlyAllowed=await incoming([{type:'at',qq:'39999'},{type:'reply',id:'legacy'},{type:'text',text:'authorized mention'}],{
+  mentions:['39999'],replyToMessageId:'legacy',
+ })
+ eq('独立获准采集的入站消息保留正文，不绑定旧self来源',
+  [independentlyAllowed.retained,db.get('SELECT quoted_source_refs FROM sources WHERE source_id=?',[independentlyAllowed.sourceId]).quoted_source_refs],[true,'[]'])
  await rejects('delivery binding不可改',()=>db.run("UPDATE room_reply_bindings SET platform_message_id='forged'"))
  await rejects('delivery binding不可删',()=>db.run('DELETE FROM room_reply_bindings'))
  await rejects('intent正文hash不可改',()=>db.run("UPDATE room_reply_intents SET text_hash='forged'"))

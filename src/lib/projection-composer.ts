@@ -17,6 +17,7 @@ export const PROJECTION_MAX_CHARS = 8_000
 export type ProjectionBlockName =
   | 'memoryDiscipline'
   | 'persona'
+  | 'wakeCard'
   | 'projectBrief'
   | 'conversationRecall'
   | 'growth'
@@ -32,6 +33,7 @@ export interface ProjectionBlock {
 export interface ProjectionInput {
   memoryDiscipline: string
   persona: ProjectionBlock
+  wakeCard?: ProjectionBlock
   /**
    * G1-B：同一项目的只读 Brief（当前目标 / 已完成 / 阻塞 / 下一步）。
    * 它回答「这一轮要接着做什么」，比成长、情绪更贴近当轮任务，
@@ -67,6 +69,7 @@ export interface ProjectionResult {
 }
 
 const OPTIONAL_KEEP_ORDER: Array<Exclude<ProjectionBlockName, 'memoryDiscipline' | 'persona'>> = [
+  'wakeCard',
   'projectBrief',
   'conversationRecall',
   'growth',
@@ -82,11 +85,13 @@ const OPTIONAL_DROP_ORDER: Array<Exclude<ProjectionBlockName, 'memoryDiscipline'
   'growth',
   'conversationRecall',
   'projectBrief',
+  'wakeCard',
 ]
 
 const SERIALIZE_ORDER: ProjectionBlockName[] = [
   'memoryDiscipline',
   'persona',
+  'wakeCard',
   'projectBrief',
   'conversationRecall',
   'growth',
@@ -142,6 +147,7 @@ export function composeProjections(
   const byName: Record<ProjectionBlockName, ProjectionBlock | undefined> = {
     memoryDiscipline: { text: discipline },
     persona: keepPersona ? { text: persona } : undefined,
+    wakeCard: input.wakeCard,
     projectBrief: input.projectBrief,
     conversationRecall: input.conversationRecall,
     growth: input.growth,

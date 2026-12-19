@@ -28,6 +28,54 @@ export interface ProductionGroupInputProof {
   boundary:GroupInputBoundary|null
   dispose:()=>void
 }
+export interface InstallProductionProofOptions extends ProductionProofOptions {
+  /**
+   * 把证明登记成宿主服务（生产装配里就是 `ctx.provide`）。
+   * 没有能力时不登记：群运行时读到 `undefined` 就停在采集只读，不会拿到半截对象。
+   */
+  provide:(name:string,value:unknown)=>unknown
+}
+/**
+ * 生产装配（第 39 轮裁定 A）：创建 H-1 证明并作为 `psycheGroupInputProof` 暴露给群运行时。
+ *
+ * 设计取舍记在 `docs/audit/c2-2d-group-input-proof-wiring.md`：
+ * - 没有 H-1 能力时**不**空登记，`onUnavailable` 只能被调用一次，日志里因此只有一条明确原因；
+ * - 登记成功后返回的 disposer 负责「先停发证明，再注销服务与宿主注册」，卸载顺序不能反。
+ */
+export function installProductionGroupInputProof(options:InstallProductionProofOptions):ProductionGroupInputProof {
+  const proof=createProductionGroupInputProof(options)
+  if(proof.boundary===null)return proof
+  let unprovide:(()=>void)|null=null
+  try {
+    const registered=options.provide('psycheGroupInputProof',proof.boundary)
+    // cordis 的 provide 返回 Disposable：可能是函数，也可能是 { dispose() }，都兜住。
+    if(typeof registered==='function')unprovide=registered as ()=>void
+    else if(registered!==null&&typeof registered==='object'&&typeof (registered as {dispose?:unknown}).dispose==='function') {
+      unprovide=()=>(registered as {dispose:()=>void}).dispose()
+    }
+  } catch {
+    proof.dispose()
+    options.onUnavailable?.(PRODUCTION_PROOF_CODES.registerFailed)
+    return {boundary:null,dispose:noop}
+  }
+  if(unprovide===null) {
+    // 登记了却拿不到注销手段：继续留着会在卸载后仍被查到，按注册失败处理。
+    proof.dispose()
+    options.onUnavailable?.(PRODUCTION_PROOF_CODES.registerFailed)
+    return {boundary:null,dispose:noop}
+  }
+  const detach=unprovide
+  let disposed=false
+  return {
+    boundary:proof.boundary,
+    dispose:()=>{
+      if(disposed)return
+      disposed=true
+      proof.dispose()
+      try {detach()} catch {}
+    }
+  }
+}
 const noop=()=>{}
 /** Capability detection is structural and fail-closed. Never falls back to hooks or Adapter replacement. */
 export function detectCallBoundaryHost(llm:unknown):LlmCallBoundaryHost|null {

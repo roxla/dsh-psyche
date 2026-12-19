@@ -1,5 +1,5 @@
 /**
- * P8-2：只管理「灵伴自己启动的」子进程。
+ * P8-2：只管理「心灵自己启动的」子进程。
  *
  * 约束：
  * - 只有这里能 spawn；命令与参数由调用方内部构造，绝不接受用户自由输入。
@@ -80,11 +80,11 @@ export class ManagedProcess {
 
   /** 启动；已在运行时不重复启动。 */
   start(spec: ManagedProcessSpec): { ok: boolean; error?: string } {
+    if (this.#stopping) return { ok: false, error: 'already-stopping' }
     if (this.#child !== null) return { ok: false, error: 'already-running' }
     if (!spec.command || !spec.cwd) return { ok: false, error: 'invalid-spec' }
     this.#lastError = ''
     this.#exitCode = null
-    this.#stopping = false
     try {
       const child = spawn(spec.command, spec.args, {
         cwd: spec.cwd,
@@ -101,10 +101,13 @@ export class ManagedProcess {
       child.stdout?.on('data', (chunk: string) => this.#ingest('stdout', chunk))
       child.stderr?.on('data', (chunk: string) => this.#ingest('stderr', chunk))
       child.on('error', (error) => {
+        if (this.#child !== child) return
+        if (this.#pid === null) this.#child = null
         this.#lastError = error instanceof Error ? error.message : String(error)
         this.#append('system', `spawn error: ${this.#lastError}`)
       })
       child.on('exit', (code, signal) => {
+        if (this.#child !== child) return
         this.#exitCode = typeof code === 'number' ? code : null
         this.#append('system', `exit code=${String(code)} signal=${String(signal)}`)
         this.#child = null
@@ -124,6 +127,7 @@ export class ManagedProcess {
   async stop(): Promise<{ ok: boolean; error?: string }> {
     const child = this.#child
     const pid = this.#pid
+    if (this.#stopping) return { ok: false, error: 'already-stopping' }
     if (child === null || pid === null) return { ok: false, error: 'not-running' }
     this.#stopping = true
     this.#append('system', `stop pid=${pid}`)
@@ -144,23 +148,20 @@ export class ManagedProcess {
       } else {
         child.kill('SIGTERM')
       }
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          if (this.#child !== null) {
-            try {
-              child.kill('SIGKILL')
-            } catch {
-              /* 已被回收 */
-            }
-          }
-          resolve()
-        }, STOP_WAIT_MS)
-        child.once('exit', () => {
+      // Windows can deliver the child exit before taskkill finishes.
+      if (this.#child !== child) return { ok: true }
+      const exited = () => new Promise<boolean>((resolve) => {
+        const finish = () => {
           clearTimeout(timer)
-          resolve()
-        })
+          child.off('exit', finish)
+          resolve(this.#child !== child)
+        }
+        const timer = setTimeout(finish, STOP_WAIT_MS)
+        child.once('exit', finish)
       })
-      return { ok: true }
+      if (await exited() || this.#child !== child) return { ok: true }
+      child.kill('SIGKILL')
+      return await exited() ? { ok: true } : { ok: false, error: 'stop-timeout' }
     } catch (error) {
       this.#lastError = error instanceof Error ? error.message : String(error)
       return { ok: false, error: 'stop-failed' }
@@ -169,10 +170,12 @@ export class ManagedProcess {
     }
   }
 
-  async restart(spec: ManagedProcessSpec): Promise<{ ok: boolean; error?: string }> {
+  async restart(spec: ManagedProcessSpec, isCurrent = () => true): Promise<{ ok: boolean; error?: string }> {
+    if (!isCurrent()) return { ok: false, error: 'E_OWNER_RESULT_EXPIRED' }
     if (this.#child !== null) {
       const stopped = await this.stop()
       if (!stopped.ok) return stopped
+      if (!isCurrent()) return { ok: false, error: 'E_OWNER_RESULT_EXPIRED' }
     }
     return this.start(spec)
   }

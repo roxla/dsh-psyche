@@ -141,9 +141,13 @@ export function beginAccessEpochChange(input: BeginAccessEpochChangeInput): numb
   db.run('BEGIN IMMEDIATE')
   try {
     let written = 0
+    const pending = loadPendingEpochs(db, personaId)
+    const current = loadAccessEpochs(db, personaId)
     for (const [peerKey, target] of targets) {
-      if (peerKey === '') continue
-      if (!Number.isInteger(target) || target < 0) continue
+      if (!peerKey || !Number.isSafeInteger(target) || target < 0) throw new Error('QQ_EPOCH_INVALID')
+      if (target < (pending.get(peerKey) ?? 0) || target <= (current.get(peerKey) ?? -1)) {
+        throw new Error('QQ_EPOCH_STALE')
+      }
       db.run(
         `INSERT INTO access_epoch_pending (persona_id, peer_key, target_epoch, created_at)
          VALUES (?, ?, ?, ?)
@@ -177,19 +181,20 @@ export interface CommitAccessEpochChangeInput {
  */
 export function commitAccessEpochChange(input: CommitAccessEpochChangeInput): number {
   const { db, personaId, epochs, now } = input
-  const existing = loadAccessEpochs(db, personaId)
-  const changed: [string, number][] = []
-  for (const [peerKey, epoch] of epochs) {
-    if (peerKey === '') continue
-    if (!Number.isInteger(epoch) || epoch < 0) continue
-    const before = existing.get(peerKey)
-    if (before === epoch) continue
-    if (before !== undefined && before > epoch) continue
-    changed.push([peerKey, epoch])
-  }
+  let written = 0
   db.run('BEGIN IMMEDIATE')
   try {
-    for (const [peerKey, epoch] of changed) {
+    const existing = loadAccessEpochs(db, personaId)
+    const pending = loadPendingEpochs(db, personaId)
+    for (const [peerKey, epoch] of epochs) {
+      if (!peerKey || !Number.isSafeInteger(epoch) || epoch < 0) throw new Error('QQ_EPOCH_INVALID')
+      const target = pending.get(peerKey)
+      const before = existing.get(peerKey)
+      if ((target !== undefined && epoch !== target) || (before !== undefined && before > epoch)) {
+        throw new Error('QQ_EPOCH_STALE')
+      }
+      if (before === epoch) continue
+      written++
       db.run(
         `INSERT INTO access_epochs (persona_id, peer_key, epoch, updated_at)
          VALUES (?, ?, ?, ?)
@@ -200,13 +205,13 @@ export function commitAccessEpochChange(input: CommitAccessEpochChangeInput): nu
         [personaId, peerKey, epoch, now],
       )
     }
-    for (const peerKey of epochs.keys()) {
-      db.run('DELETE FROM access_epoch_pending WHERE persona_id = ? AND peer_key = ?', [personaId, peerKey])
+    for (const [peerKey, epoch] of epochs) {
+      db.run('DELETE FROM access_epoch_pending WHERE persona_id = ? AND peer_key = ? AND target_epoch = ?', [personaId, peerKey, epoch])
     }
     db.run('COMMIT')
   } catch (error) {
     db.run('ROLLBACK')
     throw error
   }
-  return changed.length
+  return written
 }

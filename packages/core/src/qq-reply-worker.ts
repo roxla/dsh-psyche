@@ -9,62 +9,11 @@
  * - 不调用 `transport.send` 之外的发送入口，不做跨平台降级。
  */
 import type { ChatSendResult, ChatTarget, ChatTransport } from './chat-transport.js'
-import type { QqReplyOutboxRow } from './qq-reply-outbox.js'
+import { QqReplyOutboxStore, type QqReplyOutboxRow } from './qq-reply-outbox.js'
+import { ActivityBudgetExceededError, readActivityBudgetLimits, runBudgetedActivity } from './activity-budget.js'
 
-/** Worker 只依赖 Store 的这四个能力，便于测试与替换。 */
-export interface QqReplyWorkerStore {
-  recoverInflight(now?: string): number
-  claim(input: {
-    readonly limit: number
-    readonly authorization: (row: QqReplyOutboxRow) => string | null
-    readonly transportCheck: (row: QqReplyOutboxRow) => boolean
-    readonly now?: string
-  }): QqReplyOutboxRow[]
-  applyResult(replyId: string, result: ChatSendResult, now?: string): QqReplyOutboxRow | undefined
-  expireDue?(now?: string): number
-  /**
-   * 第 53 轮 P1-A：真正调用 `transport.send` 之前的第二次复核。
-   *
-   * 返回稳定原因码表示不许发（提醒已被取消/已终态、队列行已被别的路径结算）。
-   * 实现方负责把该行就地收敛，Worker 拿到非 null 只停手，不再写回结果。
-   */
-  recheckForSend?(replyId: string, now?: string): string | null
-}
-
-export interface QqReplyWorkerLogger {
-  warn(message: string, meta?: Record<string, unknown>): void
-}
-
-/**
- * 第 189 轮：Outbox 也是普通私聊的发送路径，必须和直发共用同一套额度账本。
- *
- * 宿主（桥接）在构造 Worker 时提供 `acquire`：它在自己的事务里完成
- * `reserve → dispatch`，只有拿到派发许可才返回 token；Worker 随后才允许调用
- * `transport.send`。发送结束后 Worker 用 `settle` 把结果结算回账本。
- * 两个回调都是可选的：没有账本时（不配置额度）行为与旧版一致。
- */
-export type QqReplyQuotaAcquire =
-  | { readonly ok: true; readonly token: string }
-  | { readonly ok: false; readonly reason: string }
-
-export interface QqReplyWorkerOptions {
-  readonly store: QqReplyWorkerStore
-  readonly transport: ChatTransport
-  readonly targetOf: (row: QqReplyOutboxRow) => ChatTarget | null
-  readonly authorization?: (row: QqReplyOutboxRow) => string | null
-  readonly acquire?: (row: QqReplyOutboxRow) => QqReplyQuotaAcquire
-  readonly settle?: (token: string, result: ChatSendResult) => void
-  /**
-   * B 批：提醒行因为额度不足没拿到许可时，把它延后到某个时刻再试。
-   *
-   * 返回已写入的 `retry_at`；返回 null（或对普通对话行）时按原口径判死。
-   * 只有提醒能延后——普通回复超限即终止、额度恢复后不补发。
-   */
-  readonly deferUntil?: (row: QqReplyOutboxRow, reason: string) => string | null
-  readonly intervalMs?: number
-  readonly logger?: QqReplyWorkerLogger
-  readonly now?: () => string
-}
+import type { QqReplyWorkerStore, QqReplyWorkerLogger, QqReplyQuotaAcquire, QqReplyWorkerOptions } from 'dsh-psyche-contract'
+export type { QqReplyWorkerStore, QqReplyWorkerLogger, QqReplyQuotaAcquire, QqReplyWorkerOptions } from 'dsh-psyche-contract'
 
 const DEFAULT_INTERVAL_MS = 2_000
 
@@ -73,7 +22,9 @@ export class QqReplyWorker {
   readonly transport: ChatTransport
   #targetOf: (row: QqReplyOutboxRow) => ChatTarget | null
   #authorization: (row: QqReplyOutboxRow) => string | null
+  #routeMatches?: (row: QqReplyOutboxRow) => boolean
   #acquire: ((row: QqReplyOutboxRow) => QqReplyQuotaAcquire) | undefined
+  #sendPreferredReply: QqReplyWorkerOptions['sendPreferredReply']
   #settle: ((token: string, result: ChatSendResult) => void) | undefined
   #deferUntil: ((row: QqReplyOutboxRow, reason: string) => string | null) | undefined
   #intervalMs: number
@@ -89,7 +40,9 @@ export class QqReplyWorker {
     this.transport = options.transport
     this.#targetOf = options.targetOf
     this.#authorization = options.authorization ?? (() => null)
+    this.#routeMatches = options.routeMatches
     this.#acquire = options.acquire
+    this.#sendPreferredReply = options.sendPreferredReply
     this.#settle = options.settle
     this.#deferUntil = options.deferUntil
     this.#intervalMs = Math.max(250, options.intervalMs ?? DEFAULT_INTERVAL_MS)
@@ -141,6 +94,7 @@ export class QqReplyWorker {
       this.store.expireDue?.(this.#now())
       const rows = this.store.claim({
         limit: 1,
+        routeMatches: this.#routeMatches,
         authorization: (row) => {
           if (row.transportId !== this.transport.id) return 'transport-mismatch'
           if (row.platform !== this.transport.platform) return 'platform-mismatch'
@@ -168,46 +122,65 @@ export class QqReplyWorker {
       }
       // 第 189 轮：额度预占与派发许可必须发生在 `transport.send` 之前。
       // 没有许可就一条都不发——排队的回复也不能绕过普通私聊的额度契约。
-      let quotaToken: string | null = null
-      if (this.#acquire !== undefined) {
-        const acquired = this.#acquire(row)
-        if (!acquired.ok) {
-          this.#logger?.warn('[psyche][qq] Outbox 额度未放行，本条不再发送', {
-            replyId: row.replyId,
-            reason: acquired.reason,
-          })
-          // B 批：提醒因额度不足延后到窗口腾出名额的时刻，保留下次尝试；
-          // 普通对话回复没有延后通道，仍按原口径判死（额度恢复后不补发）。
-          const until = this.#deferUntil?.(row, acquired.reason) ?? null
-          if (until !== null) {
-            this.#logger?.warn('[psyche][qq] 提醒因额度不足延后', {
+      const quota: { token: string | null } = { token: null }
+      const routeMatches = this.#routeMatches
+      const dispatch = async (): Promise<ChatSendResult | null> => {
+        const current = () => routeMatches?.(row) !== false && this.#authorization(row) === null &&
+          (this.store.recheckForSend?.(row.replyId, this.#now()) ?? null) === null
+        if (row.preferVoice === true && !row.reminderId && this.#sendPreferredReply) {
+          if (!current()) return { outcome: 'permanent', errorCode: 'inactive-before-send' }
+          return this.#sendPreferredReply(row, current)
+        }
+        if (this.#acquire !== undefined) {
+          const acquired = this.#acquire(row)
+          if (!acquired.ok) {
+            const until = this.#deferUntil?.(row, acquired.reason) ?? null
+            this.#logger?.warn(until ? '[psyche][qq] 提醒因额度不足延后' : '[psyche][qq] Outbox 额度未放行，本条不再发送', {
               replyId: row.replyId,
               reason: acquired.reason,
-              retryAt: until,
+              ...(until ? { retryAt: until } : {}),
             })
-            return
+            if (until === null) this.store.applyResult(row.replyId, { outcome: 'permanent', errorCode: acquired.reason }, this.#now())
+            return null
           }
-          this.store.applyResult(row.replyId, { outcome: 'permanent', errorCode: acquired.reason }, this.#now())
+          quota.token = acquired.token
+        }
+        return routeMatches?.(row) === false
+          ? { outcome: 'retryable', errorCode: 'not-connected' }
+          : this.transport.send(target, {
+            text: row.payloadText,
+            replyToMessageId: row.quoteMessageId ?? null,
+            ...(row.preferVoice === true ? { preferVoice: true } : {}),
+          }, routeMatches === undefined ? undefined : {
+            isActive: current,
+          })
+      }
+      const reminder = row.reminderId && this.store instanceof QqReplyOutboxStore ? this.store : null
+      let result: ChatSendResult | null
+      try {
+        result = reminder ? await runBudgetedActivity(reminder.db, () => readActivityBudgetLimits(reminder.db),
+          'proactive-send', new AbortController().signal, dispatch, {
+            outcome: sent => ({
+              state: sent === null || sent.errorCode === 'not-connected' ||
+                (sent.outcome === 'retryable' && sent.errorCode === 'rate_limited') ? 'refunded'
+                : sent.outcome === 'accepted' ? 'consumed' : 'unknown',
+            }),
+          }) : await dispatch()
+      } catch (error) {
+        if (reminder && error instanceof ActivityBudgetExceededError) {
+          reminder.deferForActivityBudget(row.replyId, this.#now())
           return
         }
-        quotaToken = acquired.token
-      }
-      let result: ChatSendResult
-      try {
-        result = await this.transport.send(target, {
-          text: row.payloadText,
-          replyToMessageId: row.quoteMessageId ?? null,
-        })
-      } catch (error) {
         // 发送路径抛错无法判断是否已送达：按 unknown 处理，绝不自动重发。
         result = {
           outcome: 'unknown',
           errorCode: error instanceof Error ? error.name : 'send_threw',
         }
       }
-      if (quotaToken !== null && this.#settle !== undefined) {
+      if (result === null) return
+      if (quota.token !== null && this.#settle !== undefined) {
         try {
-          this.#settle(quotaToken, result)
+          this.#settle(quota.token, result)
         } catch (error) {
           this.#logger?.warn('[psyche][qq] Outbox 额度结算失败', {
             replyId: row.replyId,

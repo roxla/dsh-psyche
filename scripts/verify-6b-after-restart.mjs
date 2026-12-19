@@ -20,7 +20,7 @@ const ROOT = process.cwd()
 const DIST = join(ROOT, 'dist', 'index.js')
 const BASE = (process.argv[2] ?? 'http://127.0.0.1:64155').replace(/\/+$/, '')
 const BASE_URL = new URL(BASE)
-const CONTROL_TITLE = '灵伴 · QQ 控制中心'
+const CONTROL_TITLE = '心灵 · QQ 控制中心'
 
 /** node 的 PATH 里没有 pwsh，宿主进程名又带空格，这里找第一个可用的 shell */
 const SHELLS = [

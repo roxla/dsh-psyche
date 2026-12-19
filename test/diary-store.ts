@@ -1,4 +1,4 @@
-﻿// Diary v1 存储层（P2 Completion Batch 阶段 5，schema v18）。
+// Diary v1 存储层（P2 Completion Batch 阶段 5，schema v18）。
 //
 // 验收口径：
 // - 一条日记一个稳定身份：(persona, scope_key, local_date) 唯一；
@@ -12,6 +12,9 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openDatabase, migrate } from '../dist/lib/adapter.js'
+import { Core } from '../dist/lib/store.js'
+import { SCOPED_DIARY_ALGORITHM } from '../packages/core/dist/diary-visibility.js'
+import { attachDiaryEvidence } from './helpers/diary-evidence.ts'
 import {
   deleteDiary,
   diaryScopeKey,
@@ -55,14 +58,29 @@ migrate(db, log)
 
 console.log('\n[Diary Store] schema v18')
 
-eq('schema 版本是 48', Number((db.get('PRAGMA user_version') as { user_version?: number }).user_version ?? 0), 48)
+eq('schema 版本是 66', Number((db.get('PRAGMA user_version') as { user_version?: number }).user_version ?? 0), 66)
 const tables = db.all<{ name: string }>(
   `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'fts_index%' AND name NOT LIKE 'sqlite_%'`,
 )
-eq('表数 85（含 project handoff 七张、提醒与授权代次、裁决证据、额度账本两张）', tables.length, 85)
+eq('当前 101 张业务表齐全，包含网页预约', tables.length, 101)
 
 const now = '2026-11-09T12:00:00.000Z'
-const scope = { contactId: 'ct_diary_a' }
+const scope = { contactId: 'ct_diary_a', platform: 'desktop', surface: 'personal' } as const
+const core = new Core({ db, dataDir: dir, logger: log })
+db.run(`INSERT INTO events(event_id,persona_id,kind,type,at,text,subject_refs,created_at)
+  VALUES ('evt_a','main','interaction','conversation',?,'今天喝了乌龙茶','["ct_diary_a"]',?)`, [now, now])
+await attachDiaryEvidence(core, db, { eventId: 'evt_a', text: '今天喝了乌龙茶', at: now })
+for (const id of ['art_left', 'art_right']) {
+  db.run("INSERT INTO artifacts(artifact_id,persona_id,kind,created_at,updated_at) VALUES (?,'main','fact',?,?)", [id, now, now])
+  db.run(`INSERT INTO artifact_revisions(artifact_id,revision,statement,state,disclosure,subject_refs,confidence,basis_count,independent_evidence_count,created_at,updated_at)
+    VALUES (?,1,?,'active','public','["ct_diary_a"]','medium',1,1,?,?)`, [id, id, now, now])
+  await attachDiaryEvidence(core, db, { artifactId: id, text: id, at: now })
+}
+db.run(`INSERT INTO tension_versions
+  (tension_id,version,pair_key,left_artifact_id,left_revision,left_kind,left_state,left_statement,left_subjects,
+    right_artifact_id,right_revision,right_kind,right_state,right_statement,right_subjects,kind,origin,status,severity,basis,opened_at,opened_by,changed_at,changed_by,algorithm_version)
+  VALUES ('ten_a',1,'art_left#1|art_right#1','art_left',1,'fact','active','左','["ct_diary_a"]',
+    'art_right',1,'fact','active','右','["ct_diary_a"]','normative','clash','open','medium','{}',?,'core',?,'core','tension-v1')`, [now, now])
 
 const first = upsertDiary(db, {
   scope,
@@ -72,7 +90,7 @@ const first = upsertDiary(db, {
   timezone: 'Asia/Shanghai',
   body: '2026-11-09 · 你和 ct_diary_a\n\n【这一天】\n- 09:12 你说：「今天喝了乌龙茶」 [evt_a]',
   sourceRefs: [{ refType: 'event', refId: 'evt_a', refRevision: null }],
-  algorithmVersion: 'diary-v1',
+  algorithmVersion: SCOPED_DIARY_ALGORITHM,
   contentHash: 'hash-1',
   sourceDigest: 'digest-1',
   now,
@@ -80,7 +98,7 @@ const first = upsertDiary(db, {
 ok('首次写入 created=true', first.created === true && first.updated === false)
 eq('首次版本是 1', first.version, 1)
 
-const head = readDiary(db, first.diaryId)
+const head = readDiary(db, first.diaryId, null, scope)
 ok('读回 head 有正文', head?.version?.body.includes('乌龙茶') === true)
 eq('head_version 是 1', head?.diary.headVersion, 1)
 eq('来源引用被保存', head?.version?.sourceRefs[0]?.refId, 'evt_a')
@@ -93,13 +111,13 @@ const again = upsertDiary(db, {
   timezone: 'Asia/Shanghai',
   body: '正文变了但 hash 没变不该新增',
   sourceRefs: [{ refType: 'event', refId: 'evt_a', refRevision: null }],
-  algorithmVersion: 'diary-v1',
+  algorithmVersion: SCOPED_DIARY_ALGORITHM,
   contentHash: 'hash-1',
   sourceDigest: 'digest-1',
   now,
 })
 ok('同 hash 重跑不新增版本', again.updated === false && again.version === 1)
-eq('同 hash 重跑仍只有一条壳', listDiaries(db, { contactId: 'ct_diary_a' }).length, 1)
+eq('同 hash 重跑仍只有一条壳', listDiaries(db, { contactId: 'ct_diary_a', access: scope }).length, 1)
 
 const second = upsertDiary(db, {
   scope,
@@ -108,17 +126,18 @@ const second = upsertDiary(db, {
   periodEnd: Date.parse('2026-11-09T16:00:00.000Z'),
   timezone: 'Asia/Shanghai',
   body: '2026-11-09 · 你和 ct_diary_a\n\n【这一天】\n- 09:12 你说：「今天喝了乌龙茶」 [evt_a]\n\n【还没落定】\n- 一件事没对上 [ten_a]',
-  sourceRefs: [{ refType: 'event', refId: 'evt_a', refRevision: null }, { refType: 'tension', refId: 'ten_a', refRevision: null }],
+  sourceRefs: [{ refType: 'event', refId: 'evt_a', refRevision: null }, { refType: 'tension', refId: 'ten_a', refRevision: 1 }],
   tensionRefs: ['ten_a'],
-  algorithmVersion: 'diary-v1',
+  algorithmVersion: SCOPED_DIARY_ALGORITHM,
   contentHash: 'hash-2',
   sourceDigest: 'digest-2',
   now,
 })
 ok('内容变化追加版本 2', second.updated === true && second.version === 2)
-eq('head 指向版本 2', readDiary(db, first.diaryId)?.diary.headVersion, 2)
-eq('旧版本正文仍可读', readDiary(db, first.diaryId, 1)?.version?.contentHash, 'hash-1')
-eq('tension_refs 被保存', readDiary(db, first.diaryId)?.version?.tensionRefs, ['ten_a'])
+eq('head 指向版本 2', readDiary(db, first.diaryId, null, scope)?.diary.headVersion, 2)
+eq('仍具证据权限的旧版本正文可读', readDiary(db, first.diaryId, 1, scope)?.version?.contentHash, 'hash-1')
+eq('tension_refs 被保存', readDiary(db, first.diaryId, null, scope)?.version?.tensionRefs, ['ten_a'])
+eq('没有受众授权时不读取正版本', readDiary(db, first.diaryId), null)
 
 console.log('\n[Diary Store] Scope 与唯一键')
 
@@ -179,7 +198,7 @@ const mapRows = db.all<{ kind: string; ref_id: string }>(
 ok('fts_rowids 有对应映射', mapRows.some((row) => row.ref_id === first.diaryId))
 
 ok('删除日记返回 true', deleteDiary(db, first.diaryId) === true)
-ok('删除后读不回', readDiary(db, first.diaryId) === null)
+ok('删除后读不回', readDiary(db, first.diaryId, null, scope) === null)
 eq('删除后 FTS 行也没了', db.all(`SELECT rowid FROM fts_index WHERE kind = 'diary' AND ref_id = ?`, [first.diaryId]).length, 0)
 
 db.close()

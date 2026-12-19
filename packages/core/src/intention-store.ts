@@ -235,7 +235,8 @@ export function reconcileIntentions(
     const activeBySemantic = new Map(active.map((row) => [row.semanticKey, row]))
     let activeCount = active.length
 
-    for (const candidate of input.candidates) {
+    for (const inputCandidate of input.candidates) {
+      let candidate = inputCandidate
       const decision = decisionFor(input.decisions, candidate.intentionId)
       if (!decision) {
         result.skipped += 1
@@ -318,11 +319,11 @@ export function reconcileIntentions(
       const terminal = db.get<RawRow>(
         `SELECT * FROM intentions
           WHERE persona_id=? AND semantic_key=? AND status IN ('abandoned','expired')
-            AND terminal_at IS NOT NULL AND terminal_at >= ?
-          ORDER BY terminal_at DESC LIMIT 1`,
-        [personaId, semanticKey, nowMs - INTENTION_REVIVAL_WINDOW_MS],
+            AND terminal_at IS NOT NULL AND terminal_at >= ? AND evidence_digest=?
+          LIMIT 1`,
+        [personaId, semanticKey, nowMs - INTENTION_REVIVAL_WINDOW_MS, evidenceDigest],
       )
-      if (terminal && toRow(terminal).evidenceDigest === evidenceDigest) {
+      if (terminal) {
         result.skipped += 1
         continue
       }
@@ -330,6 +331,14 @@ export function reconcileIntentions(
       if (activeCount >= MAX_ACTIVE_INTENTIONS) {
         result.skipped += 1
         continue
+      }
+
+      // The attention ID is stable across cycles. Keep previous decisions and grants tied to their original row.
+      if (getIntention(db, candidate.intentionId)) {
+        const digest = createHash('sha256').update(JSON.stringify([
+          candidate.intentionId, semanticKey, evidenceDigest, nowMs,
+        ])).digest('hex').slice(0, 24)
+        candidate = { ...candidate, intentionId: 'int:' + digest }
       }
 
       if (decision.choice === 'abandon') {

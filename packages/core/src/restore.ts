@@ -18,6 +18,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { createHash } from 'node:crypto'
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -31,6 +32,8 @@ import { createArchive, prepareRestore, sha256Of, verifyArchive } from './archiv
 import type { ArchiveManifest, ArchiveProblem } from './archive.js'
 import type { Row, SqlParams } from './adapter.js'
 import { CODE, PsycheError } from './errors.js'
+import { readUserVersionFromFile, retireRestoredAuthorizations } from './restore-authorizations.js'
+import { privacyRecords, replayRestorePrivacy } from './restore-privacy.js'
 import { checkDatabaseFile } from './dbcheck.js'
 
 /** 判定 `empty` 时要逐张检查的「用户数据表」。schema 元数据与纯引擎表不在此列。 */
@@ -95,6 +98,14 @@ export interface TargetMemoryInspection {
   reasons: string[]
 }
 
+export interface RestorePrivacyImpact {
+  forgotten: number
+  withdrawn: number
+  erasures: number
+  stoppedTopics: number
+  fingerprint: string
+}
+
 /** 恢复日志（`RestoreJournal`）：跨进程、跨崩溃的唯一事实。 */
 export interface RestoreJournal {
   restoreId: string
@@ -110,6 +121,11 @@ export interface RestoreJournal {
   preRestoreArchive: string
   preRestoreSha256: string
   previousRootFingerprint: string
+  privacyImpact?: RestorePrivacyImpact
+  privacyAccepted?: string
+  privacyReplay?: { previous: string; staged: string }
+  /** Older pending journals only carry the privacy replay digest. */
+  stagedFiles?: { database: string; members: string }
   mode: 'adopt' | 'overwrite'
   requestedByPid: number
   requestedAt: string
@@ -135,6 +151,7 @@ export interface RestorePlanView {
   mode: 'adopt' | 'overwrite'
   /** Used 时等于 `packageId`；Adopt 时为 null（不用打确认词）。 */
   requiredConfirmation: string | null
+  privacyImpact?: RestorePrivacyImpact
   stagedDir: string
   targetState: TargetMemoryState
   willReplace: TargetMemoryInspection
@@ -177,11 +194,74 @@ export interface RestoreDb {
   pragma?: (statement: string) => unknown
 }
 
+/** Compare immutable identifiers only. Older packages can predate external-source tracking. */
+function protectionDigest(records: Set<string>): string {
+  return createHash('sha256').update(JSON.stringify([...records].sort())).digest('hex')
+}
+
+function stagedDigest(dir: string): string {
+  const file = join(dir, 'memory.sqlite3')
+  for (const suffix of ['-wal', '-journal']) {
+    if (existsSync(file + suffix) && statSync(file + suffix).size) throw new Error('E_RESTORE_UNSETTLED')
+  }
+  return sha256Of(file)
+}
+
+function memberDigest(files: { path: string; sha256: string }[]): string {
+  const entries = files.filter(file => file.path !== 'memory.sqlite3')
+    .map(file => JSON.stringify([file.path, file.sha256])).sort()
+  return createHash('sha256').update(JSON.stringify(entries)).digest('hex')
+}
+
+function verifyStagedFiles(dir: string, expected: RestoreJournal['stagedFiles']): void {
+  if (!expected) return
+  try {
+    if (!lstatSync(dir).isDirectory()) throw new Error()
+    const files = []
+    for (const path of readdirSync(dir, { recursive: true, encoding: 'utf8' })) {
+      const full = join(dir, path)
+      const stat = lstatSync(full)
+      if (stat.isDirectory()) continue
+      if (!stat.isFile() || stat.nlink !== 1) throw new Error()
+      if (path === 'memory.sqlite3') continue
+      files.push({ path: path.split(sep).join('/'), sha256: sha256Of(full) })
+    }
+    if (memberDigest(files) !== expected.members || stagedDigest(dir) !== expected.database) throw new Error()
+  } catch {
+    throw new PsycheError(CODE.validation, '恢复文件与已核对的备份不一致，请重新准备恢复')
+  }
+}
+
+function privacyImpact(journal: RestoreJournal, current: string, incoming: string): RestorePrivacyImpact | undefined {
+  const protectedRecords = privacyRecords(current)
+  if (!protectedRecords.size) return undefined
+  const restored = privacyRecords(incoming)
+  const missing = [...protectedRecords].filter(key => !restored.has(key)
+    && !(key.startsWith('erase:') && (restored.has(key.slice(0, -1) + '2') ||
+      (key.endsWith(':0') && restored.has(key.slice(0, -1) + '1'))))).sort()
+  if (!missing.length) return undefined
+  const fingerprint = createHash('sha256')
+    .update(JSON.stringify([journal.packageSha256, journal.requestedAt, journal.targetPath, missing])).digest('hex')
+  return {
+    forgotten: missing.filter(key => key.startsWith('forget:')).length,
+    withdrawn: missing.filter(key => key.startsWith('withdraw:')).length,
+    erasures: missing.filter(key => key.startsWith('erase:')).length,
+    stoppedTopics: missing.filter(key => key.startsWith('stop-topic:')).length,
+    fingerprint,
+  }
+}
+
 // ── 状态文件的读写 ────────────────────────────────────────────
 
-/** 状态文件路径：`<数据根父目录>/.psyche-restore-state.json`。 */
+function restorePathKey(file: string): string {
+  const absolute = resolve(file)
+  return process.platform === 'win32' ? absolute.toLowerCase() : absolute
+}
+
+/** Journal stays alongside the target root and is scoped to that root. */
 export function restoreJournalPath(dataDir: string): string {
-  return join(dirname(resolve(dataDir)), RESTORE_STATE_FILE)
+  const key = createHash('sha256').update(restorePathKey(dataDir)).digest('hex').slice(0, 20)
+  return join(dirname(resolve(dataDir)), `.psyche-restore-${key}.json`)
 }
 
 /** 预恢复包目录：`<数据根父目录>/psyche-prerestore`。 */
@@ -189,31 +269,70 @@ export function preRestoreDir(dataDir: string): string {
   return join(dirname(resolve(dataDir)), PRE_RESTORE_DIR)
 }
 
-/** 读状态文件；不存在或内容坏掉都返回 null（坏掉时不要猜，交给人在日志里看）。 */
-export function readRestoreJournal(dataDir: string): RestoreJournal | null {
-  const file = restoreJournalPath(dataDir)
-  if (!existsSync(file)) return null
+function parseRestoreJournal(file: string): RestoreJournal | null {
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as RestoreJournal
-    if (!parsed || typeof parsed.restoreId !== 'string' || typeof parsed.phase !== 'string') return null
+    if (!parsed || typeof parsed.restoreId !== 'string' || typeof parsed.targetPath !== 'string' ||
+        !['prepared', 'pending', 'old_moved', 'new_installed', 'validated', 'completed', 'recovery_required'].includes(parsed.phase)) return null
     return parsed
   } catch {
     return null
   }
 }
 
+function legacyRestorePath(dataDir: string): string {
+  return join(dirname(resolve(dataDir)), RESTORE_STATE_FILE)
+}
+
+function matchesRestoreTarget(dataDir: string, journal: RestoreJournal | null): journal is RestoreJournal {
+  return journal !== null && restorePathKey(journal.targetPath) === restorePathKey(dataDir)
+}
+
+export function restoreJournalPresent(dataDir: string): boolean {
+  if (existsSync(restoreJournalPath(dataDir))) return true
+  const legacy = legacyRestorePath(dataDir)
+  if (!existsSync(legacy)) return false
+  const journal = parseRestoreJournal(legacy)
+  return journal === null || matchesRestoreTarget(dataDir, journal)
+}
+
+/** Old sibling journals remain readable only by their own target data root. */
+export function readRestoreJournal(dataDir: string): RestoreJournal | null {
+  const scoped = restoreJournalPath(dataDir)
+  const journal = parseRestoreJournal(existsSync(scoped) ? scoped : legacyRestorePath(dataDir))
+  if (!matchesRestoreTarget(dataDir, journal)) return null
+  if (typeof journal.stagingPath !== 'string' || typeof journal.oldPath !== 'string') return null
+  const root = resolve(dataDir)
+  const id = /^restore-(\d{8}-\d{6})(?:-([a-f0-9-]{36}))?$/.exec(journal.restoreId)
+  if (!id || restorePathKey(journal.oldPath) !== restorePathKey(`${root}.old-${id[1]}`)) return null
+  const staged = journal.stagingPath
+  if (restorePathKey(dirname(staged)) !== restorePathKey(dirname(root)) ||
+      restorePathKey(staged) === restorePathKey(root)) return null
+  const stagingName = basename(staged)
+  if (id[2] ? stagingName !== `.psyche-restore-${id[2]}` : !/^\.psyche-restore-\d+$/.test(stagingName)) return null
+  return journal
+}
+
 /** 原子写状态文件：先写 `.tmp` 再改名，避免断电留下半截 JSON。 */
 export function writeRestoreJournal(dataDir: string, journal: RestoreJournal): void {
+  if (!matchesRestoreTarget(dataDir, journal)) throw new PsycheError(CODE.restoreRecovery, '恢复记录的目标目录不匹配')
   const file = restoreJournalPath(dataDir)
   mkdirSync(dirname(file), { recursive: true })
   const temp = `${file}.tmp`
   writeFileSync(temp, JSON.stringify(journal, null, 2), 'utf8')
   renameSync(temp, file)
+  clearLegacyRestoreJournal(dataDir)
 }
 
 /** 清掉状态文件（只在恢复完成或明确取消后调用）。 */
 export function clearRestoreJournal(dataDir: string): void {
   rmSync(restoreJournalPath(dataDir), { force: true })
+  clearLegacyRestoreJournal(dataDir)
+}
+
+function clearLegacyRestoreJournal(dataDir: string): void {
+  const legacy = legacyRestorePath(dataDir)
+  if (matchesRestoreTarget(dataDir, parseRestoreJournal(legacy))) rmSync(legacy, { force: true })
 }
 
 // ── 目录指纹 ─────────────────────────────────────────────────
@@ -439,17 +558,6 @@ function readUserVersionWith(db: RestoreDb): number | null {
   }
 }
 
-/** 离线读 `user_version`（CLI / 启动门禁用）。 */
-function readUserVersionFromFile(dbFile: string): number | null {
-  const db = new DatabaseSync(dbFile, { readOnly: true })
-  try {
-    const row = db.prepare('PRAGMA user_version').get() as Record<string, unknown> | undefined
-    return row ? Number(Object.values(row)[0]) : null
-  } finally {
-    db.close()
-  }
-}
-
 /** 离线数一张表的行数。 */
 function countFromFile(dbFile: string, table: string): number {
   const db = new DatabaseSync(dbFile, { readOnly: true })
@@ -519,6 +627,7 @@ export function prepareRestorePackage(options: {
   const dataDir = resolve(options.dataDir)
   const now = options.now ?? new Date()
   const existing = readRestoreJournal(dataDir)
+  if (!existing && restoreJournalPresent(dataDir)) throw new PsycheError(CODE.restoreRecovery, '恢复记录无法核验，已保留现场')
   if (existing && existing.phase !== 'completed') {
     throw new PsycheError(
       CODE.restoreBusy,
@@ -553,7 +662,7 @@ export function prepareRestorePackage(options: {
   }
 
   const stamp = now.toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
-  const restoreId = `restore-${stamp}`
+  const restoreId = `restore-${stamp}-${basename(plan.stagedDir).slice('.psyche-restore-'.length)}`
   const journal: RestoreJournal = {
     restoreId,
     packageId: verified.packageId,
@@ -561,6 +670,10 @@ export function prepareRestorePackage(options: {
     packageSchemaVersion: verified.manifest.schemaVersion,
     targetPath: dataDir,
     stagingPath: plan.stagedDir,
+    stagedFiles: {
+      database: verified.manifest.files.find(file => file.path === 'memory.sqlite3')!.sha256,
+      members: memberDigest(verified.manifest.files),
+    },
     oldPath: `${dataDir}.old-${stamp}`,
     failedPath: null,
     preRestoreArchive: '',
@@ -571,11 +684,14 @@ export function prepareRestorePackage(options: {
     requestedAt: now.toISOString(),
     phase: 'prepared',
   }
+  verifyStagedFiles(plan.stagedDir, journal.stagedFiles)
+  journal.privacyImpact = privacyImpact(journal, dataDir, plan.stagedDir)
   writeRestoreJournal(dataDir, journal)
 
   return {
     ok: true,
     restoreId,
+    privacyImpact: journal.privacyImpact,
     packageId: verified.packageId,
     packageSha256: verified.sha256,
     mode: journal.mode,
@@ -586,6 +702,7 @@ export function prepareRestorePackage(options: {
     phase: journal.phase,
     problems: [],
     notes: [
+      '恢复后按备份时的状态运行。请核对备份日期，之后遗忘、撤回或擦除的资料可能重新出现。',
       journal.mode === 'overwrite'
         ? '当前数据非空：导入会整体替换，且不能与现有记忆合并。'
         : '当前是空人格：可以直接导入，不需要确认词。',
@@ -619,6 +736,7 @@ export function confirmRestore(options: {
   dataDir: string
   restoreId?: string
   confirmation?: string
+  privacyConfirmation?: string
   db?: RestoreDb
   version: string
   schemaVersion: number
@@ -651,12 +769,24 @@ export function confirmRestore(options: {
       `确认词不对：当前数据非空，导入会整体覆盖。请输入完整包 ID ${journal.packageId}`,
     )
   }
+  if (journal.mode === 'adopt' && inspectTargetMemory({ dataDir, db: options.db }).state !== 'empty') {
+    throw new PsycheError(CODE.state, '准备导入后目标已产生数据，请取消本次恢复并重新准备')
+  }
 
   const freeze = options.freeze
   const unfreeze = options.unfreeze
   let produced: string | null = null
   freeze?.('正在等待重启应用恢复，这期间不接受新的记忆写入')
   try {
+    verifyStagedFiles(journal.stagingPath, journal.stagedFiles)
+    const impact = privacyImpact(journal, dataDir, journal.stagingPath)
+    if (impact?.fingerprint !== journal.privacyImpact?.fingerprint) {
+      throw new PsycheError(CODE.state, '准备后隐私或关注记录已变化，请取消并重新准备恢复')
+    }
+    if (impact && options.privacyConfirmation !== impact.fingerprint) {
+      throw new PsycheError(CODE.validation, '备份缺少当前的隐私或停止关注记录，请先确认恢复影响')
+    }
+    journal.privacyAccepted = impact?.fingerprint
     // 预恢复包：就是「替换前最后状态」的证据，必须落在数据根之外。
     // 空人格（adopt）没有需要保护的内容，跳过——否则还得为一个空库先建库，反而多一步风险。
     if (journal.mode === 'overwrite') {
@@ -695,6 +825,27 @@ export function confirmRestore(options: {
       journal.preRestoreArchive = archive.file
       journal.preRestoreSha256 = sha256Of(archive.file)
     }
+    const records = privacyRecords(dataDir)
+    const replay = [...records].some(key => !key.startsWith('stop-topic:'))
+    if (replay || journal.stagedFiles) {
+      try {
+        // Creating the pre-restore archive may take time. Recheck before modifying the snapshot.
+        if (journal.stagedFiles && stagedDigest(journal.stagingPath) !== journal.stagedFiles.database) {
+          throw new Error('staged-database-changed')
+        }
+        if (replay) replayRestorePrivacy(dataDir, journal.stagingPath, records)
+        retireRestoredAuthorizations(journal.stagingPath, journal.packageSchemaVersion, now)
+        const remaining = privacyImpact(journal, dataDir, journal.stagingPath)
+        if (remaining?.withdrawn || remaining?.erasures || remaining?.forgotten ||
+            protectionDigest(records) !== protectionDigest(privacyRecords(dataDir))) throw new Error('privacy-impact-changed')
+        // A restart after installation must verify the same bytes even after authorization retirement.
+        const staged = stagedDigest(journal.stagingPath)
+        if (replay) journal.privacyReplay = { previous: protectionDigest(records), staged }
+        if (journal.stagedFiles) journal.stagedFiles.database = staged
+      } catch {
+        throw new PsycheError(CODE.validation, '暂存库无法核验隐私记录、授权或待发送状态。请取消并重新准备兼容的备份。')
+      }
+    }
     // 指纹在**确认完成后**重算：VACUUM INTO 期间库文件自身也会被写过，
     // 用 prepare 时刻的指纹会立刻对不上。这份指纹代表「关机前的最后状态」，
     // 下次启动替换前再比一次，能发现「确认之后又被别的程序改过」。
@@ -729,15 +880,25 @@ export function confirmRestore(options: {
 }
 
 /** 取消一次还没应用的恢复：删暂存目录、清状态文件、解冻。 */
-export function cancelRestore(options: { dataDir: string; unfreeze?: () => void }): { ok: boolean; note: string } {
+export function cancelRestore(options: { dataDir: string; restoreId?: string; unfreeze?: () => void }): { ok: boolean; note: string } {
   const dataDir = resolve(options.dataDir)
   const journal = readRestoreJournal(dataDir)
-  if (!journal) return { ok: true, note: '没有待恢复的任务' }
+  if (!journal) {
+    if (restoreJournalPresent(dataDir)) throw new PsycheError(CODE.restoreRecovery, '恢复记录无法核验，已保留现场')
+    return { ok: true, note: '没有待恢复的任务' }
+  }
+  if (options.restoreId !== undefined && options.restoreId !== journal.restoreId) {
+    throw new PsycheError(CODE.validation, '恢复任务已更改，请刷新后再操作')
+  }
   if (journal.phase !== 'prepared' && journal.phase !== 'pending') {
     return {
       ok: false,
       note: `恢复已经到 ${journal.phase}，不能再取消；请按状态文件里的路径人工处理`,
     }
+  }
+  // A crash can leave the journal at pending even after the old root was moved.
+  if (existsSync(journal.oldPath) || (journal.phase === 'pending' && !existsSync(journal.stagingPath))) {
+    throw new PsycheError(CODE.restoreRecovery, '恢复目录已切换或暂存目录缺失，请先续接恢复')
   }
   rmSync(journal.stagingPath, { recursive: true, force: true })
   clearRestoreJournal(dataDir)
@@ -750,6 +911,7 @@ export function cancelRestore(options: { dataDir: string; unfreeze?: () => void 
 /** 现场判定：三个目录谁在，决定从哪个 phase 续做（§34.8 表）。 */
 export type RestoreScene =
   | 'pending-both'
+  | 'pending-adopt'
   | 'old-moved'
   | 'new-installed'
   | 'installed-only'
@@ -762,6 +924,8 @@ export function detectRestoreScene(journal: RestoreJournal): RestoreScene {
   const staging = existsSync(journal.stagingPath)
   const old = existsSync(journal.oldPath)
   if (target && staging && !old) return 'pending-both'
+  if (!target && staging && !old && journal.mode === 'adopt' &&
+      (journal.phase === 'pending' || journal.phase === 'old_moved')) return 'pending-adopt'
   if (!target && old && staging) return 'old-moved'
   if (target && old && !staging) return 'new-installed'
   if (target && !old && !staging) return 'installed-only'
@@ -806,7 +970,9 @@ export function applyPendingRestore(options: { dataDir: string; now?: Date }): R
     files: 0,
     note: '没有待恢复的任务',
   }
-  if (!journal) return idle
+  if (!journal) return restoreJournalPresent(dataDir)
+    ? { ...idle, ok: false, reason: 'recovery-required', note: '恢复记录无法核验，已保留现场' }
+    : idle
   if (journal.phase === 'prepared') {
     return {
       ...idle,
@@ -888,8 +1054,31 @@ export function applyPendingRestore(options: { dataDir: string; now?: Date }): R
     writeRestoreJournal(dataDir, journal)
   }
 
+  // Check before attempting any rename. A read failure here must never move an intact target.
+  if (scene !== 'orphan-old') {
+    const previous = scene === 'pending-both' ? dataDir : journal.oldPath
+    const incoming = scene === 'new-installed' || scene === 'installed-only' ? dataDir : journal.stagingPath
+    try {
+      const impact = privacyImpact(journal, previous, incoming)
+      if (journal.privacyReplay) {
+        if (protectionDigest(privacyRecords(previous)) !== journal.privacyReplay.previous ||
+            stagedDigest(incoming) !== journal.privacyReplay.staged ||
+            impact?.withdrawn || impact?.erasures || impact?.forgotten) throw new Error('privacy-replay-changed')
+      } else if (impact?.erasures || impact?.withdrawn || impact?.forgotten || impact?.fingerprint !== journal.privacyAccepted) {
+        throw new Error('privacy-impact-changed')
+      }
+    } catch {
+      if (scene === 'new-installed' || scene === 'old-moved') rollbackOld()
+      else {
+        journal.phase = 'recovery_required'
+        writeRestoreJournal(dataDir, journal)
+      }
+      throw new PsycheError(CODE.restoreRecovery, '无法确认恢复涉及的隐私或关注记录，请重新核对备份')
+    }
+  }
+
   try {
-    if (scene === 'pending-both' || scene === 'old-moved') {
+    if (scene === 'pending-both' || scene === 'pending-adopt' || scene === 'old-moved') {
       if (scene === 'pending-both') moveOld()
       installNew()
     } else if (scene === 'new-installed' || scene === 'installed-only') {
@@ -913,6 +1102,12 @@ export function applyPendingRestore(options: { dataDir: string; now?: Date }): R
       }
     }
 
+    try {
+      verifyStagedFiles(dataDir, journal.stagedFiles)
+    } catch {
+      rollbackOld()
+      throw new PsycheError(CODE.restoreRecovery, '安装的恢复文件与确认内容不一致，已中止恢复并保留现场')
+    }
     const verified = verifyInstalled(dataDir, journal.packageSchemaVersion)
     if (!verified.ok) {
       rollbackOld()
@@ -921,6 +1116,7 @@ export function applyPendingRestore(options: { dataDir: string; now?: Date }): R
         `新数据目录校验没通过（${verified.problems.join('；')}）：已尝试把旧目录换回来，请核对 ${journal.targetPath} 与 ${journal.oldPath}`,
       )
     }
+    retireRestoredAuthorizations(dataDir, journal.packageSchemaVersion, now)
     journal.phase = 'validated'
     writeRestoreJournal(dataDir, journal)
     journal.phase = 'completed'
@@ -955,6 +1151,10 @@ export function recoverInterruptedRestore(options: { dataDir: string; now?: Date
 export function restoreStatus(options: { dataDir: string; db?: RestoreDb }): RestoreStatus {
   const dataDir = resolve(options.dataDir)
   const journal = readRestoreJournal(dataDir)
+  if (!journal && restoreJournalPresent(dataDir)) {
+    return { ok: false, pending: false, journal: null, target: null,
+      note: '恢复记录损坏或目录不匹配。请保留数据目录和恢复记录，核对后再继续。' }
+  }
   let target: TargetMemoryInspection | null = null
   try {
     target = inspectTargetMemory({ dataDir, db: options.db })

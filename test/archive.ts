@@ -6,6 +6,9 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { createHash } from 'node:crypto'
+import assert from 'node:assert/strict'
+import { readdirSync } from 'node:fs'
+import { createOwnerArchive } from '../dist/lib/owner-archive.js'
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { gzipSync } from 'node:zlib'
 import { tmpdir } from 'node:os'
@@ -15,6 +18,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { openDatabase } from '../dist/lib/adapter.js'
 import { Core } from '../dist/lib/store.js'
 import { SCHEMA_VERSION } from '../dist/lib/schema.js'
+import { createEcosystemSettingsStore } from '../dist/lib/ecosystem-settings-store.js'
 import {
   buildTar,
   createArchive,
@@ -62,8 +66,12 @@ async function main(): Promise<void> {
     origin: 'user',
   })
   // 人格原文 / 偏好 也写进去：真实数据目录里就是这些文件
-  writeFileSync(join(dir, 'identity.md'), '# 灵伴\n\n她是深海里的鲸。\n', 'utf8')
+  writeFileSync(join(dir, 'identity.md'), '# 心灵\n\n她是深海里的鲸。\n', 'utf8')
   writeFileSync(join(dir, 'panel-prefs.json'), JSON.stringify({ sea: true, promptSection: null }), 'utf8')
+  const field = { key: 'roaming', label: '漫游', type: 'boolean', persistent: true } as const
+  createEcosystemSettingsStore(() => dir).write('pet', field, true)
+  writeFileSync(join(dir, 'ecosystem-settings', 'private.txt'), 'excluded')
+  writeFileSync(join(dir, 'ecosystem-settings', 'a'.repeat(64) + '.json'), '{"version":1,"value":{"private":true}}')
   mkdirSync(join(dir, 'assets'), { recursive: true })
   writeFileSync(join(dir, 'assets', 'abc123'), Buffer.from([1, 2, 3, 4]))
   // 这两个不该进包
@@ -71,6 +79,26 @@ async function main(): Promise<void> {
   writeFileSync(join(dir, 'backups', 'memory-20200101-000000.sqlite3'), 'old')
   mkdirSync(join(dir, 'memory-view'), { recursive: true })
   writeFileSync(join(dir, 'memory-view', 'fold-preview.json'), '{}')
+
+  const management = await makeDataDir('owner')
+  const cancel = new AbortController()
+  const options = { db: management.db, dataDir: management.dir, version: 'test', algorithmVersion: 'grow-1',
+    signal: cancel.signal, isCurrent: () => true }
+  const pending = createOwnerArchive(options)
+  await assert.rejects(createOwnerArchive(options), /E_ARCHIVE_BUSY/)
+  setImmediate(() => cancel.abort())
+  await assert.rejects(pending, /E_OWNER_RESULT_EXPIRED/)
+  const active = { ...options, signal: new AbortController().signal }
+  let checks = 0
+  await assert.rejects(createOwnerArchive({ ...active, isCurrent: () => ++checks < 2 }), /E_OWNER_RESULT_EXPIRED/)
+  const changing = createOwnerArchive(active)
+  const changingCore = new Core({ db: management.db, config: {}, dataDir: management.dir })
+  await changingCore.remember({ kind: 'fact', statement: '归档期间的修订' })
+  await assert.rejects(changing, /E_ARCHIVE_PRIVACY_CHANGED/)
+  check('注销、并发和修订变化都不发布包或遗留暂存文件', readdirSync(join(management.dir, 'exports')).length === 0)
+  const exported = await createOwnerArchive(active)
+  check('已授权归档可校验且含快照计数', verifyArchive(exported.file).ok && exported.manifest.counts.artifacts === 1)
+  management.db.close()
 
   const archive = createArchive({
     db,
@@ -92,6 +120,8 @@ async function main(): Promise<void> {
   check('带库快照', paths.includes('memory.sqlite3'), paths)
   check('带人格原文', paths.includes('identity.md'))
   check('带面板偏好', paths.includes('panel-prefs.json'))
+  const profileSettings = archive.manifest.files.filter(file => file.path.startsWith('ecosystem-settings/'))
+  check('能力插件偏好只包含合法记录', profileSettings.length === 1 && profileSettings[0]?.role === 'prefs')
   check('带素材', paths.includes('assets/abc123'))
   check('不带 backups/', !paths.some((path) => path.startsWith('backups/')))
   check('不带 memory-view/', !paths.some((path) => path.startsWith('memory-view/')))
@@ -140,6 +170,21 @@ async function main(): Promise<void> {
   const outDir = join(sandbox, 'extracted')
   const extracted = extractArchive(archive.file, outDir)
   check('解出的文件数与清单一致', extracted.files === realManifest.files.length, extracted.files)
+  check('解包后原生插件偏好可由实际读取入口读回',
+    createEcosystemSettingsStore(() => outDir).read('pet', [field]).roaming === true)
+  const invalidValue = Buffer.from('{"version":1,"value":{"invalid":true}}')
+  const invalidPath = profileSettings[0]!.path
+  const invalidFiles = realManifest.files.map(file => file.path === invalidPath
+    ? { ...file, bytes: invalidValue.length, sha256: createHash('sha256').update(invalidValue).digest('hex') } : file)
+  const invalidManifest = { ...realManifest, files: invalidFiles, totalBytes: invalidFiles.reduce((sum, file) => sum + file.bytes, 0) }
+  const invalidArchive = join(sandbox, 'invalid-settings.tar.gz')
+  writeFileSync(invalidArchive, gzipSync(buildTar([
+    { name: 'manifest.json', data: Buffer.from(JSON.stringify(invalidManifest)) },
+    ...invalidFiles.map(file => ({ name: file.path,
+      data: file.path === invalidPath ? invalidValue : readFileSync(join(outDir, file.path)) })),
+  ])))
+  check('能力插件偏好校验拒绝合法哈希下的非法值',
+    verifyArchive(invalidArchive).problems.some(problem => problem.path === invalidPath && problem.reason.includes('设置格式')))
   check('解出的库能打开', (() => {
     try {
       const probe = new DatabaseSync(join(outDir, 'memory.sqlite3'), { readOnly: true })
@@ -166,6 +211,7 @@ async function main(): Promise<void> {
   const applied = applyRestore({ dataDir: targetDir, stagedDir: plan.stagedDir })
   check('恢复后旧目录被保留', applied.keptDir !== null && existsSync(applied.keptDir), applied.keptDir)
   check('恢复后人格原文是包里的那份', readFileSync(join(targetDir, 'identity.md'), 'utf8').includes('深海'))
+  check('恢复完成后偏好仍可读回', createEcosystemSettingsStore(() => targetDir).read('pet', [field]).roaming === true)
   check('恢复后库里有原来的来源', (() => {
     const probe = new DatabaseSync(join(targetDir, 'memory.sqlite3'), { readOnly: true })
     const row = probe.prepare('SELECT COUNT(*) AS n FROM sources').get() as Record<string, unknown>

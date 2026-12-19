@@ -1,4 +1,4 @@
-// 灵伴记忆库结构：三十一张表 + FTS5 辅助索引（设计 §11.2 / §11.7）。
+// 心灵记忆库结构：三十一张表 + FTS5 辅助索引（设计 §11.2 / §11.7）。
 // 迁移只按 PRAGMA user_version 判定，两种驱动共用同一套 migration（§11.6）。
 // 每张表/每个索引的注释标了它对应设计文档里的哪一段，方便对照复核。
 //
@@ -17,7 +17,7 @@
 // 测试与诊断脚本读 EXPECTED_TABLE_COUNT 做表数量自检。
 
 /** 当前插件支持的最高 schema 版本；与最后一条 MIGRATIONS 的 version 必须同步。 */
-export const SCHEMA_VERSION = 48
+export const SCHEMA_VERSION = 66
 
 /**
  * v1 建库脚本：33 张表里属于 P1 的 31 张 + 索引 + 只追加触发器 + FTS5 空壳。
@@ -704,6 +704,8 @@ export interface Migration {
   name: string
   sql: string
   seed?(db: MigrationSqlStore, now: string): void
+  /** Data migrations run through the protected adapter migration path. */
+  rebuild?: 'group-account-receipts' | 'fts-nfkc'
 }
 
 /**
@@ -2138,7 +2140,7 @@ CREATE UNIQUE INDEX ux_digest_jobs_request
 
 // G5 提醒登记：用户说「十分钟后提醒我喝水」这种**用户明确要办的事**。
 //
-// 为什么不复用 intentions：那张表是「灵伴自己的意愿」，语义与这里相反。
+// 为什么不复用 intentions：那张表是「心灵自己的意愿」，语义与这里相反。
 // 它有 type / reason_code / reevaluate_at 与**必填的 expires_at**，没有 kind
 // 与 due_at；状态限于 internal / deferred / abandoned / expired；attention_id
 // 与 score 也必填；semantic_key 的唯一约束只覆盖前两种状态。
@@ -2373,6 +2375,60 @@ const V48_QQ_QUOTA_CLAIM_TOKEN = `
 ALTER TABLE qq_quota_reservations ADD COLUMN claim_token TEXT;
 ALTER TABLE qq_quota_reservations ADD COLUMN purpose TEXT;
 `;
+
+const V49_SLANG = `
+-- QQ-UI-5（第 219/220 轮裁定，Schema v49）：黑话词库。
+--
+-- 归属是「登录账号 + 聊天对象键」，不是群 id、也不是 Agent 会话 id：
+-- 同一台机器切账号后，两个账号的同名词条互不可见；对象键沿用 private:<号> / group:<号>，
+-- 和额度、投递键同一套身份规则，避免「会话 id 变了词条就丢」。
+--
+-- 确认状态与启用状态分开：
+--   status  candidate -> confirmed -> archived（人工确认/拒绝/归档，保留原确认结论）
+--   enabled 1/0       确认后仍可停用再启用，不撤销确认
+-- 注入条件四项同时成立：可信登录账号、当前对象、status='confirmed'、enabled=1。
+--
+-- 证据只存引用：slang_evidence 只有 entry_id + source_id + event_id，不复制消息正文；
+-- example 只允许人工编写，禁止把聊天原文抄进词库（P4-E E-0 冻结口径）。
+CREATE TABLE IF NOT EXISTS slang_entries (
+  entry_id        TEXT NOT NULL PRIMARY KEY,
+  account_id      TEXT NOT NULL CHECK(length(trim(account_id)) > 0),
+  object_key      TEXT NOT NULL CHECK(length(trim(object_key)) > 0),
+  term            TEXT NOT NULL CHECK(length(trim(term)) > 0),
+  normalized_term TEXT NOT NULL CHECK(length(trim(normalized_term)) > 0),
+  aliases         TEXT NOT NULL DEFAULT '[]',
+  meaning         TEXT,
+  usage           TEXT,
+  example         TEXT,
+  risk            TEXT,
+  source          TEXT NOT NULL CHECK(source IN ('manual','ai_extract','ai_research')),
+  status          TEXT NOT NULL CHECK(status IN ('candidate','confirmed','rejected','archived')),
+  enabled         INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+  count           INTEGER NOT NULL DEFAULT 1 CHECK(count >= 1),
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL,
+  last_seen_at    TEXT NOT NULL,
+  confirmed_at    TEXT,
+  confirmed_by    TEXT,
+  archived_at     TEXT,
+  UNIQUE (account_id, object_key, normalized_term)
+);
+
+CREATE INDEX IF NOT EXISTS ix_slang_object_status
+  ON slang_entries(account_id, object_key, status, enabled);
+CREATE INDEX IF NOT EXISTS ix_slang_last_seen
+  ON slang_entries(account_id, object_key, last_seen_at);
+
+CREATE TABLE IF NOT EXISTS slang_evidence (
+  entry_id   TEXT NOT NULL REFERENCES slang_entries(entry_id) ON DELETE CASCADE,
+  source_id  TEXT NOT NULL,
+  event_id   TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (entry_id, source_id)
+);
+
+CREATE INDEX IF NOT EXISTS ix_slang_evidence_event ON slang_evidence(event_id);
+`
 
 const V47_QQ_QUOTA = `
 -- QQ-UI-4（第 186 轮裁定，Schema v47）：对象级发言上限的预占明细表。
@@ -2687,6 +2743,286 @@ export const MIGRATIONS: readonly Migration[] = Object.freeze([
   { version: 46, name: 'bindings-handoff-seq', sql: V46_HANDOFF_SEQ },
   { version: 47, name: 'qq-quota', sql: V47_QQ_QUOTA },
   { version: 48, name: 'qq-quota-claim-token', sql: V48_QQ_QUOTA_CLAIM_TOKEN },
+  { version: 49, name: 'qq-slang', sql: V49_SLANG },
+  { version: 50, name: 'qq-group-account-receipts', sql: '', rebuild: 'group-account-receipts' },
+  { version: 51, name: 'manual-web-activity', sql: `
+    CREATE TABLE activity_runs (
+      activity_id       TEXT PRIMARY KEY,
+      persona_id        TEXT NOT NULL REFERENCES persona_config(persona_id),
+      intention_id      TEXT NOT NULL REFERENCES intentions(intention_id),
+      intention_revision INTEGER NOT NULL CHECK(intention_revision >= 1),
+      action            TEXT NOT NULL CHECK(action IN ('read-public-page')),
+      provider          TEXT NOT NULL,
+      request_key       TEXT NOT NULL,
+      goal_hash         TEXT NOT NULL,
+      status            TEXT NOT NULL CHECK(status IN ('dispatched', 'succeeded', 'unknown')),
+      started_at        INTEGER NOT NULL,
+      deadline          INTEGER NOT NULL CHECK(deadline > started_at),
+      finished_at       INTEGER CHECK(finished_at >= started_at),
+      source_id         TEXT REFERENCES sources(source_id),
+      event_id          TEXT REFERENCES events(event_id),
+      CHECK((status = 'dispatched' AND finished_at IS NULL) OR (status <> 'dispatched' AND finished_at IS NOT NULL)),
+      CHECK((status = 'succeeded' AND source_id IS NOT NULL AND event_id IS NOT NULL) OR
+        (status <> 'succeeded' AND source_id IS NULL AND event_id IS NULL)),
+      UNIQUE (persona_id, action, request_key)
+    );
+    CREATE INDEX activity_runs_by_start ON activity_runs(persona_id, started_at DESC);
+    CREATE UNIQUE INDEX activity_runs_one_dispatch ON activity_runs(persona_id) WHERE status = 'dispatched';
+  ` },
+  { version: 52, name: 'self-usage-ledger', sql: `
+    CREATE TABLE self_usage_calls (
+      call_id      TEXT PRIMARY KEY,
+      started_at   INTEGER NOT NULL,
+      model        TEXT NOT NULL,
+      purpose      TEXT NOT NULL,
+      cache_miss   INTEGER CHECK(cache_miss >= 0),
+      cache_hit    INTEGER CHECK(cache_hit >= 0),
+      cache_write  INTEGER CHECK(cache_write >= 0),
+      output       INTEGER CHECK(output >= 0),
+      reasoning    INTEGER CHECK(reasoning >= 0),
+      CHECK((cache_miss IS NULL AND cache_hit IS NULL AND cache_write IS NULL AND output IS NULL AND reasoning IS NULL)
+         OR (cache_miss IS NOT NULL AND cache_hit IS NOT NULL AND cache_write IS NOT NULL AND output IS NOT NULL AND reasoning IS NOT NULL))
+    );
+    CREATE INDEX self_usage_calls_by_time ON self_usage_calls(started_at DESC, call_id DESC);
+  ` },
+  { version: 53, name: 'attributed-model-usage', sql: `
+    ALTER TABLE self_usage_calls ADD COLUMN category TEXT NOT NULL DEFAULT 'internal'
+      CHECK(category IN ('internal','desktop','qq-private','qq-group','pet'));
+    ALTER TABLE self_usage_calls ADD COLUMN provider TEXT;
+    ALTER TABLE self_usage_calls ADD COLUMN session_key TEXT;
+    ALTER TABLE self_usage_calls ADD COLUMN account_key TEXT;
+    ALTER TABLE self_usage_calls ADD COLUMN price_snapshot TEXT CHECK(price_snapshot IS NULL OR json_valid(price_snapshot));
+    CREATE INDEX self_usage_category_time ON self_usage_calls(category, started_at DESC);
+  ` },
+  { version: 54, name: 'activity-feedback', sql: `
+    ALTER TABLE activity_runs ADD COLUMN execution_mode TEXT CHECK(execution_mode IN ('immediate','scheduled'));
+    CREATE TABLE activity_feedback (
+      activity_id TEXT NOT NULL REFERENCES activity_runs(activity_id),
+      revision INTEGER NOT NULL CHECK(revision >= 1),
+      rating TEXT NOT NULL CHECK(rating IN ('helpful','unhelpful','uncertain','withdrawn')),
+      owner_id TEXT NOT NULL,
+      recorded_at INTEGER NOT NULL,
+      PRIMARY KEY(activity_id, revision)
+    );
+    CREATE TRIGGER activity_feedback_no_update BEFORE UPDATE ON activity_feedback BEGIN
+      SELECT RAISE(ABORT, 'activity feedback is append-only');
+    END;
+    CREATE TRIGGER activity_feedback_no_delete BEFORE DELETE ON activity_feedback BEGIN
+      SELECT RAISE(ABORT, 'activity feedback is append-only');
+    END;
+    CREATE TRIGGER activity_feedback_revision BEFORE INSERT ON activity_feedback WHEN NEW.revision <> COALESCE((
+      SELECT MAX(revision) FROM activity_feedback WHERE activity_id=NEW.activity_id),0) + 1 BEGIN
+      SELECT RAISE(ABORT, 'activity feedback revision must be consecutive');
+    END;
+  ` },
+  { version: 55, name: 'confirmed-activity-policy', sql: `
+    CREATE TABLE activity_read_policies (
+      policy_id TEXT PRIMARY KEY,
+      intention_id TEXT NOT NULL REFERENCES intentions(intention_id),
+      intention_revision INTEGER NOT NULL CHECK(intention_revision >= 1),
+      provider TEXT NOT NULL,
+      revision INTEGER NOT NULL CHECK(revision >= 1),
+      preferred_mode TEXT CHECK(preferred_mode IN ('immediate','scheduled')),
+      evidence TEXT NOT NULL CHECK(json_valid(evidence) AND json_type(evidence)='array' AND
+        json_array_length(evidence)=CASE WHEN preferred_mode IS NULL THEN 0 ELSE 4 END),
+      owner_id TEXT NOT NULL,
+      confirmed_at INTEGER NOT NULL,
+      UNIQUE(intention_id, provider, revision)
+    );
+    ALTER TABLE activity_runs ADD COLUMN policy_id TEXT REFERENCES activity_read_policies(policy_id);
+    ALTER TABLE activity_runs ADD COLUMN policy_adoption TEXT CHECK((policy_id IS NULL AND policy_adoption IS NULL) OR
+      (policy_id IS NOT NULL AND policy_adoption IS NOT NULL AND policy_adoption IN ('applied','overridden')));
+    CREATE TRIGGER activity_read_policy_no_update BEFORE UPDATE ON activity_read_policies BEGIN
+      SELECT RAISE(ABORT, 'activity reading policy is append-only');
+    END;
+    CREATE TRIGGER activity_read_policy_no_delete BEFORE DELETE ON activity_read_policies BEGIN
+      SELECT RAISE(ABORT, 'activity reading policy is append-only');
+    END;
+    CREATE TRIGGER activity_read_policy_revision BEFORE INSERT ON activity_read_policies WHEN NEW.revision <> COALESCE((
+      SELECT MAX(revision) FROM activity_read_policies WHERE intention_id=NEW.intention_id AND provider=NEW.provider),0) + 1 BEGIN
+      SELECT RAISE(ABORT, 'activity policy revision must be consecutive');
+    END;
+  ` },
+  { version: 56, name: 'project-checkpoint-intake', sql: `
+    CREATE TABLE project_checkpoint_submissions (
+      submission_id TEXT PRIMARY KEY,
+      peer_fingerprint TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      project_id TEXT NOT NULL REFERENCES projects(project_id),
+      binding_id TEXT NOT NULL REFERENCES project_session_bindings(binding_id),
+      binding_generation TEXT NOT NULL,
+      branch_key TEXT NOT NULL,
+      expected_revision INTEGER NOT NULL CHECK(expected_revision >= 1),
+      draft_hash TEXT NOT NULL,
+      draft TEXT CHECK(draft IS NULL OR (json_valid(draft) AND length(draft)<=4096)),
+      submitted_at INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('pending','approved','rejected')),
+      decided_at INTEGER,
+      decided_by TEXT,
+      accepted_revision INTEGER,
+      UNIQUE(peer_fingerprint, request_id),
+      CHECK((state='pending' AND draft IS NOT NULL AND decided_at IS NULL AND decided_by IS NULL AND accepted_revision IS NULL)
+        OR (state='approved' AND draft IS NULL AND decided_at IS NOT NULL AND decided_by IS NOT NULL
+          AND accepted_revision IS NOT NULL AND accepted_revision=expected_revision+1)
+        OR (state='rejected' AND draft IS NULL AND decided_at IS NOT NULL AND decided_by IS NOT NULL AND accepted_revision IS NULL))
+    );
+    CREATE INDEX idx_project_intake_pending ON project_checkpoint_submissions(state, submitted_at DESC);
+    CREATE TRIGGER project_intake_immutable BEFORE UPDATE ON project_checkpoint_submissions WHEN OLD.state<>'pending'
+       OR NEW.state='pending' OR NEW.submission_id<>OLD.submission_id OR NEW.peer_fingerprint<>OLD.peer_fingerprint
+       OR NEW.request_id<>OLD.request_id OR NEW.project_id<>OLD.project_id OR NEW.branch_key<>OLD.branch_key
+       OR NEW.binding_id<>OLD.binding_id OR NEW.binding_generation<>OLD.binding_generation
+       OR NEW.expected_revision<>OLD.expected_revision OR NEW.draft_hash<>OLD.draft_hash OR NEW.submitted_at<>OLD.submitted_at
+    BEGIN SELECT RAISE(ABORT, 'project intake receipt is immutable'); END;
+    CREATE TRIGGER project_intake_no_delete BEFORE DELETE ON project_checkpoint_submissions
+    BEGIN SELECT RAISE(ABORT, 'project intake receipt cannot be deleted'); END;
+  ` },
+  { version: 57, name: 'project-compaction-receipt', sql: `
+    CREATE TABLE project_compaction_receipts (
+      binding_id TEXT PRIMARY KEY REFERENCES project_session_bindings(binding_id),
+      binding_generation TEXT NOT NULL,
+      persona_hash TEXT NOT NULL,
+      checkpoint_id TEXT NOT NULL REFERENCES project_checkpoints(checkpoint_id),
+      checkpoint_revision INTEGER NOT NULL CHECK(checkpoint_revision>0),
+      compaction_id TEXT NOT NULL,
+      start_seq INTEGER NOT NULL CHECK(start_seq>0),
+      end_seq INTEGER NOT NULL CHECK(end_seq>start_seq),
+      shadow_first INTEGER NOT NULL CHECK(shadow_first>0),
+      shadow_last INTEGER NOT NULL CHECK(shadow_last>=shadow_first AND shadow_last<start_seq),
+      shadow_count INTEGER NOT NULL CHECK(shadow_count>0 AND shadow_count<=shadow_last-shadow_first+1),
+      wake_turn INTEGER CHECK(wake_turn>=0),
+      wake_start_seq INTEGER CHECK(wake_start_seq IS NULL OR (wake_start_seq>0 AND wake_turn IS NOT NULL)),
+      expires_at INTEGER NOT NULL,
+      consumed_at INTEGER
+    );
+  ` },
+  { version: 58, name: 'activity-budget', sql: `
+    CREATE TABLE activity_budget_policy (
+      id INTEGER PRIMARY KEY CHECK(id=1),
+      actions INTEGER NOT NULL CHECK(actions BETWEEN 0 AND 2000),
+      concurrency INTEGER NOT NULL CHECK(concurrency BETWEEN 0 AND 16)
+    );
+    CREATE TABLE activity_budget_runs (
+      run_id TEXT PRIMARY KEY,
+      category TEXT NOT NULL CHECK(category IN ('web','video','voice','model','proactive')),
+      action TEXT NOT NULL,
+      process_id INTEGER NOT NULL CHECK(process_id>0),
+      reserved_at INTEGER NOT NULL,
+      dispatched_at INTEGER CHECK(dispatched_at>=reserved_at),
+      finished_at INTEGER CHECK(finished_at>=COALESCE(dispatched_at,reserved_at)),
+      state TEXT NOT NULL CHECK(state IN ('reserved','dispatched','consumed','refunded','unknown')),
+      reservation TEXT NOT NULL CHECK(json_valid(reservation)),
+      consumption TEXT CHECK(json_valid(consumption)),
+      CHECK((state='reserved' AND dispatched_at IS NULL AND finished_at IS NULL AND consumption IS NULL)
+        OR (state='dispatched' AND dispatched_at IS NOT NULL AND finished_at IS NULL AND consumption IS NULL)
+        OR (state='refunded' AND finished_at IS NOT NULL AND consumption IS NULL)
+        OR (state IN ('consumed','unknown') AND dispatched_at IS NOT NULL AND finished_at IS NOT NULL AND consumption IS NOT NULL))
+    );
+    CREATE INDEX idx_activity_budget_period ON activity_budget_runs(finished_at);
+    CREATE INDEX idx_activity_budget_running ON activity_budget_runs(process_id) WHERE finished_at IS NULL;
+    CREATE TRIGGER activity_budget_forward_only BEFORE UPDATE ON activity_budget_runs
+      WHEN OLD.state IN ('consumed','refunded','unknown')
+        OR (OLD.state='reserved' AND NEW.state NOT IN ('dispatched','refunded'))
+        OR (OLD.state='dispatched' AND NEW.state NOT IN ('consumed','unknown','refunded'))
+        OR OLD.run_id<>NEW.run_id OR OLD.category<>NEW.category OR OLD.action<>NEW.action
+        OR OLD.process_id<>NEW.process_id OR OLD.reserved_at<>NEW.reserved_at OR OLD.reservation<>NEW.reservation
+        OR (OLD.dispatched_at IS NOT NULL AND NEW.dispatched_at IS NOT OLD.dispatched_at)
+    BEGIN SELECT RAISE(ABORT,'invalid activity budget transition'); END;
+  ` },
+  { version: 59, name: 'fts-nfkc', sql: '', rebuild: 'fts-nfkc' },
+  { version: 60, name: 'durable-web-schedule', sql: `
+    CREATE TABLE web_activity_schedule (
+      slot INTEGER PRIMARY KEY CHECK(slot=1),
+      schedule_id TEXT NOT NULL,
+      consent TEXT NOT NULL,
+      version INTEGER NOT NULL CHECK(version>=1),
+      occurrence INTEGER NOT NULL CHECK(occurrence BETWEEN 1 AND 4),
+      due_at INTEGER NOT NULL,
+      wake_at INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('scheduled','waiting','running','completed','cancelled','skipped','unknown','failed')),
+      reason TEXT,
+      CHECK(wake_at >= due_at)
+    );
+  ` },
+  { version: 61, name: 'qq-reply-voice-preference', sql: `
+    ALTER TABLE qq_reply_outbox ADD COLUMN prefer_voice INTEGER NOT NULL DEFAULT 0 CHECK(prefer_voice IN (0,1));
+    DROP TRIGGER trg_qq_reply_outbox_binding_immutable;
+    CREATE TRIGGER trg_qq_reply_outbox_binding_immutable BEFORE UPDATE OF
+      reply_id, persona_id, contact_id, platform, stable_user_id, session_id, session_seq,
+      transport_id, target_kind, payload_text, text_hash, quote_message_id, prefer_voice ON qq_reply_outbox
+      BEGIN SELECT RAISE(ABORT,'qq reply outbox binding is immutable'); END;
+  ` },
+  { version: 62, name: 'memory-priority-events', sql: `
+    CREATE TABLE memory_priority_events (
+      id INTEGER PRIMARY KEY,
+      artifact_id TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      category TEXT NOT NULL CHECK(category IN ('requirement','decision','constraint','withdraw')),
+      owner_id TEXT NOT NULL,
+      recorded_at TEXT NOT NULL,
+      FOREIGN KEY (artifact_id, revision) REFERENCES artifact_revisions(artifact_id, revision)
+    );
+    CREATE INDEX idx_memory_priority_latest ON memory_priority_events(artifact_id, revision, id DESC);
+    CREATE TRIGGER trg_memory_priority_no_update BEFORE UPDATE ON memory_priority_events
+      BEGIN SELECT RAISE(ABORT, 'memory priority events are immutable'); END;
+    CREATE TRIGGER trg_memory_priority_no_delete BEFORE DELETE ON memory_priority_events
+      BEGIN SELECT RAISE(ABORT, 'memory priority events are immutable'); END;
+  ` },
+  { version: 63, name: 'recall-use-receipts', sql: `
+    CREATE TABLE recall_use_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id TEXT NOT NULL,
+      artifact_id TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      kind TEXT NOT NULL CHECK(kind IN ('response','confirmed','withdrawn')),
+      owner_id TEXT,
+      recorded_at INTEGER NOT NULL,
+      CHECK ((kind='response') = (owner_id IS NULL)),
+      FOREIGN KEY (run_id, artifact_id, revision)
+        REFERENCES recall_candidates(run_id, artifact_id, revision) ON DELETE CASCADE
+    );
+    CREATE UNIQUE INDEX idx_recall_response ON recall_use_events(run_id,artifact_id,revision) WHERE kind='response';
+    CREATE INDEX idx_recall_use_latest ON recall_use_events(artifact_id,revision,run_id,id DESC);
+    CREATE INDEX idx_recall_use_run ON recall_use_events(run_id,artifact_id,revision);
+  ` },
+  { version: 64, name: 'skill-review-events', sql: `
+    CREATE TABLE skill_review_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      instance_id TEXT NOT NULL,
+      generation INTEGER NOT NULL,
+      component TEXT NOT NULL,
+      version TEXT NOT NULL,
+      declaration_hash TEXT NOT NULL,
+      owner_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK(kind IN ('testing','passed','failed','approved','running','returned','unknown','revoked')),
+      recorded_at INTEGER NOT NULL
+    );
+    CREATE INDEX idx_skill_review_latest ON skill_review_events(instance_id,generation,id DESC);
+    CREATE INDEX idx_skill_review_history ON skill_review_events(component,id DESC);
+    CREATE TRIGGER trg_skill_review_no_update BEFORE UPDATE ON skill_review_events
+      BEGIN SELECT RAISE(ABORT, 'skill review events are immutable'); END;
+    CREATE TRIGGER trg_skill_review_no_delete BEFORE DELETE ON skill_review_events
+      BEGIN SELECT RAISE(ABORT, 'skill review events are immutable'); END;
+  ` },
+  { version: 65, name: 'topic-follow-events', sql: `
+    CREATE TABLE topic_follow_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      artifact_id TEXT NOT NULL,
+      revision INTEGER NOT NULL CHECK(revision>0),
+      owner_id TEXT NOT NULL,
+      following INTEGER NOT NULL CHECK(following IN (0,1)),
+      recorded_at INTEGER NOT NULL,
+      FOREIGN KEY(artifact_id,revision) REFERENCES artifact_revisions(artifact_id,revision)
+    );
+    CREATE INDEX idx_topic_follow_latest ON topic_follow_events(artifact_id,revision,id DESC);
+    CREATE TRIGGER trg_topic_follow_no_update BEFORE UPDATE ON topic_follow_events
+      BEGIN SELECT RAISE(ABORT, 'topic follow events are immutable'); END;
+    CREATE TRIGGER trg_topic_follow_no_delete BEFORE DELETE ON topic_follow_events
+      BEGIN SELECT RAISE(ABORT, 'topic follow events are immutable'); END;
+  ` },
+  { version: 66, name: 'erasure-completion-guard', sql: `
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_erasure_completion ON external_source_erase_events(source_id)
+      WHERE action='erased' AND stage='verified-v3';
+  ` },
 ])
 
 // 表数量自检：v1 三十一张 + v2 的 phase_milestones / learning_jobs + v3 的 admission_observations
@@ -2710,5 +3046,9 @@ export const MIGRATIONS: readonly Migration[] = Object.freeze([
 // 自检用的是「新建一个空库后数 sqlite_master」这条路（adapter.tableCount），
 // 所以这个常量是「结构断言」而不是「数据统计」：迁移里多建/少建一张表都会被它发现。
 // 注意别把 FTS5 的影子表（fts_index_*）算进来，tableCount() 已经把它们排除了。
-export const EXPECTED_TABLE_COUNT = 85
+// v62 增加按记忆版本确认及撤销优先级的事件表。
+// v63 增加随召回回执清理的模型响应与使用反馈。
+// v64 记录独立技能试跑、审批、执行与撤回，执行原文仅在本轮内存中传递。
+// v65 只记录长期关注的结论版本、Owner、动作和时间。
+export const EXPECTED_TABLE_COUNT = 101
 

@@ -37,7 +37,7 @@ async function main(): Promise<void> {
   mkdirSync(join(home, 'assets'), { recursive: true })
   cleanup.push(home)
   const opened = await openDatabase({ file: join(home, 'memory.sqlite3'), driverPreference: 'auto' })
-  writeFileSync(join(home, 'identity.md'), '# 灵伴\n\n' + '深海里的鲸。'.repeat(40), 'utf8')
+  writeFileSync(join(home, 'identity.md'), '# 心灵\n\n' + '深海里的鲸。'.repeat(40), 'utf8')
   writeFileSync(join(home, 'assets', 'pixel.bin'), Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]))
   const archive = createArchive({
     db: opened.db,

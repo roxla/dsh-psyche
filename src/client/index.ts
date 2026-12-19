@@ -1,4 +1,4 @@
-// 灵伴 · 浏览器半侧：入口（装配）
+// 心灵 · 浏览器半侧：入口（装配）
 //
 // 本文件在 tsconfig.client.json 的 files 里排最后：装载时把 React/h 装进共享作用域，
 // 再交出 { name, inject, apply }。其余片段都是它前面的普通声明。
@@ -24,13 +24,25 @@ if (!loader) {
        */
       function apply(ctx: any): void {
         hostContext = ctx
+        if (typeof ctx?.effect === 'function') {
+          ctx.effect(() => {
+            const unsubscribe = subscribeMemoryChanges()
+            const hide = () => { if (browser.document?.hidden) clearMemoryReceipts() }
+            browser.document?.addEventListener('visibilitychange', hide)
+            return () => {
+              unsubscribe()
+              browser.document?.removeEventListener('visibilitychange', hide)
+              setPsycheOwnerKey(null)
+            }
+          }, 'dsh-psyche.client-owner()')
+        }
         const slots = ctx && ctx.slots
         // 没有 slots 就直接放弃注册：UI 是可选能力，不该因为它把插件本体也拖垮。
         if (!slots || typeof slots.inject !== 'function') {
           console.warn('[psyche] 宿主没有 slots 服务，跳过侧栏注册')
           return
         }
-        const label = () => '灵伴'
+        const label = () => '心灵'
         /**
          * 「记住这条」：挂在每条已定稿 assistant 消息的操作行。
          *
@@ -62,11 +74,11 @@ if (!loader) {
             if (!ready || state === 'busy' || done) return
             setState('busy')
             setNote('')
-            fetch('/api/psyche/remember-message', {
+            ownerHttpFetch('/api/psyche/remember-message', {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ sessionId, assistantMessageId: messageId }),
-            })
+            }, fetch)
               .then(async (response) => {
                 const body = (await response.json().catch(() => null)) as
                   | { ok?: boolean; action?: string; error?: string; code?: string }
@@ -179,6 +191,10 @@ if (!loader) {
         // 保存请求，因此整条链路零写入。保存后把 checkpointId/revision 显示出来，
         // 便于「重启后按原 ID 与 revision 读回」这条验收人工核对。
         function SaveProgressAction(props: any): any {
+          const revision = useOwnerRevision()
+          return h(SaveProgressForm, { ...props, key: JSON.stringify([revision, props?.sessionId]) })
+        }
+        function SaveProgressForm(props: any): any {
           const [phase, setPhase] = React.useState('idle')
           const [draft, setDraft] = React.useState(null)
           const [note, setNote] = React.useState('')
@@ -190,6 +206,7 @@ if (!loader) {
             completed: '',
             blockers: '',
             nextSteps: '',
+            decisions: '',
             // 第 37 轮外部评审 P1（06）：事项标识原本写死成 'u-017'。
             // 它决定证据挂到哪个事项上，写死就会把每次保存都算到同一个无关事项。
             // 现在由预览回传上一版用的值，用户可以改。
@@ -197,6 +214,27 @@ if (!loader) {
           })
           const sessionId = typeof props?.sessionId === 'string' ? props.sessionId : ''
           const ready = sessionId !== '' && phase !== 'saving'
+          const briefRequest = React.useRef(null as AbortController | null)
+          React.useEffect(() => () => briefRequest.current?.abort(), [])
+          const savedCheckpoint = result ?? draft?.base
+          const exportBrief = async () => {
+            if (!savedCheckpoint || !ready) return
+            briefRequest.current?.abort()
+            const controller = new browser.AbortController() as AbortController
+            briefRequest.current = controller
+            const revision = ownerRevision
+            setNote('')
+            const query = new URLSearchParams({ export: 'brief', sessionId, branchKey: result?.branchKey ?? draft.branchKey,
+              checkpointId: savedCheckpoint.checkpointId, revision: String(result?.revision ?? draft.base.headRevision) })
+            try {
+              const response = await ownerHttpFetch('/api/psyche/project-handoff?' + query, { signal: controller.signal, cache: 'no-store' }, fetch)
+              const file = await response.json()
+              if (!response.ok || file.filename !== 'project-brief.md' || typeof file.content !== 'string') throw new Error()
+              if (!controller.signal.aborted && revision === ownerRevision) saveLedgerDownload('project-brief.md', file.content)
+            } catch {
+              if (!controller.signal.aborted) setNote('无法读取该版本的项目简报，请重新打开交接并检查授权。')
+            }
+          }
 
           const field = (key: string) => (event: any) => {
             const value = event?.target?.value
@@ -204,16 +242,17 @@ if (!loader) {
           }
           const lines = (raw: string) => raw.split('\n').map((line) => line.trim()).filter((line) => line !== '')
 
-          const openPreview = () => {
+          const branchChanged = draft?.bound && form.branchKey.trim() !== draft.branchKey
+          const openPreview = (branchKey?: string) => {
             if (!ready) return
             setPhase('loading')
             setNote('')
             setResult(null)
-            fetch('/api/psyche/project-handoff/preview', {
+            ownerHttpFetch('/api/psyche/project-handoff/preview', {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ sessionId }),
-            })
+              body: JSON.stringify({ sessionId, branchKey }),
+            }, fetch)
               .then(async (response) => {
                 const body = (await response.json().catch(() => null)) as any
                 if (!response.ok || body?.ok !== true) {
@@ -231,6 +270,7 @@ if (!loader) {
                   completed: (body?.base?.completed ?? []).join('\n'),
                   blockers: (body?.base?.blockers ?? []).join('\n'),
                   nextSteps: (body?.base?.nextSteps ?? []).join('\n'),
+                  decisions: (body?.base?.decisions ?? []).join('\n'),
                   itemKey: body?.base?.itemKey ?? '',
                 })
                 setPhase('ready')
@@ -242,6 +282,7 @@ if (!loader) {
           }
 
           const cancel = () => {
+            briefRequest.current?.abort()
             // 取消 = 丢掉草稿，不发保存请求：整条链路零写入。
             setDraft(null)
             setResult(null)
@@ -251,9 +292,10 @@ if (!loader) {
 
           const save = () => {
             if (!ready || draft === null) return
+            briefRequest.current?.abort()
             setPhase('saving')
             setNote('')
-            fetch('/api/psyche/project-handoff/save', {
+            ownerHttpFetch('/api/psyche/project-handoff/save', {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({
@@ -266,10 +308,11 @@ if (!loader) {
                 completed: lines(form.completed),
                 blockers: lines(form.blockers),
                 nextSteps: lines(form.nextSteps),
+                decisions: lines(form.decisions),
                 itemKey: form.itemKey.trim(),
                 expectedRevision: draft?.base?.headRevision,
               }),
-            })
+            }, fetch)
               .then(async (response) => {
                 const body = (await response.json().catch(() => null)) as any
                 if (!response.ok || body?.ok !== true) {
@@ -331,7 +374,11 @@ if (!loader) {
                   h('label', { key: 'n', style: labelStyle }, '项目名'),
                   h('input', { key: 'ni', value: form.canonicalName, onChange: field('canonicalName'), style: inputStyle, disabled: phase !== 'ready' }),
                   h('label', { key: 'b', style: { ...labelStyle, marginTop: 6 } }, '分支'),
-                  h('input', { key: 'bi', value: form.branchKey, onChange: field('branchKey'), style: inputStyle, disabled: phase !== 'ready', placeholder: '留空 = 通用进度' }),
+                  h('input', { key: 'bi', value: form.branchKey, maxLength: 120, onChange: field('branchKey'), style: inputStyle, disabled: phase !== 'ready', placeholder: '留空 = 通用进度' }),
+                  branchChanged ? h('button', { key: 'reload-branch', type: 'button', disabled: phase !== 'ready',
+                    style: { ...inputStyle, cursor: 'pointer', marginTop: 6 }, onClick: () => openPreview(form.branchKey.trim()) },
+                    '载入目标分支并替换草稿') : h('div', { key: 'branch-hint', style: { marginTop: 4, opacity: 0.72 } },
+                    '保存后本会话将从此分支接续。'),
                   h('label', { key: 'g', style: { ...labelStyle, marginTop: 6 } }, '当前目标'),
                   h('input', { key: 'gi', value: form.currentGoal, onChange: field('currentGoal'), style: inputStyle, disabled: phase !== 'ready' }),
                   h('label', { key: 'c', style: { ...labelStyle, marginTop: 6 } }, '已完成（每行一条）'),
@@ -340,6 +387,8 @@ if (!loader) {
                   h('textarea', { key: 'ki', value: form.blockers, onChange: field('blockers'), rows: 2, style: inputStyle, disabled: phase !== 'ready' }),
                   h('label', { key: 's', style: { ...labelStyle, marginTop: 6 } }, '下一步（每行一条）'),
                   h('textarea', { key: 'si', value: form.nextSteps, onChange: field('nextSteps'), rows: 3, style: inputStyle, disabled: phase !== 'ready' }),
+                  h('label', { key: 'decisions', style: { ...labelStyle, marginTop: 6 } }, '已确认的项目决策（每行一条，最多 20 条）',
+                    h('textarea', { value: form.decisions, onChange: field('decisions'), rows: 2, style: inputStyle, disabled: phase !== 'ready' })),
                   h('label', { key: 'ik-l', style: { ...labelStyle, marginTop: 6 } }, '事项标识（证据挂在这一项下，留空则记为 manual）'),
                   h('input', { key: 'ik', value: form.itemKey, onChange: field('itemKey'), style: inputStyle, disabled: phase !== 'ready', placeholder: 'manual' }),
                   h('div', { key: 'ev', style: { marginTop: 8, opacity: 0.72, lineHeight: 1.6 } }, `证据：${(draft?.candidates ?? []).length} 条将被一并登记`),
@@ -353,7 +402,9 @@ if (!loader) {
                         `已保存 ${result.checkpointId} r${result.revision}${result.replayed ? '（重放，未新增）' : ''}`,
                       )
                     : null,
-                  h('div', { key: 'actions', style: { display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 10 } }, [
+                  h('div', { key: 'actions', style: { display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'flex-end', marginTop: 10 } }, [
+                    savedCheckpoint ? h('button', { key: 'export', type: 'button', disabled: !ready, onClick: exportBrief,
+                      style: { ...inputStyle, width: 'auto', cursor: 'pointer' } }, '导出已保存简报') : null,
                     h(
                       'button',
                       { key: 'cancel', type: 'button', onClick: cancel, style: { padding: '4px 10px', borderRadius: 6, border: '1px solid rgba(255,255,255,0.14)', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 12 } },
@@ -365,7 +416,7 @@ if (!loader) {
                         key: 'save',
                         type: 'button',
                         onClick: save,
-                        disabled: phase !== 'ready',
+                        disabled: phase !== 'ready' || branchChanged,
                         style: {
                           padding: '4px 12px',
                           borderRadius: 6,
@@ -390,8 +441,8 @@ if (!loader) {
               type: 'button',
               'aria-label': '保存开发进度',
               'aria-busy': phase === 'loading' ? true : undefined,
-              disabled: sessionId === '',
-              onClick: openPreview,
+              disabled: !ready || phase === 'loading',
+              onClick: () => openPreview(),
               style: {
                 width: 28,
                 height: 28,
@@ -429,52 +480,30 @@ if (!loader) {
         // 绝不显示一个凭空的条数。展开只是本地 UI 状态，DSH 消息对象与 Provider
         // 请求都不受影响。
         function MemoryContextChip(props: any): any {
-          // DSH 传给 turnTail 的 turn 是 { turn: number, status: 'closed'|... }，
-          // 不是裸数字；只有已关闭的轮次才有完整的 pre-step 回执。
-          const turnBox = props?.turn && typeof props.turn === 'object' ? (props.turn as any) : null
-          const turn = turnBox && typeof turnBox.turn === 'number' && Number.isFinite(turnBox.turn) ? (turnBox.turn as number) : null
-          const closed = turnBox?.status === 'closed'
-          const sessionId = typeof props?.sessionId === 'string' ? props.sessionId : ''
+          const revision = useOwnerRevision()
+          const turn = props?.turn
+          if (turn?.status !== 'closed' || !Number.isSafeInteger(turn.turn) || !props?.sessionId) return null
+          if (ownerLockReason === 'locking' || !psycheOwnerKey || revision !== ownerRevision) {
+            return h('span', { 'data-dsh-part': 'memory-locked' }, ownerLockReason === 'host'
+              ? '宿主登录已失效，请重新登录 DSH 后验证 Owner'
+              : '查看记忆上下文，请先在心灵面板验证 Owner')
+          }
+          // 身份或轮次变化即销毁旧组件，包括展开状态和已读回的内容。
+          return h(MemoryContextReceipt, { ...props, revision, key: JSON.stringify([revision, props.sessionId, turn.turn]) })
+        }
+
+        function MemoryContextReceipt(props: any): any {
           const [open, setOpen] = React.useState(false)
-          const [state, setState] = React.useState('idle') // idle | loading | ready | error
-          const [view, setView] = React.useState(null)
+          const [result, setResult] = React.useState(null as ReceiptResult | null)
           const [attempt, setAttempt] = React.useState(0)
           React.useEffect(() => {
-            if (turn === null || sessionId === '' || !closed) return undefined
-            let cancelled = false
-            setState('loading')
-            setView(null)
-            fetch(`/api/psyche/injection?session=${encodeURIComponent(sessionId)}&turn=${turn}`)
-              .then(async (response) => {
-                const body = (await response.json().catch(() => null)) as
-                  | { ok?: boolean; found?: boolean; injection?: unknown }
-                  | null
-                if (cancelled) return
-                if (!response.ok || body?.ok !== true) {
-                  setState('error')
-                  return
-                }
-                const raw = body.found === true && body.injection && typeof body.injection === 'object' ? (body.injection as any) : null
-                const items = Array.isArray(raw?.items) ? raw.items.filter((item: unknown) => item && typeof item === 'object') : []
-                if (raw === null || items.length === 0) {
-                  setView(null)
-                  setState('ready')
-                  return
-                }
-                setView({
-                  runId: typeof raw.runId === 'string' ? raw.runId : '',
-                  turn: typeof raw.turn === 'number' ? raw.turn : turn,
-                  items,
-                })
-                setState('ready')
-              })
-              .catch(() => {
-                if (!cancelled) setState('error')
-              })
-            return () => {
-              cancelled = true
-            }
-          }, [sessionId, turn, closed, attempt])
+            if (!open) return
+            return observeReceipt(props.sessionId, props.turn.turn, props.revision, setResult)
+          }, [open, props.sessionId, props.turn.turn, props.revision, attempt])
+          const toggle = () => {
+            setResult(null)
+            setOpen(!open)
+          }
           const chip = (text: string, onClick: (() => void) | null, key?: string): any =>
             h(
               'button',
@@ -500,23 +529,31 @@ if (!loader) {
               },
               text,
             )
-          if (turn === null || sessionId === '' || !closed) return null
-          if (state === 'error') {
-            // 失败不显示任何数量，只给一次轻量重试。
-            return h('div', { style: { marginTop: 4 } }, [
-              chip('🧠 记忆上下文读取失败 · 点此重试', () => setAttempt((value: number) => value + 1), 'retry'),
-            ])
+          if (!open) return chip('记忆上下文 ▸', toggle)
+          if (!result) return chip('正在读取记忆上下文… ▾', toggle)
+          if (result.state === 'empty') return chip('本轮暂无可查看的记忆回执 ▾', toggle)
+          if (result.state !== 'ready') {
+            const hints: Record<string, string> = {
+              busy: '记忆服务繁忙，请稍后重试',
+              owner: '未获授权，请在心灵面板验证 Owner',
+              host: '请重新登录 DSH 后重试',
+              expired: '回执已失效，请重新读取',
+              error: '记忆上下文读取失败',
+            }
+            return h('div', null, chip(hints[result.state] + ' ▾', toggle),
+              result.state === 'owner' ? null : chip('重试', () => {
+                setResult(null)
+                setAttempt((n: number) => n + 1)
+              }))
           }
-          if (state !== 'ready' || view === null) return null
-          const items: any[] = view.items
-          const head = chip(`🧠 记忆上下文 · ${items.length} 条 ${open ? '▾' : '▸'}`, () => setOpen((value: boolean) => !value), 'head')
-          if (!open) return h('div', { style: { marginTop: 4 } }, [head])
+          const items: any[] = result.items
+          const head = chip(`记忆上下文 · 已组装 ${items.length} 条 ▾`, toggle, 'head')
           const rows = items.map((item: any, index: number) =>
             h(
               'div',
               {
                 key: `${typeof item.artifactId === 'string' ? item.artifactId : 'item'}:${index}`,
-                style: { display: 'flex', alignItems: 'baseline', gap: 8, fontSize: 12, lineHeight: 1.55 },
+                style: { display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', gap: 8, fontSize: 12, lineHeight: 1.55 },
               },
               [
                 h('span', { key: 'kind', style: { flex: '0 0 auto', opacity: 0.65, fontSize: 11 } }, typeof item.kind === 'string' ? item.kind : ''),
@@ -525,6 +562,10 @@ if (!loader) {
                   { key: 'statement', style: { flex: '1 1 auto', opacity: 0.88, wordBreak: 'break-word' } },
                   typeof item.statement === 'string' ? item.statement : '',
                 ),
+                item.useStage === 'response' || item.useStage === 'confirmed'
+                  ? h('span', { key: 'usage', style: { fontSize: 11, opacity: 0.75 } },
+                    item.useStage === 'confirmed' ? '用户已确认使用' : '模型有响应')
+                  : null,
                 item.state === 'challenged'
                   ? h('span', { key: 'doubt', style: { flex: '0 0 auto', opacity: 0.6, fontSize: 11 } }, '有争议')
                   : null,
@@ -593,6 +634,8 @@ if (!loader) {
               }
             }
           })
+          slots.inject('plugins.bundle.config', () =>
+            slots.register({ name: 'plugins.bundle.config', key: 'dsh-psyche', inject: () => ({}) }, NativeOwnerSettings))
           // 「记住这条」：assistant 消息操作行的一个附加动作。
           // 槽不存在（旧宿主）就跳过，不影响侧栏面板与工具。
           slots.inject('conversation.chat.assistant-actions', () =>
@@ -619,6 +662,9 @@ if (!loader) {
               SaveProgressAction,
             ),
           )
+          slots.inject('conversation.session.panel.environment.row', () =>
+            slots.register({ name: 'conversation.session.panel.environment.row', id: 'psyche-observation',
+              order: 95, label: '观察与控制' }, SessionObservationRow))
           // C2-D：每轮末尾的「记忆上下文」标签。sessionId 由宿主经 inject 回调
           // 传进来——不猜、不从 DOM/正文解析；拿不到就整块不渲染。
           slots.inject('conversation.chat.turnTail', () =>
@@ -641,7 +687,10 @@ if (!loader) {
 
       // 交给 ModuleLoader 的模块形状：名字即模块 id，inject 声明依赖 slots 服务。
       // `__seaHud` 是给 test/sea-state.ts 的只读探针：不注册工具、不扩大宿主 API。
-      return { name: MODULE_ID, inject: ['slots'], apply, __seaHud: buildSeaHud }
+      // `__qqTab` 是给 test/qq-slang-page.ts 的组件探针：只在测试里用假 React 渲染，不参与真实装载。
+      // `__pageBoundary` 是给 test/panel-boundary.ts 的边界探针：用真实 React 验隔离与复位。
+      return { name: MODULE_ID, inject: ['slots'], apply, __seaHud: buildSeaHud, __seaTab: SeaTab, __seaDiff: seaDiff, __seaChanges: seaChanges,
+        __seaVisitBaseline: seaVisitBaseline, __qqTab: QqAdminTab, __pageBoundary: PageBoundary }
     },
   })
 }

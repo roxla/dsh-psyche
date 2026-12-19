@@ -56,6 +56,7 @@ export interface PersonaRegisterOptions {
   maxChars?: number
   maxTokens?: number
   tokenizer?: (text: string) => number
+  onProjection?: (projection: PersonaProjection) => void
   /** 只对可信 Psyche Agent 注入；缺省允许（单测/旧行为）。 */
   resolveAgent?: (agent: PersonaAssembly['agent']) => boolean
   /** P7-1：dominance 接管时让位，避免与 Section/waterfall 重复注入。 */
@@ -94,13 +95,15 @@ export function registerPersonaContext(options: PersonaRegisterOptions): Persona
   if (options.enabled === false) return null
   const read = () => {
     const dataDir = typeof options.dataDir === 'function' ? options.dataDir() : options.dataDir
-    return readPersonaProjection({
+    const projection = readPersonaProjection({
       dataDir,
       enabled: options.enabled,
       maxChars: options.maxChars,
       maxTokens: options.maxTokens,
       tokenizer: options.tokenizer,
     })
+    options.onProjection?.(projection)
+    return projection
   }
   const text = createPersonaProvider({
     read,

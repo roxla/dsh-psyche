@@ -109,7 +109,7 @@ async function fact(
 
 // ── 1. schema v11 ────────────────────────────────────────────────────────
 const version = db.get('PRAGMA user_version')
-eq('RC-01 schema 版本是 48', Number(version?.user_version ?? version?.value ?? 0), 48)
+eq('RC-01 schema 版本是 66', Number(version?.user_version ?? version?.value ?? 0), 66)
 const tables = db.all(
   `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('recall_runs', 'recall_candidates')`,
 )
@@ -118,7 +118,7 @@ const business = db.get(
   `SELECT COUNT(*) AS n FROM sqlite_master
     WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT GLOB 'fts_index_*' AND name <> 'fts_index'`,
 )
-eq('RC-03 当前业务表85', Number(business?.n ?? 0), 85)
+eq('RC-03 当前业务表101', Number(business?.n ?? 0), 101)
 
 // ── 2. 主动 Recall 生成回执 ─────────────────────────────────────────────
 const SENTINEL_QUERY = '绿皮火车夜行哨兵'

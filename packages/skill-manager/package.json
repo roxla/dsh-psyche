@@ -1,0 +1,35 @@
+{
+  "name": "roxla.dsh-skill-manager",
+  "version": "0.1.0",
+  "description": "独立技能目录与版本管理",
+  "type": "module",
+  "license": "MIT",
+  "bin": { "dsh-skill-manager": "./dist/cli.js" },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./client": "./client/index.js",
+    "./evaluation": "./dist/replay.js",
+    "./bundle": "./dist/bundle.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "client",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node --check client/index.js"
+  },
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "dsh": {
+    "client": { "entry": "./client/index.js", "platform": "web" },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

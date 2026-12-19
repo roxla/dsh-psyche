@@ -134,25 +134,15 @@ function numberOr(value: unknown, fallback = 0): number {
 }
 
 /**
- * 把 DSH 的 `TokenUsage` 折成账本口径。
- *
- * DSH 原始字段：`inputTokens` / `cacheReadTokens` / `cacheWriteTokens` / `outputTokens`。
- * `inputTokens` 在 DSH 里是**全部输入**（含命中部分），所以未命中 = 总输入 − 命中 − 写入，
- * 下限 0。这一步做错会让每次调用都多算一倍输入。
+ * 当前 DSH TokenUsage 的未命中输入、缓存读取、缓存写入及输出分别计费。
  */
 export function normalizeUsage(usage: unknown): UsageBuckets {
   if (!usage || typeof usage !== 'object') return { ...ZERO_BUCKETS };
   const raw = usage as Record<string, unknown>;
   const hit = numberOr(raw.cacheReadTokens ?? raw.cacheHit);
   const write = numberOr(raw.cacheWriteTokens ?? raw.cacheWrite);
-  const totalIn = numberOr(raw.inputTokens ?? raw.cacheMiss);
-  // 关键：`inputTokens` 在 DSH 里是**全部输入**（已含命中与写入），
-  // 所以未命中 = input − cacheRead − cacheWrite，下限 0（脏数据可能减成负数）。
-  // 只有拿不到 `inputTokens` 时才退回读 `cacheMiss` 字段本身。
-  const hasTotal = Number.isFinite(Number(raw.inputTokens));
-  const miss = hasTotal ? Math.max(0, totalIn - hit - write) : numberOr(raw.cacheMiss);
   return {
-    cacheMiss: miss,
+    cacheMiss: numberOr(raw.inputTokens ?? raw.cacheMiss),
     cacheHit: hit,
     cacheWrite: write,
     output: numberOr(raw.outputTokens ?? raw.output),

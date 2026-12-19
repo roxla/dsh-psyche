@@ -17,9 +17,9 @@
  * - `assistant/attempt` 是流式尝试，不是消息；tool/* 与 system/message 都不是对话。
  *
  * 为什么不把 `data.source?.kind === 'user'` 当成统一过滤条件：那样只捕用户输入，
- * 会漏掉灵伴自己的回复——1b 要的是双向对话。
+ * 会漏掉心灵自己的回复——1b 要的是双向对话。
  */
-import { parseIsoInstant, toIsoInstant } from 'dsh-psyche-core'
+import { capturedMediaMetadata, parseIsoInstant, toIsoInstant } from 'dsh-psyche-core'
 import type { SessionLogTurnSource } from './session-log-turns.js'
 /**
  * 捕获器只依赖「往 Core 递一条 Source」这一点，用本地最小类型而不是 Contract 类型：
@@ -106,6 +106,7 @@ export interface CaptureHostOptions {
   maxText?: number
   /** 会话 → 可信 Contact 的只读查询（Host 绑定），用于给 Source 落 senderContactId。 */
   resolveSender?: (sessionId: string) => string | null
+  resolveQqAccount?: (sessionId: string, messageId: string) => string | null
   /**
    * 这条采集由哪个人格发出（C1 第 1 条）。
    *
@@ -251,30 +252,6 @@ export interface ClassifiedSessionEvent {
  * 不进记忆。采集注入块则会把系统生成的记忆提示当成用户提供的事实，形成
  * Runtime Injection → Source → Event 的自证环，QQ 接入后会跨渠道扩散。
  */
-const CAPTURED_MEDIA_TYPES = new Set([
-  'image', 'mface', 'face', 'record', 'video', 'file', 'forward', 'json', 'xml', 'dice', 'rps', 'shake', 'poke',
-])
-
-/**
- * 桥接可能把媒体类型/数量挂在 `source.psyche.media`。只接受白名单类型与 1..99 的计数，
- * 任何文件名、URL、路径都不会从这里进入库。
- */
-function mediaSummaryFromSource(source: Record<string, unknown> | null): Array<{ type: string; count: number }> | undefined {
-  const psyche = asRecord(source?.psyche)
-  if (!psyche || !Array.isArray(psyche.media)) return undefined
-  const summary: Array<{ type: string; count: number }> = []
-  for (const item of psyche.media.slice(0, 8)) {
-    const record = asRecord(item)
-    const type = typeof record?.type === 'string' ? record.type : ''
-    const count = typeof record?.count === 'number' ? Math.floor(record.count) : 0
-    if (!CAPTURED_MEDIA_TYPES.has(type) || count < 1 || count > 99) continue
-    const found = summary.find((entry) => entry.type === type)
-    if (found) found.count = Math.min(99, found.count + count)
-    else summary.push({ type, count })
-  }
-  return summary.length > 0 ? summary : undefined
-}
-
 function isInjectionMessage(
   data: Record<string, unknown>,
   source: Record<string, unknown> | null,
@@ -306,7 +283,7 @@ export function classifySessionEvent(
     if (isInjectionMessage(data, source)) return null
     const text = extractText(data.content)
     if (!text || looksSecret(text)) return null
-    const media = mediaSummaryFromSource(source)
+    const { media } = capturedMediaMetadata(asRecord(source?.psyche)?.media)
     return {
       role: 'user',
       text: truncate(text, maxText),
@@ -333,6 +310,28 @@ export function classifySessionEvent(
   }
 }
 
+/**
+ * 桥接声明的**真实事件时间**（`source.psyche.eventAt`）。
+ *
+ * 为什么需要：宿主会话事件自带的 `time` 是「写日志那一刻」。QQ 入站晚到时，
+ * 用它当事件时间会把「绑定前说的话」算成绑定后，绑定窗口与封存就都对不上。
+ * 桥接按 OneBot 的 `time` 生成这个字段；拿不到（老数据、群聊暂未接）时返回 null。
+ */
+function readDeclaredEventAt(event: SessionEventLike | null | undefined): string | null {
+  const data = asRecord(event?.data)
+  const source = asRecord(data?.source)
+  const psyche = asRecord(source?.psyche)
+  const value = psyche?.eventAt
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : null
+}
+
+/** 这条事件是不是 QQ 来的（QQ 的事件时间只认桥接声明，宿主自带的 time 是接收时刻）。 */
+function isQqEvent(event: SessionEventLike | null | undefined): boolean {
+  const data = asRecord(event?.data)
+  const source = asRecord(data?.source)
+  return asRecord(source)?.platform === 'qq'
+}
+
 /** 在 classify 之上补 session / seq / 时间，组装成 `Core.capture()` 的入参。 */
 export function normalizeSessionEvent(
   session: SessionLike | null | undefined,
@@ -341,6 +340,7 @@ export function normalizeSessionEvent(
     maxText?: number
     /** 从 Host 的可信绑定里取这条会话属于哪个 Contact；取不到就写 null。 */
     resolveSender?: (sessionId: string) => string | null
+    resolveQqAccount?: (sessionId: string, messageId: string) => string | null
     /**
      * 这一轮是第几轮。`user/message` 本身不带 turn，所以由调用方（CaptureHost）
      * 跟踪最近的 `turn/start` 再传进来；`assistant/message` 自带 `data.turn`，
@@ -369,7 +369,11 @@ export function normalizeSessionEvent(
   // 第 72/8 轮：字符串分支不能「非空就算可信」——`not-a-date` 这种值会让非法时间冒充
   // 事件时间。统一走 core 的严格解析（`parseIsoInstant`），只有解析成功才认事件时间，
   // 并且一律归一成 UTC 的 `Z` 形式（带 `+08:00` 的输入不能原样落库）。
-  const eventTime = event?.time
+  const declaredEventAt = readDeclaredEventAt(event)
+  // 第 24 轮：QQ 的事件时间只认桥接声明。宿主自带的 `time` 是「日志写入时刻」，
+  // 拿它冒充事件时间会让晚到消息混进绑定窗口——宁可记 capture，也不编时间。
+  const allowHostEventTime = declaredEventAt !== null || !isQqEvent(event)
+  const eventTime = declaredEventAt ?? (allowHostEventTime ? event?.time : null)
   const eventMs =
     typeof eventTime === 'number' && Number.isFinite(eventTime)
       ? eventTime
@@ -415,6 +419,8 @@ export function normalizeSessionEvent(
       ? options.turnStartSeq
       : null
   const turnId = turnStartSeq === null ? null : `turn@${turnStartSeq}`
+  const qqAccountId = isUser && source.platform === 'qq' && classified.messageId
+    ? options.resolveQqAccount?.(sessionId, classified.messageId) : null
   return {
     role: classified.role,
     interrupted: classified.interrupted,
@@ -440,9 +446,13 @@ export function normalizeSessionEvent(
           turnSource: turnStartSeq === null ? 'unproven' : 'event',
           role: classified.role,
           timeSource,
+          // 第 22 轮：可信事件时间必须可追溯。标成 event 就得把那个时刻写下来，
+          // 只有标记没有时刻的旧行按「时间来源未知」处理。
+          ...(timeSource === 'event' && safeMs !== null ? { eventAt: new Date(safeMs).toISOString() } : {}),
           ...(isUser ? {} : { interrupted: classified.interrupted }),
         },
         ...(classified.metadata ?? {}),
+        ...(qqAccountId ? { qqAccountId } : {}),
       },
     },
   }
@@ -563,6 +573,7 @@ export class CaptureHost {
     const normalized = normalizeSessionEvent(session, event, {
       maxText: this.#options.maxText,
       ...(this.#options.resolveSender ? { resolveSender: this.#options.resolveSender } : {}),
+      resolveQqAccount: this.#options.resolveQqAccount,
       ...(targetTurn === null ? {} : { turn: targetTurn }),
       ...(turnStartSeq === null ? {} : { turnStartSeq }),
       ...(this.#options.personaId ? { personaId: this.#options.personaId } : {}),
@@ -646,6 +657,7 @@ export class CaptureHost {
     const normalized = normalizeSessionEvent(session, event, {
       maxText: this.#options.maxText,
       ...(this.#options.resolveSender ? { resolveSender: this.#options.resolveSender } : {}),
+      resolveQqAccount: this.#options.resolveQqAccount,
       ...(resolvedSeq === null ? {} : { turnStartSeq: resolvedSeq }),
       ...(this.#options.personaId ? { personaId: this.#options.personaId } : {}),
     })

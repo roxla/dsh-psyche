@@ -148,8 +148,10 @@ const token = session.body?.token ?? ''
 ok('AUTH-10 合法请求拿到令牌', session.status === 200 && token.length >= 64, { status: session.status, len: token.length })
 await call('/api/psyche/qq/admin/access', { method: 'POST', headers: { 'content-type': 'application/json', origin: 'http://evil.example', 'x-psyche-admin': token }, body: '{}' }).then((r) => ok('AUTH-03 令牌正确但 Origin 错误仍被拒', r.status === 403 && r.body?.error?.code === 'E_ADMIN_origin', r))
 
-// AUTH-04 缺 Origin / Origin: null
-await call('/api/psyche/qq/admin/session', { method: 'POST', headers: { 'content-type': 'application/json', 'x-psyche-admin-session': '1' }, body: '{}' }).then((r) => ok('AUTH-04 缺 Origin 被拒', r.status === 403 && r.body?.error?.code === 'E_ADMIN_origin-missing', r))
+// AUTH-04 缺 Origin（宿主 browser.fetch 实测无 Origin）/ Origin: null
+const noOrigin = await call('/api/psyche/qq/admin/session', { method: 'POST', headers: { 'content-type': 'application/json', 'x-psyche-admin-session': '1' }, body: '{}' })
+ok('AUTH-04 缺 Origin 但带自定义头的握手放行', noOrigin.status === 200 && typeof noOrigin.body?.token === 'string' && noOrigin.body.token.length >= 64, { status: noOrigin.status })
+await call('/api/psyche/qq/admin/session', { method: 'POST', headers: { 'content-type': 'application/json', 'x-psyche-admin-session': '1', 'sec-fetch-site': 'cross-site' }, body: '{}' }).then((r) => ok('AUTH-04b 跨站 Sec-Fetch-Site 被拒', r.status === 403 && r.body?.error?.code === 'E_ADMIN_fetch-site', r))
 await call('/api/psyche/qq/admin/session', { method: 'POST', headers: { 'content-type': 'application/json', origin: 'null', 'x-psyche-admin-session': '1' }, body: '{}' }).then((r) => ok('AUTH-04 Origin: null 被拒', r.status === 403 && r.body?.error?.code === 'E_ADMIN_origin-null', r))
 
 // AUTH-05 非回环 Host（fetch 不能改 Host，用 http.request 单独打一次）

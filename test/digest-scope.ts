@@ -107,19 +107,27 @@ interface Row {
 }
 
 function seedRow(row: Row): void {
+  const platform = row.platform ?? 'desktop'
+  const at = row.at ?? T1
+  // 第 24 轮：QQ 来源除了 `timeSource='event'`，还要有与 captured_at 同刻的 `eventAt`，
+  // 否则会被规划器判成「不可追溯的旧格式行」。夹具按真实写入的形状补上。
+  let meta = row.meta ?? eventMeta
+  if (platform === 'qq' && row.meta === undefined) {
+    meta = JSON.stringify({ dsh: { timeSource: 'event', eventAt: at, receivedAt: at } })
+  }
   db.run(
     `INSERT INTO sources (source_id, persona_id, platform, channel, session_ref, origin, kind, text, metadata, captured_at, created_at, turn_id)
      VALUES (?, ?, ?, 'desktop', ?, ?, 'message', ?, ?, ?, ?, ?)`,
     [
       row.sourceId,
       row.persona ?? 'main',
-      row.platform ?? 'desktop',
+      platform,
       row.sessionRef,
       row.origin,
       row.text ?? `第 ${row.turn} 轮`,
-      row.meta ?? eventMeta,
-      row.at ?? T1,
-      row.at ?? T1,
+      meta,
+      at,
+      at,
       `turn@${row.turn}`,
     ],
   )
@@ -169,6 +177,32 @@ const scope = planDigestJob({
 eq(scope.diagnostics?.effectiveTurns, 8, 'T1/T2：其他人格与其他平台的行都不计入有效轮')
 eq(scope.diagnostics?.excluded.wrongPersona, 14, 'T1：诊断记录人格不符的行数（每轮两行）')
 eq(scope.diagnostics?.excluded.wrongPlatform, 14, 'T2：诊断记录平台不符的行数（每轮两行）')
+
+// ── T2b：QQ 旧格式行（只有 timeSource 标记、没有 eventAt）不能当候选
+//
+// 第 24 轮：历史 QQ 行可能把「接收时间」写进 captured_at 却标成 event，
+// 规划器必须要求 eventAt 存在且与 captured_at 同刻，否则这类行会混进封存。
+seedProject('proj_qq_legacy')
+seedBinding('bind_qq_legacy', 'proj_qq_legacy', 'sess-qq-legacy', null)
+for (let i = 1; i <= 8; i += 1) {
+  seedTurn('sess-qq-legacy', i, 'qlegacy', {
+    platform: 'qq',
+    meta: JSON.stringify({ dsh: { timeSource: 'event' } }),
+  })
+}
+const legacyQq = planDigestJob({
+  db,
+  bindingId: 'bind_qq_legacy',
+  sessionRef: 'sess-qq-legacy',
+  personaId: 'main',
+  platform: 'qq',
+  now: new Date(T2),
+})
+eq(legacyQq.status, 'below-threshold', 'T2b：缺 eventAt 的 QQ 旧行不足以成批')
+const legacyJobs = db.get<{ n: number }>(
+  `SELECT COUNT(*) AS n FROM digest_jobs WHERE binding_id = 'bind_qq_legacy'`,
+)
+eq(legacyJobs?.n ?? -1, 0, 'T2b：缺 eventAt 的 QQ 旧行不生成摘要作业')
 
 // ── T3/T4：窗口外的行不计入
 seedProject('proj_window')
@@ -1153,6 +1187,9 @@ eq(
 
   // 走真实的 P5 擦除通道改写这条素材的正文。
   requestExternalSourceDeletion(db, { sourceId: 'src_erase1u', by: ERASE_OWNER, action: 'delete', reason: 'T31' })
+  const afterWithdrawal = completeDigestJob({ db, jobId: eraseJobId, attempts: 1, now: new Date(T2),
+    sourceIds: [], bodyJson: '{}', autoEnabled: false })
+  eq(afterWithdrawal.status, 'authorization-changed', 'T31 未提交来源列表也要复核真实封存输入')
   requestErase(db, { sourceId: 'src_erase1u', by: ERASE_OWNER })
   beginErase(db, { sourceId: 'src_erase1u', by: ERASE_OWNER })
   const eraseProof = eraseSourceContent(db, { sourceId: 'src_erase1u', by: ERASE_OWNER })

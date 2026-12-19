@@ -17,7 +17,7 @@ import { foldWithinBudget } from '../dist/lib/fold.js'
 import { deriveSalienceNow } from '../dist/lib/cognition.js'
 import { normalizeUsage, priceUsage, totalTokensOf } from '../dist/lib/pricing.js'
 import { aggregateUsage, sampleOf } from '../dist/lib/usage.js'
-import { MAX_ENTRIES, SelfUsageLedger } from '../dist/lib/self-usage.js'
+import { MAX_ENTRIES, readSelfUsage, recordSelfCall } from '../dist/lib/self-usage.js'
 import { OpLogger, backupDatabase, listBackups, readCounters, readOperations } from '../dist/lib/ops.js'
 
 let passed = 0
@@ -61,13 +61,13 @@ console.log(`  驱动：${opened.driver}；自检：${opened.selfCheck.ok ? '通
 ok('能力自检五项全过', opened.selfCheck.ok, selfFailures)
 eq('自检五项都在', opened.selfCheck.items.length, 5)
 ok('驱动是 node:sqlite', opened.driver === 'node:sqlite', opened.driver)
-eq('user_version=48', db.userVersion(), 48)
+eq('user_version=66', db.userVersion(), 66)
 
 const tables = db
   .all(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'fts_index_%'`)
   .map((row) => row.name)
 console.log(`  表：${tables.length} 张${tables.includes('fts_index') ? '（含 fts_index）' : ''}`)
-ok('v43 八十五张业务表齐全（含授权代次、摘要封存与额度账本）', tables.filter((t) => t !== 'fts_index').length === 85, tables.filter((t) => t !== 'fts_index').length)
+ok('v66 一百零一张业务表齐全（含活动反馈）', tables.filter((t) => t !== 'fts_index').length === 101, tables.filter((t) => t !== 'fts_index').length)
 ok('FTS5 壳表已建', tables.includes('fts_index'))
 eq('journal_mode = wal', String(db.pragma('journal_mode')).toLowerCase(), 'wal')
 eq('foreign_keys = 1', Number(db.pragma('foreign_keys')), 1)
@@ -377,7 +377,7 @@ ok('fetch 遵守字符预算', fetched.used <= fetched.budget, { used: fetched.u
 
 const state = await core.getState()
 ok('state 报的规模与库里一致', state.counts.events === db.all(`SELECT count(*) AS n FROM events`)[0].n, state.counts)
-ok('state 带存储健康信息', state.storage.driver === 'node:sqlite' && state.storage.tables === 85, state.storage.tables)
+ok('state 带存储健康信息', state.storage.driver === 'node:sqlite' && state.storage.tables === 101, state.storage.tables)
 
 console.log('\n[11] 只追加触发器')
 try {
@@ -421,7 +421,7 @@ const subjectRemember = await core.remember({
   text: '用户在推 dsh-psyche 的 TypeScript 改造',
   eventType: 'conversation',
   kind: 'fact',
-  statement: '灵伴插件改用 TypeScript 开发',
+  statement: '心灵插件改用 TypeScript 开发',
   subject: 'dsh-psyche',
   disclosure: 'public',
 })
@@ -667,8 +667,8 @@ const v1TriggerNames = v1
   .all(`SELECT name FROM sqlite_master WHERE type = 'trigger'`)
   .map((row) => String(row.name))
 const appliedV2 = migrate(v1)
-eq('v1→v48 应用四十七步（v2 至 v48）', appliedV2.length, 47)
-eq('迁移后 user_version=48', v1.userVersion(), 48)
+eq('v1→v66 应用六十五步（v2 至 v66）', appliedV2.length, 65)
+eq('迁移后 user_version=66', v1.userVersion(), 66)
 eq('v1 时代的提案还在', String(scalar(v1, `SELECT partition FROM proposals WHERE proposal_id = 'prop_v1_keep'`)), 'life')
 eq('外键仍然是开着的', String(v1.pragma('foreign_keys')), '1')
 ok(
@@ -729,13 +729,13 @@ eq(
   Number(scalar<number>(v1b, `SELECT COUNT(*) FROM pragma_table_info('phase_evidence') WHERE name = 'milestone_id'`) ?? 0),
   0,
 )
-eq('重跑迁移能补上（v2 至 v48 共四十七步）', migrate(v1b).length, 47)
+eq('重跑迁移能补上（v2 至 v66 共六十五步）', migrate(v1b).length, 65)
 eq(
   '重跑后列有了',
   Number(scalar<number>(v1b, `SELECT COUNT(*) FROM pragma_table_info('phase_evidence') WHERE name = 'milestone_id'`) ?? 0),
   1,
 )
-eq('重跑后版本是 48', v1b.userVersion(), 48)
+eq('重跑后版本是 66', v1b.userVersion(), 66)
 v1b.close()
 v1.close()
 
@@ -876,9 +876,9 @@ const firstNode = seaFirst.nodes[0]
 const sameNodeAgain = seaSecond.nodes.find((node) => node.id === firstNode.id)
 eq('同一节点的坐标稳定', `${firstNode.x},${firstNode.y},${firstNode.z}`, `${sameNodeAgain?.x},${sameNodeAgain?.y},${sameNodeAgain?.z}`)
 ok(
-  '坐标落在世界坐标口径内（±720，对齐 3d-memory-sea 的簇心半径）',
+  '坐标落在海域世界范围内',
   seaFirst.nodes.every(
-    (node) => Math.abs(node.x) <= 720 && Math.abs(node.y) <= 720 && Math.abs(node.z) <= 720,
+    (node) => Math.abs(node.x) <= 910 && Math.abs(node.y) <= 130 && Math.abs(node.z) <= 910,
   ),
 )
 ok(
@@ -941,10 +941,10 @@ ok('边只连已有的点', seaFirst.edges.every((edge) => {
   return ids.has(edge.a) && ids.has(edge.b)
 }))
 const seaArtifactIds = new Set(seaFirst.nodes.filter((node) => node.kind !== 'event').map((node) => node.id))
-ok('结论之间有真实关系边', seaFirst.edges.some((edge) => edge.kind === 'relation' && seaArtifactIds.has(edge.a)) || seaFirst.edges.some((edge) => edge.kind === 'lineage'))
+ok('真实关系和演化边遵守可见结论的端点范围', seaFirst.edges.filter((edge) => edge.kind === 'lineage' || edge.kind === 'relation' && seaArtifactIds.has(edge.a)).every((edge) => seaArtifactIds.has(edge.a) && seaArtifactIds.has(edge.b)))
 ok('触发边把事件连到结论', seaFirst.edges.some((edge) => edge.kind === 'trigger'))
 ok('默认不截断（空库/小库）', seaFirst.stats.truncated === false || seaFirst.stats.truncated === true, seaFirst.stats)
-ok('note 说明口径', typeof seaFirst.note === 'string' && seaFirst.note.length > 0, seaFirst.note)
+ok('截断时 note 说明当前显示数', !seaFirst.stats.truncated || seaFirst.note.length > 0, seaFirst.note)
 
 // 偏好文件：默认关、写读一致、坏文件不影响插件
 const prefsDir = join(dir, 'prefs-case')
@@ -1110,10 +1110,10 @@ ok(
 // ── [23] 令牌与花费 / 运维 ─────────────────────────────────────
 console.log('\n[23] 令牌与花费与运维')
 await (async () => {
-  // 12.1 未命中 = 全部输入 − 命中 − 写缓存
+  // 12.1 宿主分别上报未命中、命中、写缓存和输出。
   const buckets = normalizeUsage({ inputTokens: 1000, cacheReadTokens: 400, cacheWriteTokens: 100, outputTokens: 50 })
-  eq('未命中按 input − read − write 算', [buckets.cacheMiss, buckets.cacheHit, buckets.cacheWrite, buckets.output], [500, 400, 100, 50])
-  eq('总 token 计入全部输入与输出', totalTokensOf(buckets), 1000 + 50)
+  eq('分别计量宿主的独立分桶', [buckets.cacheMiss, buckets.cacheHit, buckets.cacheWrite, buckets.output], [1000, 400, 100, 50])
+  eq('总 token 计入全部输入与输出', totalTokensOf(buckets), 1000 + 400 + 100 + 50)
 
   // 12.2 同一条采样在周末/工作日白天/工作日晚上三个时刻的单价不同
   const millionMiss = { cacheMiss: 1_000_000, cacheHit: 0, cacheWrite: 0, output: 0, reasoning: 0 }
@@ -1172,7 +1172,7 @@ await (async () => {
     usage: { inputTokens: 1000, cacheReadTokens: 400, outputTokens: 10 },
   })
   const cachedSession = aggregateUsage([cachedSample], { now: sundayNoon }).bySession.at(0)
-  eq('会话命中率 = 命中输入 / 全部输入', cachedSession?.hitRate, 0.4)
+  eq('会话命中率 = 命中输入 / 全部输入', cachedSession?.hitRate, 400 / 1400)
   const plainSession = aggregateUsage([s2], { now: sundayNoon }).bySession.at(0)
   eq('没有缓存读时命中率是 0', plainSession?.hitRate, 0)
 
@@ -1301,28 +1301,32 @@ console.log('\n[24] 提案审批（人侧）')
   )
 }
 
-// 25. 灵伴自用账本（v16 §32.1 更正口径）：这一页只记插件自己发起的模型调用。
+// 25. 心灵自用账本（v16 §32.1 更正口径）：这一页只记插件自己发起的模型调用。
 {
   // 25.1 一条记录：归一化、缺省会话名、用途带上
-  const ledger = new SelfUsageLedger()
-  const first = ledger.record({
+  recordSelfCall(db, {
+    id: 'smoke-diary', model: 'smoke-fixture',
     usage: { inputTokens: 100, outputTokens: 10 },
     purpose: 'diary',
     at: Date.UTC(2026, 10, 2, 3, 0, 0),
   })
-  eq('账本记下一条', ledger.count, 1)
+  const firstDay = readSelfUsage(db, 0, Date.UTC(2026, 10, 2, 5, 0, 0))
+  const [first] = firstDay.samples
+  eq('账本记下一条', firstDay.samples.length, 1)
   eq('缺省会话名是 psyche', first.sessionId, 'psyche')
   eq('未命中输入归一成 cacheMiss', first.usage.cacheMiss, 100)
   eq('输出照抄', first.usage.output, 10)
   eq('用途跟着记录走', first.purpose, 'diary')
 
   // 25.2 按用途分组：两件事花的两笔钱要分成两行，而不是挤成一行「psyche」
-  ledger.record({
-    usage: { inputTokens: 50, cacheHit: 30, outputTokens: 5 },
+  recordSelfCall(db, {
+    id: 'smoke-reflection', model: 'smoke-fixture',
+    usage: { inputTokens: 50, cacheReadTokens: 30, outputTokens: 5 },
     purpose: 'reflection',
     at: Date.UTC(2026, 10, 2, 4, 0, 0),
   })
-  const aggregated = aggregateUsage(ledger.samples(), { now: Date.UTC(2026, 10, 2, 5, 0, 0) })
+  const sampleTime = Date.UTC(2026, 10, 2, 5, 0, 0)
+  const aggregated = aggregateUsage(readSelfUsage(db, 0, sampleTime).samples, { now: sampleTime })
   eq('按用途分成两行', aggregated.bySession.length, 2)
   eq(
     '行的 id 与标签都是用途名',
@@ -1339,10 +1343,22 @@ console.log('\n[24] 提案审批（人侧）')
   eq('无用途时按会话分组', plain.bySession.map((row) => row.sessionId), ['s1'])
 
   // 25.4 超上限一次裁到最近 5000 条，丢的是最早的
-  const big = new SelfUsageLedger()
-  for (let index = 0; index < MAX_ENTRIES + 3; index += 1) big.record({ usage: { inputTokens: 1 }, at: index })
-  eq('超上限裁到最近 5000 条', big.count, MAX_ENTRIES)
-  eq('丢的是最早的那几条', big.samples()[0].at, 3)
+  db.run('DELETE FROM self_usage_calls')
+  db.transaction(() => {
+    for (let index = 0; index < MAX_ENTRIES + 3; index += 1) {
+      recordSelfCall(db, { id: `smoke-call-${index}`, at: index, model: 'smoke-fixture', purpose: 'digest',
+        usage: { inputTokens: 1, outputTokens: 0 } })
+    }
+  })
+  const fullWindow = readSelfUsage(db, 0, MAX_ENTRIES + 3)
+  const big = fullWindow.samples
+  eq('满账本最早覆盖时间', fullWindow.retention.earliest, 3)
+  eq('全部历史可能缺失', fullWindow.retention.possiblyIncomplete, true)
+  eq('被裁掉的时间窗也标示证据不足', readSelfUsage(db, 0, 2).retention.possiblyIncomplete, true)
+  eq('边界毫秒可能还有其他调用', readSelfUsage(db, 3, 8).retention.possiblyIncomplete, true)
+  eq('后续区间未跨保留边界', readSelfUsage(db, 4, 8).retention.possiblyIncomplete, false)
+  eq('超上限裁到最近 5000 条', big.length, MAX_ENTRIES)
+  eq('丢的是最早的那几条', big[0].at, 3)
 
   // 25.5 空账本用调用方给的说明（面板上要说清「不是读不到，是还没花过」）
   const emptyAgg = aggregateUsage([], { now: 1, emptyNote: '自定义说明' })

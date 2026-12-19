@@ -6,6 +6,7 @@ import { Core } from '../packages/core/dist/store.js'
 import { OutboxStore } from '../packages/core/dist/proactive-outbox.js'
 import { OutboundService } from '../packages/core/dist/proactive-outbound-service.js'
 import { OutboxWorker } from '../packages/core/dist/proactive-outbox-worker.js'
+import { setActivityBudgetPolicy } from '../packages/core/dist/activity-budget.js'
 import { createOwnerQqConnection } from '../dist/lib/proactive-qq-runtime.js'
 import { mapQqProactiveSendResult } from '../dist/lib/qq-transport.js'
 import { oneBotFixture } from './helpers/proactive-onebot.mjs'
@@ -33,7 +34,8 @@ async function setup(transportId) {
 }
 
 console.log('[C3b] real QQ Transport / local OneBot wire faults')
-for (const [mode, expected] of [['accepted', 'sent'], ['no-echo', 'sent'], ['wrong-then-right', 'sent'],
+// QQX 只用 echo 关联主动发送。没有 echo 时不能据此确认送达，队列不得重发。
+for (const [mode, expected] of [['accepted', 'sent'], ['no-echo', 'unknown'], ['wrong-then-right', 'sent'],
   ['rejected', 'failed'], ['429', 'pending'], ['ack-lost', 'unknown'], ['late-ack', 'unknown'],
   ['disconnect', 'unknown'], ['wrong-echo', 'unknown'], ['malformed', 'unknown']]) {
   const wire = await oneBotFixture(mode)
@@ -48,6 +50,8 @@ for (const [mode, expected] of [['accepted', 'sent'], ['no-echo', 'sent'], ['wro
     const worker = new OutboxWorker({ service, outboxId: enqueued.row.outboxId, limit: 1 })
     await worker.tickOnce()
     eq(`${mode}: 结果分类`, h.store.get(enqueued.row.outboxId)?.status, expected)
+    eq(`${mode}: 共享预算结算`, h.db.get('SELECT state FROM activity_budget_runs')?.state,
+      expected === 'sent' ? 'consumed' : expected === 'unknown' ? 'unknown' : 'refunded')
     eq(`${mode}: 实际协议动作仅一次`, wire.actions.length, 1)
     const segments = wire.actions[0]?.params.message as Array<{ type: string; data?: { text?: string } }>
     eq(`${mode}: 正文为审批快照`, segments?.filter((s) => s.type === 'text').map((s) => s.data?.text ?? '').join(''), '已审批测试正文')
@@ -57,6 +61,22 @@ for (const [mode, expected] of [['accepted', 'sent'], ['no-echo', 'sent'], ['wro
     await worker.tickOnce()
     eq(`${mode}: 同一连接不重发`, wire.actions.length, 1)
     worker.stop()
+  } finally { await connection.transport.close(); h.db.close(); await wire.close() }
+}
+
+{
+  const wire = await oneBotFixture()
+  const connection = createOwnerQqConnection(wire)
+  const h = await setup(connection.transport.id)
+  try {
+    await connection.connect(1000)
+    const approval = h.enqueue('budget-denied')
+    setActivityBudgetPolicy(h.db, { actions: 0, concurrency: 1 })
+    const service = new OutboundService({ store: h.store, transport: connection.transport,
+      ownerId: 'fixture-owner', consentReader: () => granted, allowReader: () => 'allowed' })
+    await service.runOnce({ outboxId: approval.row.outboxId })
+    eq('共享额度不足时零 OneBot 发送', wire.actions.length, 0)
+    eq('预算拒绝有确定未发送结果', h.store.get(approval.row.outboxId)?.lastErrorCode, 'activity_budget_exhausted')
   } finally { await connection.transport.close(); h.db.close(); await wire.close() }
 }
 

@@ -13,11 +13,16 @@
  * 明确不做：建立 Contact 身份、接受模型传入身份、直接注入 Source/Event、
  * 在 agent 级共享可变状态里缓存当前 Contact。
  */
+import { isHostConversationMessage } from './final-check.js'
 import type { Db } from './adapter.js'
 import { randomUUID } from 'node:crypto'
 import { CODE, PsycheError } from './errors.js'
 import { composeInjection, type ComposedInjection, type ComposedStats } from './composer.js'
-import { searchFts, type FtsHit, type RecallSurface } from './fts.js'
+import { rankPersonalUse } from './recall-use.js'
+import { prioritizePersonalHit } from './memory-priority.js'
+import type { FtsHit, RecallSurface } from './fts.js'
+import { searchExpandedRecall, type ScopedRecallAliases } from './recall-query-expansion.js'
+import { rerankRecall } from './recall-diversity.js'
 import { resolveRoomId, type RecallScope } from './recall.js'
 import { surfaceOfPlatform } from './runtime-input.js'
 import {
@@ -39,6 +44,7 @@ import {
   type InjectionManifest,
   type InjectionManifestStore,
 } from './injection-manifest.js'
+import { estimateTokens } from './fold.js'
 import type { AgentLike, RuntimeInputStore, RuntimeRequestInput } from './runtime-input.js'
 
 /** DSH 消息的最小结构；只要求 role + content。 */
@@ -48,6 +54,9 @@ export interface PreStepMessage {
   [key: string]: unknown
 }
 
+/** 结构化块与原话共用的每轮估算上限，含实际发送的标签、来源标识及说明。 */
+export const RECALL_TOKEN_BUDGET = 1500
+
 export interface PreStepPosition {
   turn: number
   step: number
@@ -56,8 +65,17 @@ export interface PreStepPosition {
 export type PreStepSkipReason =
   | 'already-injected'
   | 'no-query'
+  | 'greeting'
   | 'empty'
   | 'query-too-long'
+  | 'query-too-complex'
+  | 'access-unavailable'
+
+/** Match only standalone greetings. A greeting followed by a topic still participates in recall. */
+export function isStandaloneRecallGreeting(text: string): boolean {
+  return /^(?:你好|您好|大家好|早上好|早安|下午好|晚上好|晚安|哈[啰喽]|嗨|hi|hey|hello|good (?:morning|afternoon|evening|night))[!?。.…~\s]*$/iu
+    .test(text.normalize('NFKC').trim())
+}
 
 export interface PreStepInjectionResult {
   /** 返回给 AgentLoop 的消息列表；未注入时是原数组（同一引用）。 */
@@ -88,12 +106,17 @@ export interface PreStepInjectorOptions {
   maxItems?: number
   maxChars?: number
   searchLimit?: number
+  aliases?: readonly (readonly string[])[]
+  scopedAliases?: readonly ScopedRecallAliases[]
   label?: string
   /**
    * R4-B：回执数据目录。不传则不写回执（单测/无盘路径）；
    * 传了就必须有可写的 `secret/recall-hmac.key`，写失败只 warn、不影响注入。
    */
-  receipt?: { dataDir: string }
+  receipt?: {
+    dataDir: string
+    onError?: (stage: 'create' | 'complete', error: unknown) => void
+  }
 }
 
 const DEFAULT_SEARCH_LIMIT = 12
@@ -107,9 +130,11 @@ const DEFAULT_SEARCH_LIMIT = 12
  * 不看正文——用户自己贴一张长得像注入块的消息仍然是真实输入。
  */
 function isInjectionMessage(message: Record<string, unknown>): boolean {
-  const source = message.source as { psyche?: { injection?: string } } | undefined
-  if (source?.psyche?.injection === 'memory-context') return true
-  return String(message.id ?? '').startsWith('msg_psyche_')
+  const source = message.source as { kind?: string; psyche?: { injection?: string } } | undefined
+  if (isHostConversationMessage(message)) return false
+  if (source?.psyche?.injection === 'memory-context' || source?.psyche?.injection === 'conversation-recall') return true
+  // A retired runtime-context can still contain other plugins' sections.
+  return (!source?.kind || source.kind === 'psyche-memory') && String(message.id ?? '').startsWith('msg_psyche_')
 }
 
 /**
@@ -172,7 +197,7 @@ export const INJECTION_PREAMBLE =
  */
 export function buildInjectionText(
   request: RuntimeRequestInput | null,
-  composed: ComposedInjection,
+  composed: Pick<ComposedInjection, 'items'>,
   position: PreStepPosition,
   requestIdOverride?: string,
 ): string {
@@ -217,8 +242,10 @@ export class PreStepInjector {
   readonly #maxItems: number | undefined
   readonly #maxChars: number | undefined
   readonly #searchLimit: number
+  readonly #aliases: readonly (readonly string[])[]
+  readonly #scopedAliases: readonly ScopedRecallAliases[]
   readonly #label: string | undefined
-  readonly #receipt: { dataDir: string } | undefined
+  readonly #receipt: PreStepInjectorOptions['receipt']
   #receiptKey: RecallKey | null = null
   readonly #lastTurn = new WeakMap<object, number>()
 
@@ -229,6 +256,8 @@ export class PreStepInjector {
     this.#maxItems = options.maxItems
     this.#maxChars = options.maxChars
     this.#searchLimit = options.searchLimit ?? DEFAULT_SEARCH_LIMIT
+    this.#aliases = options.aliases ?? []
+    this.#scopedAliases = options.scopedAliases ?? []
     this.#label = options.label
     this.#receipt = options.receipt
   }
@@ -325,9 +354,8 @@ export class PreStepInjector {
       return runId
     } catch (error) {
       // 回执是审计，不是注入的前置条件；写不进去也要让注入继续。
-      console.warn(
-        `[psyche] pre-step 回执未写入：${error instanceof Error ? error.message : String(error)}`,
-      )
+      if (this.#receipt?.onError) this.#receipt.onError('create', error)
+      else console.warn('[psyche] pre-step 回执未写入')
       return null
     }
   }
@@ -342,6 +370,7 @@ export class PreStepInjector {
     hits: ReadonlyArray<{ artifactId: string; revision: number }>,
     composed: ComposedInjection | null,
     abstained: boolean,
+    requestId?: string,
   ): void {
     try {
       const items = composed?.items ?? []
@@ -368,6 +397,7 @@ export class PreStepInjector {
         }
       })
       backfillRecallComposition(this.#db, runId, rows, 'completed', {
+        requestId,
         matchedCount: hits.length,
         eligibleCount: hits.length,
         returnedCount: items.length,
@@ -375,9 +405,8 @@ export class PreStepInjector {
       })
     } catch (error) {
       // 回填失败保持 pending，下次启动会被标 interrupted——不能把半截回执当结论。
-      console.warn(
-        `[psyche] pre-step 回执回填未完成：${error instanceof Error ? error.message : String(error)}`,
-      )
+      if (this.#receipt?.onError) this.#receipt.onError('complete', error)
+      else console.warn('[psyche] pre-step 回执回填未完成')
     }
   }
 
@@ -388,8 +417,15 @@ export class PreStepInjector {
    * @param messages - 本 step 即将进入模型的消息。
    * @param position - DSH 提供的 turn/step。
    */
-  inject(agent: AgentLike, messages: PreStepMessage[], position: PreStepPosition): PreStepInjectionResult {
+  inject(
+    agent: AgentLike, messages: PreStepMessage[], position: PreStepPosition,
+    access?: { scope: RecallScope; isCurrent(): boolean } | null,
+  ): PreStepInjectionResult {
     const request = this.#runtimeInputs.requestFor(agent, position)
+    if (access === null || access?.isCurrent() === false) return {
+      messages, injected: false, skipped: 'access-unavailable', abstained: true,
+      requestId: request?.requestId ?? null, composed: null, stats: null, manifest: null,
+    }
     // C2：canonical 会话标识只算一次——回执写入、注入消息的 runId 关联、
     // 只读接口的授权校验必须用同一个值，不能在几处各自兜底。
     const sessionRef =
@@ -410,11 +446,11 @@ export class PreStepInjector {
     }
 
     const query = lastUserText(messages)
-    if (query === null) {
+    if (query === null || isStandaloneRecallGreeting(query)) {
       return {
         messages,
         injected: false,
-        skipped: 'no-query',
+        skipped: query === null ? 'no-query' : 'greeting',
         abstained: false,
         requestId: request?.requestId ?? null,
         composed: null,
@@ -425,39 +461,37 @@ export class PreStepInjector {
 
     // 没有绑定时 scope 为空：Composer 只放行「无 Contact 绑定」的全局记忆，
     // 不会因为「不知道是谁」就把私有记忆当全局。
-    const roomId = request === null ? null : resolveRoomId(this.#db, request.platform, request.groupId ?? null)
+    const roomId = access
+      ? resolveRoomId(this.#db, access.scope.platform, access.scope.groupId ?? null)
+      : request === null ? null : resolveRoomId(this.#db, request.platform, request.groupId ?? null)
     // 允许域由可信运行表面决定，不由「请求快照是否存在」决定：
     // 桌面/Web/System 是个人表面；QQ 群聊即使带着发送者 contactId，也只允许该 Room 的 group 域。
     const surface: RecallSurface | undefined =
-      request === null ? undefined : surfaceOfPlatform(request.platform, request.groupId)
-    const scope =
+      access?.scope.surface ?? (request === null ? undefined : surfaceOfPlatform(request.platform, request.groupId))
+    const scope: RecallScope = access ? { ...access.scope, roomId } :
       request === null
         ? {}
         : { contactId: request.contactId, channel: request.platform, roomId, surface }
 
-    let hits
+    let hits: FtsHit[]
+    let coverage: ReadonlyMap<string, ReadonlySet<number>>
     try {
       // R3.1：Scope（含来源域 Channel/Group）在 SQL 里先过滤（LIMIT 之前），
       // Composer 只做回库二次确认，不再承担可见性判定。
-      hits = searchFts(this.#db, query, {
-        limit: this.#searchLimit,
-        scope: {
-          contactId: scope.contactId ?? null,
-          roomId,
-          surface,
-        },
-      })
+      const result = searchExpandedRecall(this.#db, query, { limit: this.#searchLimit, scope }, this.#aliases, true, this.#scopedAliases)
+      hits = result.hits
+      coverage = result.coverage
     } catch (error) {
-      if (error instanceof PsycheError && error.code === CODE.queryTooLong) {
-        // 排查用：把真实查询与长度打出来，确认不是「上一轮注入块被当成查询」。
+      if (error instanceof PsycheError && (error.code === CODE.queryTooLong || error.code === CODE.queryTooComplex)) {
+        // 长度足以诊断输入上限，日志不保留用户原文。
         console.warn(
-          '[psyche][debug] pre-step query-too-long',
-          JSON.stringify({ queryLength: Array.from(query).length, head: query.slice(0, 40), error: error.message }),
+          '[psyche][debug] pre-step query limit',
+          JSON.stringify({ queryLength: Array.from(query).length, error: error.message }),
         )
         return {
           messages,
           injected: false,
-          skipped: 'query-too-long',
+          skipped: error.code === CODE.queryTooLong ? 'query-too-long' : 'query-too-complex',
           abstained: false,
           requestId: request?.requestId ?? null,
           composed: null,
@@ -495,11 +529,19 @@ export class PreStepInjector {
     }
 
     // Composer 仍做二次校验（候选字段不可信），但候选池已经在 SQL 里按 Scope 收过。
+    const requestId = request?.requestId ?? newInjectionRequestId()
+    const personal = surface === 'personal' && scope.platform !== 'qq' && scope.qqAccountId === undefined &&
+      scope.allowPersonal !== false && access?.isCurrent() !== false
+    const ranked = personal
+      ? prioritizePersonalHit(this.#db, rankPersonalUse(this.#db, hits), this.#maxChars ?? 800) : hits
+    const ordered = coverage.size === 0 ? ranked : rerankRecall(this.#db,
+      ranked.map(hit => ({ ...hit, artifact_id: hit.artifactId })), ranked.length, { diversify: false, coverage }).items
     const composed = composeInjection(
       this.#db,
-      hits.map((hit) => ({ artifactId: hit.artifactId, revision: hit.revision })),
+      ordered.map((hit) => ({ artifactId: hit.artifactId, revision: hit.revision })),
       scope,
       {
+        fitsRequest: items => estimateTokens(buildInjectionText(request, { items }, position, requestId)) <= RECALL_TOKEN_BUDGET,
         ...(this.#maxItems === undefined ? {} : { maxItems: this.#maxItems }),
         ...(this.#maxChars === undefined ? {} : { maxChars: this.#maxChars }),
         ...(this.#label === undefined ? {} : { label: this.#label }),
@@ -521,11 +563,11 @@ export class PreStepInjector {
     }
 
     // 无绑定时也要有可追溯的注入 id；有绑定时沿用请求 id。
-    const requestId = request?.requestId ?? newInjectionRequestId()
     const content = buildInjectionText(request, composed, position, requestId)
     const sessionId =
       typeof agent.id === 'string' && agent.id.length > 0 ? agent.id : agent.session?.id ?? null
     const manifest = createInjectionManifest({
+      ...(pendingRunId === null ? {} : { runId: pendingRunId }),
       requestId,
       sessionId,
       turn: position.turn,
@@ -537,6 +579,7 @@ export class PreStepInjector {
       // 最终检查才能确认「请求到达 Provider 时仍是同一个可信绑定」。
       surface: surface ?? null,
       roomId,
+      ...(access && scope.qqAccountId ? { access: { accountId: scope.qqAccountId, isCurrent: access.isCurrent } } : {}),
       purpose: request?.purpose ?? null,
       items: composed.items.map((item) => ({
         artifactId: item.artifactId,
@@ -547,7 +590,7 @@ export class PreStepInjector {
     })
     this.#manifests?.register(manifest)
     this.#lastTurn.set(key, position.turn)
-    if (pendingRunId !== null) this.#backfillReceipt(pendingRunId, hits, composed, false)
+    if (pendingRunId !== null) this.#backfillReceipt(pendingRunId, hits, composed, false, requestId)
     // DSH 的 message 是 {id, role, content: [{type:'text',text}], source:{kind}}，
     // 不是 OpenAI 的 {role, content: string}；缺 source 会让 agent-loop 的
     // `message.source.kind` 直接崩掉（R6 真实宿主踩到）。
@@ -570,7 +613,7 @@ export class PreStepInjector {
         form: 'notice',
         summary: `记忆上下文 · ${composed.items.length} 条`,
         // C2：runId 是注入消息与 pre-step 回执之间唯一的稳定关联键。
-        // requestId 只做追踪（回执侧原本恒为 null），不能拿来配对。
+        // requestId 仅复核本次模型请求，不能单独拿来配对。
         psyche: {
           injection: 'memory-context',
           requestId,
@@ -586,16 +629,7 @@ export class PreStepInjector {
     // C2：识别只看可信来源标识（source.psyche / 旧版 id 前缀），**不再看正文**。
     // 正文可以被用户复制、被第三方插件伪造；按块头文本清理会把「用户自己发的
     // 同样文本」也删掉，这正是 C2 要禁止的「凭正文猜来源」。
-    const history = messages.filter((message) => {
-      const id = (message as { id?: unknown }).id
-      if (typeof id === 'string' && id.startsWith('msg_psyche_')) return false
-      const source = (message as { source?: unknown }).source
-      if (source !== null && typeof source === 'object') {
-        const marker = (source as { psyche?: unknown }).psyche
-        if (marker !== null && typeof marker === 'object' && (marker as { injection?: unknown }).injection === 'memory-context') return false
-      }
-      return true
-    })
+    const history = messages.filter(message => !isInjectionMessage(message as Record<string, unknown>))
     return {
       messages: [...history, injectedMessage],
       injected: true,

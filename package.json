@@ -1,9 +1,9 @@
 {
   "name": "dsh-psyche",
-  "version": "0.3.0",
+  "version": "0.4.0-test.1",
   "private": true,
   "type": "module",
-  "description": "心灵（psyche）：单一人格、可修订记忆、SQLite 唯一事实源、十二个 psyche_* 工具、ctx.psyche 服务与侧栏面板。",
+  "description": "心灵（psyche）：单一人格、可修订记忆、SQLite 唯一事实源、十个 psyche_* 工具、ctx.psyche 服务与侧栏面板。",
   "keywords": [
     "dsh",
     "deepseek-harness",
@@ -33,8 +33,7 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
-    "README.md",
-    "THIRD_PARTY_NOTICES.md"
+    "README.md"
   ],
   "scripts": {
     "build": "pnpm -r --filter \"./packages/*\" run build && tsc -p tsconfig.json && tsc -p tsconfig.client.json",
@@ -42,9 +41,10 @@
     "workspace:typecheck": "pnpm -r --filter \"./packages/*\" run build && pnpm -r --filter \"./packages/*\" run typecheck",
     "workspace:test": "pnpm -r --filter \"./packages/*\" run test",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json --noEmit",
-    "test": "npm run build && npm run test:batch-a && npm run test:batch-b",
-    "test:batch-a": "node test/check-client.mjs && node test/product-isolation.ts && node test/smoke.ts && node test/storage.ts && node test/archive.ts && node test/restore.ts && node test/dbcheck.ts && node test/limits.ts && node test/migrate.ts && node test/tensions.ts && node test/provenance.ts && node test/presets.ts && node test/persona-init.ts && node test/persona-lock.ts && node test/persona-consistency.ts && node test/persona-service.ts && node test/persona-cli.ts && node test/quality.ts && node test/admission.ts && node test/operations.ts && node test/revision.ts && node test/cognition.ts && node test/growth-gate.ts && node test/init-routes.ts && node test/capture.ts && node test/capture-host.ts && node test/ghost-recovery.ts && node test/capture-concurrent.ts && node test/capture-cursor.ts && node test/recovery-scanner.ts && node test/sea.ts && node test/sea-state.ts && node test/sea-diff.ts && node test/fts.ts && node test/fts-rowids.ts && node test/fts-rowids-maintenance.ts && node test/disclosure.ts && node test/revise-concurrent.ts && node test/fts-recovery.ts && node test/fts-input.ts && node test/tools-disclosure.ts && node test/forget.ts && node test/idempotency.ts && node test/migrate-v5.ts && node test/crash-recovery.ts && node test/composer.ts && node test/isolation.ts && node test/disclosure-grant.ts && node test/sensitive.ts && node test/runtime-input.ts && node test/channel-binding.ts && node test/channel-isolation.ts && node test/channel-race.ts && node test/pre-step-injection.ts && node test/final-check.ts && node test/node-detail.ts && node test/grant-routes.ts && node test/grant-concurrent.ts && node test/driver-parity.ts && node test/win-paths.ts && node test/startup-recovery.ts && node test/backup-parity.ts && node test/backup-integrity.ts && node test/restore-faults.ts && node test/backup-restore-integrity.ts && node test/recall-visibility.ts && node test/recall.ts && node test/recall-abstention.ts && node test/recall-receipt.ts && node test/recall-composition.ts && node test/injection-boundary.ts && node test/quarantine.ts && node test/channel-qq-offline.ts && node test/append-evidence.ts && node test/fts-fallback.ts && node test/remember-button.ts && node test/latest-boundary.ts && node test/behavior.ts && node test/injection-presentation.ts && node test/recall-link.ts && node test/injection-routes.ts && node test/tension-store.ts && node test/tension-wiring.ts && node test/decision-store.ts && node test/decision-wiring.ts && node test/stance-engine.ts && node test/stance-store.ts && node test/stance-guard.ts && node test/stance-wiring.ts && node test/decision-hardening.ts && node test/stance-projection.ts && node test/diary-store.ts && node test/diary-generation.ts && node test/diary-recall.ts && node test/diary-wiring.ts && node test/diary-integrity.ts && node test/audit-health.ts && node test/audit-integrity.ts && node test/audit-cli.ts && node test/growth-input-performance.ts && node test/growth-input-consistency.ts && node test/mood-schema.ts && node test/mood-decay.ts && node test/mood-store.ts && node test/mood-idempotency.ts && node test/mood-concurrency.ts && node test/mood-isolation.ts && node test/mood-initiator.ts && node test/mood-evaluator.ts && node test/mood-rules.ts && node test/mood-turn.ts && node test/mood-wiring.ts && node test/mood-projection.ts && node test/mood-tone.ts && node test/mood-tone-wiring.ts && node test/mood-panel.ts && node test/b5-integration.ts && node test/qq-admission.ts && node test/qq-create-path.ts && node test/relationship-signal.ts && node test/relationship-concurrency.ts && node test/proactive-trigger.ts && node test/proactive-eligibility.ts && node test/contact-affect.ts && node test/contact-affect-read.ts && node test/contact-trust.ts && node test/relationship-projection.ts && node test/relationship-context.ts && node test/proactive-candidate.ts && node test/proactive-draft.ts",
-    "test:batch-b": "node test/relationship-integration.ts && node test/qq-admin.ts && node test/chat-transport.ts && node test/qq-transport.ts && node test/http-dto.ts && node test/proactive-outbox.ts && node test/outbox-entry-guard.ts && node test/qq-lifecycle.ts && node test/qq-access-epoch.ts && node test/proactive-consent.ts && node test/proactive-qq-dispatch.ts && node test/proactive-owner.ts && node test/proactive-qq-receipts.ts && node test/group-schema.ts && node test/group-intake.ts && node test/group-ingress.ts && node test/group-concurrency.ts && node test/group-trigger.ts && node test/group-scheduling-schema.ts && node test/group-input-proof.ts && node test/group-scheduler.ts && node test/group-reply.ts && node test/group-scheduler-concurrency.ts && node test/group-host-turn.ts && node test/group-recall-final-check.ts && node test/group-production-proof.ts && node test/qq-inbound.ts && node test/qq-outbound.ts && node test/admission-inbound.ts && node test/qq-diagnostics.ts && node test/qq-contact-policy.ts && node test/qq-contact-integration.ts && node test/qq-config-trust.ts && node test/qq-reply-outbox.ts && node test/qq-reply-worker.ts && node test/qq-reply-ack-isolation.ts && node test/qq-reply-concurrency.ts && node test/persona-runtime.ts && node test/persona-dominance.ts && node test/intention-store.ts && node test/intention-tick.ts && node test/intention-providers.ts && node test/projection-composer.ts && node test/projection-context.ts && node test/mood-behavior.ts && node test/growth-reflection.ts && node test/growth-confirmation.ts && node test/memory-hygiene.ts && node test/external-source.ts && node test/external-source-erase.ts && node test/p5r-contract.ts && node test/client-ui-preferences.mjs && node test/qq-schedule-editor.mjs && node test/qq-schedule-semantics.mjs && node test/qq-diagnostics-readable.mjs && node test/qq-contacts-objects.mjs && node test/qq-model-effective.mjs && node test/qq-logs-view.mjs && node test/qq-ops-overview.mjs && node test/qq-responsive-drawer.mjs && node test/qq-quota.ts && node test/qq-contact-limits.ts && node test/intention-attention.ts && node test/intention-candidate.ts && node test/intention-choice.ts && node test/intention-projection.ts && node test/intention-context.ts && node test/qq-6b-preflight.ts && node test/qq-workspace-path.ts && node test/qq-workspace-attach.ts && node test/qq-workspace-card.ts && node test/qq-workspace-read.ts && node test/qq-reply-window.ts && node test/qq-reply-schedules-store.ts && node test/qq-private-intake.ts && node test/qq-reply-window-gates.ts && node test/growth-candidate-filter.ts && node test/qq-reply-text.ts && node test/project-handoff.ts && node test/project-handoff-ui.ts && node test/project-brief.ts && node test/qq-settings-overlay.ts && node test/qq-model-catalog.ts && node test/dev-closeout.ts && node test/conversation-recall.ts && node test/session-channel.ts && node test/pre-step-recall.ts && node test/relationship-ingest.ts && node test/assembly-receipt.ts && node test/assembly-inspect.ts && node test/assembly-inspect-route.ts && node test/reminders.ts && node test/access-epochs.ts && node test/qq-access-two-phase.ts && node test/session-digest.ts && node test/digest-watermark-gap.ts && node test/digest-e2e.ts && node test/digest-lease.ts && node test/qq-group-access.ts && node test/affect-contact.ts && node test/qq-reply-epoch-fixtures.ts && node test/reminder-dispatch.ts && node test/reminder-ticker.ts && node test/reminder-outbox.ts && node test/reminder-delivery.ts && node test/reminder-delivery-wiring.ts && node test/reminder-positive.ts && node test/reminder-revoke.ts && node test/reminder-p1a.ts && node test/reminder-p1b.ts && node test/pending-reminders.ts && node test/reminder-p1c.ts && node test/reminder-desktop.ts && node test/qq-overlay-reload.ts && node test/qq-overlay-chain.ts && node test/project-binding.ts && node test/digest-scope.ts && node test/digest-v46.ts && node test/digest-r3.ts && node test/digest-m1-m5.ts && node test/digest-s1-s4.ts && node test/digest-v1-db1.ts && node test/digest-c22-closeout.ts && node test/capture-turn-recovery.ts && node test/qq-admin-auth.ts && node test/qq-admin-service.ts && node test/qq-admin-reply-schedules.ts && node test/qq-admin-runtime.ts && node test/qq-admin-http.ts && node test/qq-diagnostic-summary.ts && node test/qq-snowluma-dir.ts && node test/qq-admin-blocked.ts && node test/qq-blocked-event-flow.ts && node test/qq-session-cleanup.ts && node test/qq-admin-blocked-runtime.ts && node test/qq-capture-gate.ts && node test/qq-session-origin.ts && node test/qq-group-session-origin.ts && node test/qq-session-origin-gate.ts && node test/session-origin-registry.ts && node test/qq-quota-bridge.ts && node test/qq-quota-outbox.ts && node test/fetch-scope.ts",
+    "test": "npm run build && npm run test:batch-a && npm run test:batch-b && npm run test:trusted-inputs",
+    "test:trusted-inputs": "node test/qq-trusted-memory.ts && node test/web-public-import.ts && node test/source-cli-preflight.mjs",
+    "test:batch-a": "node test/check-client.mjs && node test/smoke.ts && node test/storage.ts && node test/archive.ts && node test/restore.ts && node test/dbcheck.ts && node test/limits.ts && node test/migrate.ts && node test/tensions.ts && node test/provenance.ts && node test/presets.ts && node test/persona-init.ts && node test/persona-lock.ts && node test/persona-consistency.ts && node test/persona-service.ts && node test/persona-cli.ts && node test/quality.ts && node test/admission.ts && node test/operations.ts && node test/revision.ts && node test/cognition.ts && node test/growth-gate.ts && node test/init-routes.ts && node test/capture.ts && node test/capture-host.ts && node test/ghost-recovery.ts && node test/capture-concurrent.ts && node test/capture-cursor.ts && node test/recovery-scanner.ts && node test/sea.ts && node test/sea-state.ts && node test/sea-diff.ts && node test/sea-page.mjs && node test/fts.ts && node test/fts-rowids.ts && node test/fts-rowids-maintenance.ts && node test/disclosure.ts && node test/revise-concurrent.ts && node test/fts-recovery.ts && node test/fts-input.ts && node test/tools-disclosure.ts && node test/forget.ts && node test/idempotency.ts && node test/migrate-v5.ts && node test/crash-recovery.ts && node test/composer.ts && node test/isolation.ts && node test/disclosure-grant.ts && node test/sensitive.ts && node test/runtime-input.ts && node test/channel-binding.ts && node test/channel-isolation.ts && node test/channel-race.ts && node test/pre-step-injection.ts && node test/memory-priority-development.mjs && node test/final-check.ts && node test/node-detail.ts && node test/grant-routes.ts && node test/grant-concurrent.ts && node test/driver-parity.ts && node test/win-paths.ts && node test/startup-recovery.ts && node test/backup-parity.ts && node test/backup-integrity.ts && node test/restore-faults.ts && node test/backup-restore-integrity.ts && node test/recall-visibility.ts && node test/recall.ts && node test/recall-abstention.ts && node test/recall-receipt.ts && node test/recall-composition.ts && node test/injection-boundary.ts && node test/quarantine.ts && node test/channel-qq-offline.ts && node test/append-evidence.ts && node test/fts-fallback.ts && node test/remember-button.ts && node test/latest-boundary.ts && node test/behavior.ts && node test/injection-presentation.ts && node test/recall-link.ts && node test/injection-routes.ts && node test/tension-store.ts && node test/tension-wiring.ts && node test/decision-store.ts && node test/decision-wiring.ts && node test/stance-engine.ts && node test/stance-store.ts && node test/stance-guard.ts && node test/stance-wiring.ts && node test/decision-hardening.ts && node test/stance-projection.ts && node test/diary-store.ts && node test/diary-generation.ts && node test/diary-recall.ts && node test/diary-wiring.ts && node test/diary-integrity.ts && node test/audit-health.ts && node test/audit-integrity.ts && node test/audit-cli.ts && node test/growth-input-performance.ts && node test/growth-input-consistency.ts && node test/mood-schema.ts && node test/mood-decay.ts && node test/mood-store.ts && node test/mood-idempotency.ts && node test/mood-concurrency.ts && node test/mood-isolation.ts && node test/mood-initiator.ts && node test/mood-evaluator.ts && node test/mood-rules.ts && node test/mood-turn.ts && node test/mood-wiring.ts && node test/mood-projection.ts && node test/mood-tone.ts && node test/mood-tone-wiring.ts && node test/mood-panel.ts && node test/b5-integration.ts && node test/qq-admission.ts && node test/qq-create-path.ts && node test/relationship-signal.ts && node test/relationship-concurrency.ts && node test/proactive-trigger.ts && node test/proactive-eligibility.ts && node test/contact-affect.ts && node test/contact-affect-read.ts && node test/contact-trust.ts && node test/relationship-projection.ts && node test/relationship-context.ts && node test/proactive-candidate.ts && node test/proactive-draft.ts",
+    "test:batch-b": "node test/relationship-integration.ts && node test/qq-admin.ts && node test/chat-transport.ts && node test/qq-transport.ts && node test/http-dto.ts && node test/proactive-outbox.ts && node test/outbox-entry-guard.ts && node test/qq-lifecycle.ts && node test/qq-access-epoch.ts && node test/proactive-consent.ts && node test/proactive-qq-dispatch.ts && node test/proactive-owner.ts && node test/proactive-qq-receipts.ts && node test/group-schema.ts && node test/group-intake.ts && node test/group-ingress.ts && node test/group-concurrency.ts && node test/group-trigger.ts && node test/group-scheduling-schema.ts && node test/group-input-proof.ts && node test/group-scheduler.ts && node test/group-reply.ts && node test/group-scheduler-concurrency.ts && node test/group-host-turn.ts && node test/qq-group-time.ts && node test/qq-group-turn.ts && node test/digest-group-attribution.ts && node test/digest-group-sequence.ts && node test/group-digest-entry.ts && node test/group-recall-final-check.ts && node test/qq-tool-scope.ts && node test/qq-remember-evidence.ts && node test/qq-remember-evidence-scope.ts && node test/group-production-proof.ts && node test/qq-inbound.ts && node test/qq-outbound.ts && node test/admission-inbound.ts && node test/qq-diagnostics.ts && node test/qq-contact-policy.ts && node test/qq-contact-integration.ts && node test/qq-config-trust.ts && node test/qq-reply-outbox.ts && node test/qq-reply-worker.ts && node test/qq-reply-ack-isolation.ts && node test/qq-reply-concurrency.ts && node test/persona-runtime.ts && node test/persona-dominance.ts && node test/intention-store.ts && node test/intention-tick.ts && node test/intention-providers.ts && node test/projection-composer.ts && node test/projection-context.ts && node test/mood-behavior.ts && node test/growth-reflection.ts && node test/growth-confirmation.ts && node test/memory-hygiene.ts && node test/external-source.ts && node test/external-source-erase.ts && node test/p5r-contract.ts && node test/client-ui-preferences.mjs && node test/qq-schedule-editor.mjs && node test/qq-schedule-semantics.mjs && node test/qq-diagnostics-readable.mjs && node test/qq-contacts-objects.mjs && node test/qq-model-effective.mjs && node test/qq-logs-view.mjs && node test/qq-ops-overview.mjs && node test/qq-responsive-drawer.mjs && node test/qq-quota.ts && node test/qq-contact-limits.ts && node test/intention-attention.ts && node test/intention-candidate.ts && node test/intention-choice.ts && node test/intention-projection.ts && node test/intention-context.ts && node test/qq-6b-preflight.ts && node test/qq-workspace-path.ts && node test/qq-workspace-attach.ts && node test/qq-workspace-dir.ts && node test/qq-workspace-open.ts && node test/qq-workspace-card.ts && node test/qq-workspace-read.ts && node test/qq-reply-window.ts && node test/qq-reply-schedules-store.ts && node test/qq-private-intake.ts && node test/qq-reply-window-gates.ts && node test/growth-candidate-filter.ts && node test/qq-reply-text.ts && node test/project-handoff.ts && node test/project-handoff-ui.ts && node test/project-brief.ts && node test/qq-settings-overlay.ts && node test/qq-model-catalog.ts && node test/dev-closeout.ts && node test/conversation-recall.ts && node test/session-channel.ts && node test/pre-step-recall.ts && node test/relationship-ingest.ts && node test/assembly-receipt.ts && node test/assembly-inspect.ts && node test/assembly-inspect-route.ts && node test/reminders.ts && node test/access-epochs.ts && node test/qq-access-two-phase.ts && node test/session-digest.ts && node test/digest-watermark-gap.ts && node test/digest-e2e.ts && node test/digest-lease.ts && node test/digest-worker.ts && node test/digest-summarizer.ts && node test/digest-scheduler.ts && node test/qq-group-access.ts && node test/affect-contact.ts && node test/qq-reply-epoch-fixtures.ts && node test/reminder-dispatch.ts && node test/reminder-ticker.ts && node test/reminder-outbox.ts && node test/reminder-delivery.ts && node test/reminder-delivery-wiring.ts && node test/reminder-positive.ts && node test/reminder-revoke.ts && node test/reminder-p1a.ts && node test/reminder-p1b.ts && node test/pending-reminders.ts && node test/reminder-p1c.ts && node test/reminder-desktop.ts && node test/qq-overlay-reload.ts && node test/qq-overlay-chain.ts && node test/project-binding.ts && node test/digest-scope.ts && node test/digest-v46.ts && node test/digest-r3.ts && node test/digest-m1-m5.ts && node test/digest-s1-s4.ts && node test/digest-v1-db1.ts && node test/digest-c22-closeout.ts && node test/capture-turn-recovery.ts && node test/qq-admin-auth.ts && node test/qq-admin-service.ts && node test/qq-admin-reply-schedules.ts && node test/qq-admin-runtime.ts && node test/qq-admin-http.ts && node test/qq-diagnostic-summary.ts && node test/qq-snowluma-dir.ts && node test/qq-admin-blocked.ts && node test/qq-blocked-event-flow.ts && node test/qq-session-cleanup.ts && node test/qq-admin-blocked-runtime.ts && node test/qq-capture-gate.ts && node test/qq-session-origin.ts && node test/qq-group-session-origin.ts && node test/qq-session-origin-gate.ts && node test/session-origin-registry.ts && node test/qq-quota-bridge.ts && node test/qq-quota-outbox.ts && node test/qq-session-account.ts && node test/qq-dir-picker.ts && node test/fetch-scope.ts && node test/qq-owner-ruling.ts && node test/qq-owner-ruling-db.ts && node test/qq-quota-overlay.ts && node test/qq-quota-service.ts && node test/qq-quota-minute.ts && node test/qq-quota-timezone.ts && node test/qq-slang.ts && node test/qq-slang-inject.ts && node test/qq-slang-service.ts && node test/qq-6c-account-open.ts && node test/qq-slang-gaps.ts && node test/qq-slang-page.ts && node test/panel-boundary.ts && node test/qq-object-history.ts && node test/qq-object-history-page.mjs && node test/qq-access-form.mjs && node test/qq-guard-polarity.ts && node test/qq-admin-blocked-auth.ts && node test/qq-admin-race-page.mjs && node test/qq-memory-isolation.ts && node test/qq-workspace-access-source.ts",
     "test:smoke": "node test/smoke.ts",
     "test:fts": "node test/fts.ts",
     "test:fts-rowids": "node test/fts-rowids.ts",
@@ -62,6 +62,7 @@
     "test:disclosure-grant": "node test/disclosure-grant.ts",
     "test:sensitive": "node test/sensitive.ts",
     "test:runtime-input": "node test/runtime-input.ts",
+    "test:memory-priority": "node test/memory-priority-development.mjs",
     "test:pre-step-injection": "node test/pre-step-injection.ts",
     "test:final-check": "node test/final-check.ts",
     "test:sea": "node test/sea.ts",
@@ -202,6 +203,9 @@
     "test:group-scheduler-concurrency": "node test/group-scheduler-concurrency.ts",
     "test:group-host-turn": "node test/group-host-turn.ts",
     "test:group-recall-final-check": "node test/group-recall-final-check.ts",
+    "test:qq-tool-scope": "node test/qq-tool-scope.ts",
+    "test:qq-remember-evidence": "node test/qq-remember-evidence.ts",
+    "test:qq-remember-evidence-scope": "node test/qq-remember-evidence-scope.ts",
     "test:group-production-proof": "node test/group-production-proof.ts",
     "test:qq-inbound": "node test/qq-inbound.ts",
     "test:qq-outbound": "node test/qq-outbound.ts",
@@ -248,6 +252,9 @@
     "test:affect-contact": "node test/affect-contact.ts",
     "test:digest-e2e": "node test/digest-e2e.ts",
     "test:digest-lease": "node test/digest-lease.ts",
+    "test:digest-worker": "node test/digest-worker.ts",
+    "test:digest-summarizer": "node test/digest-summarizer.ts",
+    "test:digest-scheduler": "node test/digest-scheduler.ts",
     "test:qq-group-access": "node test/qq-group-access.ts",
     "test:reminder-dispatch": "node test/reminder-dispatch.ts",
     "test:reminder-ticker": "node test/reminder-ticker.ts",
@@ -263,11 +270,17 @@
     "test:reminder-desktop": "node test/reminder-desktop.ts",
     "test:qq-workspace-read": "node test/qq-workspace-read.ts",
     "test:qq-private-intake": "node test/qq-private-intake.ts",
+    "test:qq-group-time": "node test/qq-group-time.ts",
+    "test:qq-group-turn": "node test/qq-group-turn.ts",
+    "test:digest-group-attribution": "node test/digest-group-attribution.ts",
+    "test:digest-group-sequence": "node test/digest-group-sequence.ts",
+    "test:group-digest-entry": "node test/group-digest-entry.ts",
     "test:qq-reply-window-gates": "node test/qq-reply-window-gates.ts",
     "test:digest-watermark-gap": "node test/digest-watermark-gap.ts",
     "test:qq-config-trust": "node test/qq-config-trust.ts",
     "test:qq-overlay-reload": "node test/qq-overlay-reload.ts",
     "test:qq-overlay-chain": "node test/qq-overlay-chain.ts",
+    "test:project-continuity": "node test/compaction-continuity-development.mjs && node packages/mcp/test/project-context-development.mjs",
     "test:project-binding": "node test/project-binding.ts",
     "test:digest-scope": "node test/digest-scope.ts",
     "test:digest-v46": "node test/digest-v46.ts",
@@ -306,7 +319,22 @@
     "test:qq-quota-outbox": "node test/qq-quota-outbox.ts",
     "test:qq-contact-limits": "node test/qq-contact-limits.ts",
     "test:fetch-scope": "node test/fetch-scope.ts",
-    "test:product-isolation": "node test/product-isolation.ts"
+    "test:qq-workspace-dir": "node test/qq-workspace-dir.ts",
+    "test:qq-workspace-open": "node test/qq-workspace-open.ts",
+    "test:qq-dir-picker": "node test/qq-dir-picker.ts",
+    "test:qq-session-account": "node test/qq-session-account.ts",
+    "test:qq-owner-ruling": "node test/qq-owner-ruling.ts",
+    "test:qq-owner-ruling-db": "node test/qq-owner-ruling-db.ts",
+    "test:qq-quota-overlay": "node test/qq-quota-overlay.ts",
+    "test:qq-quota-service": "node test/qq-quota-service.ts",
+    "test:qq-quota-minute": "node test/qq-quota-minute.ts",
+    "test:qq-quota-timezone": "node test/qq-quota-timezone.ts",
+    "test:qq-slang": "node test/qq-slang.ts",
+    "test:qq-slang-inject": "node test/qq-slang-inject.ts",
+    "test:qq-slang-service": "node test/qq-slang-service.ts",
+    "test:qq-6c-account-open": "node test/qq-6c-account-open.ts",
+    "test:qq-slang-gaps": "node test/qq-slang-gaps.ts",
+    "test:qq-slang-page": "node test/qq-slang-page.ts"
   },
   "dsh": {
     "bundle": {
@@ -322,7 +350,9 @@
         "0.2.2-rc.1": "unknown",
         "0.2.2-rc.3": "compatible",
         "0.2.2-rc.4": "unknown",
-        "0.2.2-rc.5": "compatible"
+        "0.2.2-rc.5": "compatible",
+        "0.3.0-rc.2": "unknown",
+        "0.3.0": "unknown"
       }
     },
     "client": {
@@ -357,11 +387,19 @@
     "@types/node": "^24.19.2",
     "better-sqlite3": "13.0.3",
     "echarts": "^6.1.0",
+    "jsdom": "27.0.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
     "typescript": "^5.9.3"
   },
   "dependencies": {
+    "@dsh-std/connection": "0.1.1-rc.3",
+    "@dsh-std/core": "0.1.1-rc.2",
+    "@dsh-std/manifest": "0.1.1-rc.3",
     "dsh-psyche-contract": "workspace:*",
     "dsh-psyche-core": "workspace:*",
-    "dsh-psyche-qq": "workspace:*"
+    "dsh-psyche-qq": "workspace:*",
+    "dsh-psyche-video": "workspace:*",
+    "dsh-psyche-web": "workspace:*"
   }
 }

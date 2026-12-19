@@ -10,6 +10,7 @@
  *   3. 任何一条 SQL 失败都由调用方 try/catch 兜（本文件不吞异常）。
  */
 import { Db, nowIso } from './adapter.js'
+import { derivedArtifactVisible } from './derived-access.js'
 import { deriveSalience } from './salience.js'
 import type { SalienceEntry, SalienceEvidenceInput, SalienceInput } from './salience.js'
 
@@ -72,24 +73,30 @@ export function loadSalienceInputs(db: Db, options: SalienceLoadOptions = {}): S
 
   // 每条约结论只取 head revision：关联条件里的 MAX(revision) 子查询保证「一个 artifact 一行」，
   // 否则同一结论的历史版本会各算一次，把显著度和条数都撑大。
+  const scope = { surface: 'personal', platform: 'desktop' } as const
+  const visible = derivedArtifactVisible('r.artifact_id', 'r.revision', scope)
   const heads = db.all<HeadRow>(
     `SELECT a.artifact_id, a.kind, r.revision, r.state, r.confidence, r.statement, r.created_at, r.updated_at
        FROM artifacts a
        JOIN artifact_revisions r
          ON r.artifact_id = a.artifact_id
         AND r.revision = (SELECT MAX(revision) FROM artifact_revisions WHERE artifact_id = a.artifact_id)
-      WHERE 1 = 1 ${kindFilter}
+      WHERE (${visible.sql}) ${kindFilter}
       ORDER BY r.updated_at DESC
       LIMIT ?`,
-    kinds ? [...kinds, limit] : [limit],
+    [...visible.params, ...(kinds ?? []), limit],
   )
   if (heads.length === 0) return []
 
   const evidenceByKey = new Map<string, SalienceEvidenceInput[]>()
-  // 证据表整表扫一次再在内存里按 `artifact_id#revision` 分组：
-  // 表很小，分页取反而要多写一条 `IN (...)` 的动态占位符，得不偿失。
+  // Restrict the scoring inputs to the exact revisions cleared for the panel.
+  const selected = JSON.stringify(heads.map(row => [row.artifact_id, row.revision]))
+  const selectedHeads = `WITH selected(id, rev) AS (
+    SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
+  )`
   const evidenceRows = db.all<EvidenceRow>(
-    `SELECT artifact_id, revision, relation, independence_key FROM artifact_evidence`,
+    `${selectedHeads} SELECT artifact_id, revision, relation, independence_key FROM artifact_evidence
+      JOIN selected ON id=artifact_id AND rev=revision`, [selected],
   )
   for (const row of evidenceRows) {
     const key = `${row.artifact_id}#${row.revision}`
@@ -101,51 +108,34 @@ export function loadSalienceInputs(db: Db, options: SalienceLoadOptions = {}): S
     evidenceByKey.set(key, list)
   }
 
-  /** 复核次数：`review_result` 触发事件，`COUNT(DISTINCT e.event_id)` 按事件去重。 */
   const verifyByArtifact = new Map<string, number>()
-  for (const row of db.all<CountRow>(
-    `SELECT t.artifact_id, COUNT(DISTINCT e.event_id) AS amount
-       FROM artifact_trigger_events t
-       JOIN events e ON e.event_id = t.event_id
-      WHERE e.type = 'review_result'
-      GROUP BY t.artifact_id`,
-  )) {
-    verifyByArtifact.set(row.artifact_id, Number(row.amount ?? 0))
-  }
-
-  /** 实际后果：撞上反驳 / 行动结果事件。 */
   const consequenceByArtifact = new Map<string, number>()
-  for (const row of db.all<CountRow>(
-    `SELECT t.artifact_id, COUNT(DISTINCT e.event_id) AS amount
-       FROM artifact_trigger_events t
-       JOIN events e ON e.event_id = t.event_id
-      WHERE e.type IN ('conflict', 'action_result')
-      GROUP BY t.artifact_id`,
+  const seenByArtifact = new Map<string, string | null>()
+  for (const row of db.all<SeenRow & { reviews: number; consequences: number }>(
+    `${selectedHeads}
+     SELECT t.artifact_id, MAX(e.at) AS last_at,
+       COUNT(DISTINCT CASE WHEN e.type='review_result' THEN e.event_id END) AS reviews,
+       COUNT(DISTINCT CASE WHEN e.type IN ('conflict','action_result') THEN e.event_id END) AS consequences
+     FROM selected p JOIN artifact_trigger_events t ON t.artifact_id=p.id AND t.revision=p.rev
+     JOIN events e ON e.event_id=t.event_id GROUP BY t.artifact_id`, [selected],
   )) {
-    consequenceByArtifact.set(row.artifact_id, Number(row.amount ?? 0))
+    verifyByArtifact.set(row.artifact_id, Number(row.reviews))
+    consequenceByArtifact.set(row.artifact_id, Number(row.consequences))
+    seenByArtifact.set(row.artifact_id, row.last_at)
   }
 
-  /** 明确矛盾关系也算后果（tensionWith / contradicts 指出去的那一边）。 */
-  // 注意这里是**累加**到事件计数上，不是覆盖：同一条结论既可能有冲突事件、也可能有矛盾关系。
+  // A visible conclusion can still have a relation to a withdrawn target.
+  const target = derivedArtifactVisible('rel.target_artifact_id', 'COALESCE(rel.target_revision, head.revision)', scope)
   for (const row of db.all<CountRow>(
-    `SELECT artifact_id, COUNT(*) AS amount
-       FROM artifact_relations
-      WHERE relation IN ('contradicts', 'tensionWith')
-      GROUP BY artifact_id`,
+    `${selectedHeads} SELECT rel.artifact_id, COUNT(*) AS amount
+       FROM selected p JOIN artifact_relations rel ON rel.artifact_id=p.id AND rel.revision=p.rev
+       JOIN artifact_revisions head ON head.artifact_id=rel.target_artifact_id
+         AND head.revision=(SELECT MAX(revision) FROM artifact_revisions WHERE artifact_id=rel.target_artifact_id)
+      WHERE rel.relation IN ('contradicts','tensionWith') AND (${target.sql})
+      GROUP BY rel.artifact_id`, [selected, ...target.params],
   )) {
     const current = consequenceByArtifact.get(row.artifact_id) ?? 0
-    consequenceByArtifact.set(row.artifact_id, current + Number(row.amount ?? 0))
-  }
-
-  /** 最后一次被提到的时间。 */
-  const seenByArtifact = new Map<string, string | null>()
-  for (const row of db.all<SeenRow>(
-    `SELECT t.artifact_id, MAX(e.at) AS last_at
-       FROM artifact_trigger_events t
-       JOIN events e ON e.event_id = t.event_id
-      GROUP BY t.artifact_id`,
-  )) {
-    seenByArtifact.set(row.artifact_id, row.last_at ?? null)
+    consequenceByArtifact.set(row.artifact_id, current + Number(row.amount))
   }
 
   return heads.map((head) => ({

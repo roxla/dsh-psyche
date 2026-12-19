@@ -19,11 +19,21 @@ interface Host {
 }
 interface Active {
   snapshot:Snapshot;context:{ownerId:string;epoch:number;isActive():boolean};agent:Agent
+  /**
+   * 本轮真正投给模型的用户正文：`snapshot.projection`，或在它前面拼好「本对象黑话」的版本。
+   *
+   * 第 223 轮①：群聊注入就落在 `group-host-turn` 组装本轮模型输入的位置——复用
+   * `snapshot.projection` 的投影，不改 `snapshot` 本身，也不在桥接层另造一条路径。
+   * 每个 turn 只算一次，之后 pre-step 校验与 followup 用的都是同一个字符串。
+   */
+  text:string
   turn:number|null;lastStep:number;finalMessage:{id:string;text:string;step:number}|null
   inputSeq:number|null
   offProof:(()=>void)|null;resolve:(value:boolean)=>void;timer:ReturnType<typeof setTimeout>;closing:boolean
 }
 const eventList=(value:any):any[]=>Array.isArray(value)?value:Array.isArray(value?.events)?value.events:Array.isArray(value?.items)?value.items:[]
+/** 一条消息的 content 是否就是「整段纯文本」这唯一形态（注入只改这段文本）。 */
+const sameModelInput=(content:unknown,text:string):boolean=>JSON.stringify(content)===JSON.stringify([{type:'text',text}])
 interface GroupHostDeps {
   announce(snapshot:Snapshot):void
   bound(sessionId:string,roomId:string):boolean
@@ -39,6 +49,13 @@ interface GroupHostDeps {
   timeoutMs?:number
   now?:()=>number
   recoveryPolicy?(snapshot:Snapshot):unknown
+  /**
+   * UI-5（第 223 轮①）：把「本对象、本登录账号」的黑话拼进本轮模型输入。
+   *
+   * 入参是已经组装好的 `snapshot.projection`，返回拼好的正文；返回 null/空串表示这次
+   * 不注入（词库缺失、撤权、预算为 0 都走这条）。不提供时整条链路等于没有注入。
+   */
+  modelText?(text:string,snapshot:Snapshot):string|null
 }
 /**
  * 本批群消息的**触发成员实际身份**。第 139 轮：身份只认数据库里的实际值——
@@ -109,6 +126,10 @@ export class GroupHostTurns {
   readonly #guarded=new WeakSet<object>()
   readonly #toolDisposers:Array<()=>void>=[]
   #closed=false
+  ownsMemoryTurn(agent: object, sessionId: string): boolean {
+    const active = this.#active.get(sessionId)
+    return active !== undefined && active.agent === agent && active.turn !== null && !active.closing && this.#live(active)
+  }
   constructor(core:Core,host:Host,boundary:GroupInputBoundary,deps:GroupHostDeps) {
     this.core=core;this.host=host;this.boundary=boundary;this.deps=deps
     const pre=host.on('agent/pre-step',async(payload:any,next:()=>Promise<any>)=>{
@@ -121,7 +142,7 @@ export class GroupHostTurns {
       const ordinary=(decision.messages??[]).filter((m:any)=>m?.source?.kind==='user')
       const own=ordinary.find((m:any)=>m.id===a.snapshot.batch.message_id)
       if(a.turn===null&&!own||ordinary.some((m:any)=>m.id!==a.snapshot.batch.message_id)||a.turn!==null&&a.turn!==payload.turn)return {kind:'reject'}
-      if(own&&JSON.stringify(own.content)!==JSON.stringify([{type:'text',text:a.snapshot.projection}]))return {kind:'reject'}
+      if(own&&!sameModelInput(own.content,a.text))return {kind:'reject'}
       if(!this.deps.bound(id,a.snapshot.batch.room_id))return {kind:'reject'}
       a.turn=payload.turn;a.lastStep=payload.step
       await this.core.groupSchedule({kind:'bind-turn',ownerId:a.context.ownerId,epoch:a.context.epoch,now:this.#now(),batchId:a.snapshot.batch.batch_id,turn:payload.turn,step:payload.step})
@@ -131,7 +152,7 @@ export class GroupHostTurns {
         const data=groupProofData(proof)
         const anchored=a.inputSeq===null?proof:this.#authority.issue({...data,inputSeq:a.inputSeq})
         await this.core.groupSchedule({kind:'receipt',ownerId:a.context.ownerId,epoch:a.context.epoch,now:this.#now(),batchId:a.snapshot.batch.batch_id,proof:anchored})
-      })
+      },a.text)
       return decision
     },{prepend:true})
     if(pre)this.#listeners.push(pre)
@@ -180,13 +201,38 @@ export class GroupHostTurns {
     for(let i=0;i<80&&!this.deps.bound(id,snapshot.batch.room_id);i++)await new Promise(resolve=>setTimeout(resolve,25))
     if(!context.isActive()||!this.deps.bound(id,snapshot.batch.room_id))throw new Error('GROUP_BINDING_UNAVAILABLE')
     const selected=agent
+    // 第 223 轮①：注入点就在这里的「组装本轮模型输入」——正文只由 snapshot.projection 派生。
+    const text=this.#modelInput(snapshot)
     return await new Promise<boolean>((resolve,reject)=>{
       const timer=setTimeout(()=>{const a=this.#active.get(id);if(a)void this.#abort(a)},this.deps.timeoutMs??120000)
-      const a:Active={snapshot,context,agent:selected,turn:null,lastStep:0,finalMessage:null,inputSeq:null,offProof:null,resolve,timer,closing:false}
+      const a:Active={snapshot,context,agent:selected,text,turn:null,lastStep:0,finalMessage:null,inputSeq:null,offProof:null,resolve,timer,closing:false}
       this.#active.set(id,a)
-      try{selected.followup(Object.freeze({id:snapshot.batch.message_id,role:'user',content:Object.freeze([Object.freeze({type:'text',text:snapshot.projection})]),source:Object.freeze({kind:'user'})}))}
+      try{selected.followup(Object.freeze({id:snapshot.batch.message_id,role:'user',content:Object.freeze([Object.freeze({type:'text',text})]),source:Object.freeze({kind:'user'})}))}
       catch{void this.#abort(a)}
     })
+  }
+  /**
+   * UI-5：本轮投给模型的用户正文。
+   *
+   * 注入失败按「不注入」处理并记一条警告——宁可这轮不带黑话，也不能让群回复因为
+   * 词库读取失败整批卡住；`snapshot.projection` 本身一个字都不改。
+   */
+  #modelInput(snapshot:Snapshot):string {
+    const text=snapshot.projection
+    const mapper=this.deps.modelText
+    if(mapper===undefined)return text
+    // 证明边界若只认投影原文，就不注入：不能出现「模型看到的正文」与证明对不上的情况。
+    if(this.boundary.acceptsModelText!==true) {
+      this.deps.warn('GROUP_MODEL_TEXT_UNPROVEN')
+      return text
+    }
+    try {
+      const mapped=mapper(text,snapshot)
+      return typeof mapped==='string'&&mapped!==''?mapped:text
+    } catch {
+      this.deps.warn('GROUP_MODEL_TEXT_FAILED')
+      return text
+    }
   }
   async #idle(agent:Agent):Promise<boolean> {
     let timer:ReturnType<typeof setTimeout>|undefined
@@ -249,7 +295,10 @@ export class GroupHostTurns {
         const end=durable.find(e=>e.type==='turn/end'&&e.data?.turn===b.host_turn&&e.data?.reason?.kind==='completed')
         const candidate=durable.filter(e=>e.type==='assistant/message'&&e.data?.turn===b.host_turn&&e.data?.step===last.step).at(-1)
         const assistant=messageText(candidate?.data?.message)?candidate:null
-        if(!input||!end||JSON.stringify(input.data.content)!==JSON.stringify([{type:'text',text:snapshot.projection}]))continue
+        // 第 223 轮①：注入后正文可能已不是投影原文。历史里两种形态都只由 projection 派生：
+        // 投影原文（注入关着）或当时拼好的正文（预算变了重算可能不同），都接受。
+        const expected=[snapshot.projection,this.#modelInput(snapshot)]
+        if(!input||!end||!expected.some(text=>sameModelInput(input.data.content,text)))continue
         const reply=messageText(assistant?.data?.message)
         const data:GroupProofData={...last,kind:'turn',finish:'completed',endSeq:end.seq,flush:true,persistenceHash:groupHash(groupCanonical(JSON.parse(JSON.stringify({input,end,assistant})))),...(reply?{assistantMessageId:assistant.data.message.id,replyHash:groupHash(reply.trim())}:{})}
         if(this.#closed||!context.isActive())return

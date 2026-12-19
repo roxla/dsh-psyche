@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // ─────────────────────────────────────────────────────────────────────────────
-// 灵伴迁移包命令行：在 **DSH 关闭** 的情况下做备份/校验/恢复。
+// 心灵迁移包命令行：在 **DSH 关闭** 的情况下做备份/校验/恢复。
 //
 // 为什么要有命令行：恢复需要把整个数据目录换名，而插件运行时 SQLite 连接开着，
 // Windows 上打开着的文件改不了名。面板里只能「导出」，冷恢复交给这个脚本最稳。
@@ -33,7 +33,7 @@ function fail(message) {
 }
 
 function usage() {
-  console.log(`灵伴迁移包工具
+  console.log(`心灵迁移包工具
 
 命令：
   list    --data <数据目录>                 列出 exports/ 里的迁移包并逐个校验
@@ -46,9 +46,11 @@ function usage() {
   prepare  <包> --data <数据目录>           准备：解包 + 校验 + 写状态文件（不碰数据目录）
   confirm  --data <数据目录> [--word <包ID>] 确认：非空必须打对包 ID；导出预恢复包后等应用
   apply    --data <数据目录>                应用：换目录 + 安装后校验（务必 DSH 已关闭）
-  cancel   --data <数据目录>                取消还没应用的恢复
+  cancel   --data <数据目录> [--id <任务编号>]  取消还没应用的恢复
   restore  <包> --data <数据目录> --yes     一步做完 prepare + confirm + apply
 
+恢复后，备份中未使用的一次性披露授权将失效。
+当备份缺少遗忘、撤回、擦除或停止关注记录时，查看 status 后使用 confirm --accept-privacy <确认码>。
 说明：恢复只改名不删数据，旧目录保留为 <目录>.old-<时间>。`)
 }
 
@@ -109,6 +111,20 @@ function openRestoreDb(dataDir, dbName = 'memory.sqlite3') {
     },
   }
   return { db, api }
+}
+
+function describePrivacyImpact(impact) {
+  console.log('恢复后，备份中未使用的一次性披露授权将失效。需要时请重新签发。')
+  console.log('待发送或派发中的消息和未完成的 QQ 提醒会标记为结果未知，避免重复发送。')
+  console.log('恢复后请重新安排网页预约，外部技能需要重新试跑和审批。')
+  console.log('仅能核对本机已有记录。异机只有旧备份时，无法核实备份生成后的删除历史。')
+  if (!impact) return
+  if (impact.forgotten || impact.withdrawn || impact.erasures) {
+    console.log(`备份缺少 ${impact.forgotten} 条遗忘、${impact.withdrawn} 条撤回和 ${impact.erasures} 条擦除记录。`)
+  }
+  console.log('暂存库将重新应用本机遗忘、撤回和擦除记录。核验失败时停止恢复。')
+  if (impact.stoppedTopics) console.log(`备份缺少 ${impact.stoppedTopics} 条停止关注记录，这些主题可能重新进入活动候选。`)
+  console.log(`核对上述影响后请在 confirm 命令中添加 --accept-privacy ${impact.fingerprint}`)
 }
 
 async function main() {
@@ -207,7 +223,9 @@ async function main() {
     const target = status.target
     console.log(`目标：${dir}`)
     console.log(`状态：${status.note}`)
+    if (!status.ok) process.exitCode = 1
     if (status.journal) {
+      if (status.journal.phase === 'prepared') describePrivacyImpact(status.journal.privacyImpact)
       console.log(`任务：${status.journal.restoreId} · 包 ${status.journal.packageId} · 阶段 ${status.journal.phase}`)
       console.log(`暂存：${status.journal.stagingPath}`)
       console.log(`旧目录：${status.journal.oldPath}`)
@@ -234,6 +252,7 @@ async function main() {
     console.log(`已准备：${view.restoreId} · 包 ${view.packageId}`)
     console.log(`当前数据：${view.targetState === 'empty' ? '空人格（不用确认词）' : '已有内容（覆盖不可撤销，需确认）'}`)
     console.log(`暂存目录：${view.stagedDir}`)
+    describePrivacyImpact(view.privacyImpact)
     for (const note of view.notes) console.log(`  · ${note}`)
     if (view.requiredConfirmation) {
       console.log(`下一步：node tools/psyche-archive.mjs confirm --data "${dir}" --word ${view.packageId}`)
@@ -253,6 +272,7 @@ async function main() {
       const result = restoreLib.confirmRestore({
         dataDir: dir,
         restoreId: typeof flags.id === 'string' ? flags.id : undefined,
+        privacyConfirmation: typeof flags['accept-privacy'] === 'string' ? flags['accept-privacy'] : undefined,
         confirmation: typeof flags.word === 'string' ? flags.word : undefined,
         db: opened?.api,
         version: 'cli',
@@ -286,7 +306,7 @@ async function main() {
   if (command === 'cancel') {
     const dataDir = flags.data
     if (typeof dataDir !== 'string') return fail('cancel 需要 --data <数据目录>')
-    const result = restoreLib.cancelRestore({ dataDir: resolve(dataDir) })
+    const result = restoreLib.cancelRestore({ dataDir: resolve(dataDir), restoreId: typeof flags.id === 'string' ? flags.id : undefined })
     console.log(result.note)
     if (!result.ok) process.exitCode = 1
     return
@@ -307,6 +327,10 @@ async function main() {
     console.log(`已准备：包 ${view.packageId} · 当前数据 ${view.targetState}`)
     const opened = existsSync(join(dir, 'memory.sqlite3')) ? openRestoreDb(dir) : null
     try {
+      if (view.privacyImpact) {
+        describePrivacyImpact(view.privacyImpact)
+        return fail(`任务保留在准备阶段。请使用 confirm --data "${dir}" --word "${view.packageId}" 并确认影响，或取消恢复。`)
+      }
       const confirmed = restoreLib.confirmRestore({
         dataDir: dir,
         restoreId: view.restoreId,

@@ -7,6 +7,7 @@
 // - 首次创建不算修订；只加证据（changedBecause='evidence'）不算；
 // - 输出确定性：同样的库状态必须给同样的顺序；
 // - Scope 隔离：subject_refs 里绑了 Contact 的立场只对本人可见，没绑的是全局立场。
+import { andHeadEvidenceSourcesActive } from './external-source.js'
 import type { SqlParam } from './adapter.js'
 import type { Db } from './adapter.js'
 import type { StanceDirection } from './stance-engine.js'
@@ -120,6 +121,7 @@ export function projectStances(db: Db, scope: StanceProjectionScope = {}): Stanc
        FROM artifacts a
        JOIN artifact_revisions r ON r.artifact_id = a.artifact_id
       WHERE a.kind = 'stance'
+        AND ${andHeadEvidenceSourcesActive()}
         AND r.revision = (SELECT max(revision) FROM artifact_revisions WHERE artifact_id = a.artifact_id)`,
     [] as SqlParam[],
   )
@@ -173,6 +175,7 @@ export function stanceRevisionEvents(
        FROM artifacts a
        JOIN artifact_revisions r ON r.artifact_id = a.artifact_id
       WHERE a.kind = 'stance'
+        AND ${andHeadEvidenceSourcesActive()}
       ORDER BY a.artifact_id ASC, r.revision ASC`,
     [] as SqlParam[],
   )
@@ -184,6 +187,7 @@ export function stanceRevisionEvents(
        FROM artifacts a
        JOIN artifact_revisions r ON r.artifact_id = a.artifact_id
       WHERE a.kind = 'stance'
+        AND ${andHeadEvidenceSourcesActive()}
         AND r.revision = (SELECT max(revision) FROM artifact_revisions WHERE artifact_id = a.artifact_id)`,
     [] as SqlParam[],
   )
@@ -198,11 +202,12 @@ export function stanceRevisionEvents(
 
   const events: StanceRevisionEvent[] = []
   for (const [artifactId, revisions] of byArtifact) {
-    const subjects = headSubjects.get(artifactId) ?? []
-    if (!visibleInScope(subjects, scope)) continue
+    const subjects = headSubjects.get(artifactId)
+    if (!subjects || !visibleInScope(subjects, scope)) continue
     for (let i = 1; i < revisions.length; i += 1) {
       const previous = revisions[i - 1]
       const current = revisions[i]
+      if (current.revision !== previous.revision + 1) continue
       const changedBecause = parsePayload(current.payload).changedBecause
       const reason = typeof changedBecause === 'string' ? changedBecause : 'unknown'
       if (reason === 'evidence') continue

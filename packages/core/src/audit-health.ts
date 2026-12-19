@@ -82,6 +82,10 @@ const CORE_TABLES = [
 
 /** 只追加不变量靠这些触发器兜底（与 dbcheck 的清单保持一致）。 */
 const APPEND_ONLY_TRIGGERS = [
+  'trg_topic_follow_no_update',
+  'trg_topic_follow_no_delete',
+  'trg_skill_review_no_update',
+  'trg_skill_review_no_delete',
   'trg_events_no_update',
   'trg_events_no_delete',
   'trg_sources_no_update',

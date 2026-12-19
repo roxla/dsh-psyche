@@ -1,18 +1,8 @@
 // P4-D-2：配置、触发及投影的确定性规则；不读时钟、不写库。
 import { createHash } from 'node:crypto'
 import { invalid } from './errors.js'
-export type GroupPart = { type: 'text'; text: string } | { type: 'at'; qq: string } | { type: 'reply'; id: string } | { type: 'other' }
-export interface RoomPolicy {
-  readonly externalRoomId: string
-  readonly captureMode: 'mentioned_only' | 'all_visible_messages'
-  readonly names: readonly string[]
-  readonly triggers: Readonly<{ at: boolean; reply: boolean; name: boolean }>
-  readonly reply: Readonly<{ enabled: boolean }>
-  readonly merge: Readonly<{ quietMs: number; maxWaitMs: number; maxMessages: number; maxChars: number }>
-  readonly silence: Readonly<{ timezone: string; mode: 'all' | 'direct-only'; windows: readonly string[] }>
-  readonly maxTurnsPerHour: number
-  readonly policyHash: string
-}
+import type { GroupPart, RoomPolicy } from 'dsh-psyche-contract'
+export type { GroupPart, RoomPolicy } from 'dsh-psyche-contract'
 export const groupHash = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex')
 export function groupCanonical(value: unknown): string {
   if (value === null || typeof value !== 'object') {

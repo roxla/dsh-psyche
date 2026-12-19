@@ -10,6 +10,9 @@
  *   contact/room 专属变化不在此版本自动跨域投影。
  */
 import { createHash } from 'node:crypto'
+import { derivedArtifactVisible, derivedSourceVisible, sameScopeEvidenceActive } from './derived-access.js'
+import { desktopExpressionSources, expressionDirections, stableExpression } from './expression-preference.js'
+import { growthSemanticKey } from './growth-reflection.js'
 import type { Db } from './adapter.js'
 import { PREFIX, newId } from './ids.js'
 
@@ -160,6 +163,11 @@ export function decideGrowthCandidate(db: Db, options: DecideGrowthOptions): {
     const latest = latestDecision(db, options.candidateId)
 
     if (options.decision === 'confirm') {
+      if (!growthEvidenceActive(db, options.candidateId) ||
+          (candidate.type === 'new_habit' && stableExpression(candidate.statement) &&
+            !desktopExpressionCandidates(db).some(item => item.candidateId === candidate.candidate_id))) {
+        throw new Error('E_GROWTH_EVIDENCE_INACTIVE')
+      }
       if (latest?.decision === 'confirm') {
         if (latest.content_hash === current.hash) {
           return { decision: 'confirm' as const, candidateId: candidate.candidate_id, idempotent: true }
@@ -245,8 +253,13 @@ export function listGrowthCandidates(db: Db, options: { personaId?: string; stat
   const rows = db
     .all<CandidateRow>(
       `SELECT candidate_id, persona_id, type, statement, scope, subject_refs, independent_count, status, created_at
-         FROM growth_candidates
-        WHERE persona_id=? AND status=?
+         FROM growth_candidates c
+        WHERE persona_id=? AND status=? AND predicate <> 'desktop-expression'
+          AND EXISTS (SELECT 1 FROM growth_candidate_sources g WHERE g.candidate_id=c.candidate_id)
+          AND NOT EXISTS (
+            SELECT 1 FROM growth_candidate_sources g LEFT JOIN sources s ON s.source_id=g.source_id
+            WHERE g.candidate_id=c.candidate_id AND (s.source_id IS NULL OR NOT (${sameScopeEvidenceActive('s', 'growth')}))
+          )
         ORDER BY created_at ASC, candidate_id ASC LIMIT ?`,
       [personaId, status, limit],
     )
@@ -272,10 +285,11 @@ export function listGrowthCandidates(db: Db, options: { personaId?: string; stat
 /** 投影只读：最新 confirm 且无后续 withdraw、scope=personal 的已确认变化。 */
 export function readConfirmedGrowthChanges(
   db: Db,
-  options: { personaId?: string; limit?: number } = {},
+  options: { personaId?: string; limit?: number; requirePersonalEvidence?: boolean } = {},
 ): ConfirmedGrowthChange[] {
   const personaId = options.personaId ?? PERSONA
   const limit = Math.max(1, Math.min(options.limit ?? 3, 10))
+  const evidence = options.requirePersonalEvidence ? derivedSourceVisible('gcs.source_id', { surface: 'personal' }) : null
   const rows = db
     .all<{ candidate_id: string; statement: string; decided_at: string; decided_by: string; content_hash: string }>(
       `SELECT c.candidate_id, c.statement, g.decided_at, g.decided_by, g.content_hash
@@ -283,7 +297,7 @@ export function readConfirmedGrowthChanges(
          JOIN growth_confirmations g
            ON g.candidate_id = c.candidate_id
           AND g.decision = 'confirm'
-        WHERE c.persona_id=? AND c.status='confirmed' AND c.scope='personal'
+        WHERE c.persona_id=? AND c.status='confirmed' AND c.scope='personal' AND c.predicate <> 'desktop-expression'
           AND NOT EXISTS (
             SELECT 1 FROM growth_confirmations w
              WHERE w.candidate_id = c.candidate_id AND w.decision='withdraw'
@@ -294,18 +308,65 @@ export function readConfirmedGrowthChanges(
              WHERE h.candidate_id = c.candidate_id AND h.decision='confirm'
              ORDER BY h.decided_at DESC, h.rowid DESC LIMIT 1
           )
+          ${evidence === null ? '' : `AND EXISTS (SELECT 1 FROM growth_candidate_sources es WHERE es.candidate_id = c.candidate_id)
+            AND NOT EXISTS (SELECT 1 FROM growth_candidate_sources gcs WHERE gcs.candidate_id = c.candidate_id AND NOT (${evidence.sql}))`}
         ORDER BY g.decided_at DESC LIMIT ?`,
-      [personaId, limit],
+      [personaId, ...(evidence?.params ?? []), limit],
     )
     .map((row) => row)
     // P5-R：投影前重新授权——当前内容仍与确认快照一致，且全部证据仍在、未被外部来源删除事件下架。
-    .filter((row) => confirmedChangeStillValid(db, row.candidate_id, row.content_hash))
+    .filter((row) => confirmedChangeStillValid(db, row.candidate_id, row.content_hash) &&
+      (!options.requirePersonalEvidence || currentPersonalBasis(db, row.candidate_id)))
   return rows.map((row) => ({
     candidateId: row.candidate_id,
     statement: truncate(row.statement, MAX_STATEMENT),
     decidedAt: row.decided_at,
     decidedBy: row.decided_by,
   }))
+}
+
+/** Only the desktop Owner surface may approve these rules. Never expose the raw input to a model. */
+export function desktopExpressionCandidates(db: Db, confirmedOnly = false, owner?: string) {
+  // Keep the confirmed window identical in both the owner controls and the projection.
+  const recent = (status: 'proposed' | 'confirmed') =>
+    db.all<{ candidate_id: string; statement: string; status: 'proposed' | 'confirmed'; updated_at: string }>(
+      `SELECT candidate_id, statement, status, updated_at FROM growth_candidates
+         WHERE persona_id='main' AND scope='personal' AND type='new_habit' AND predicate='desktop-expression'
+           AND status=?
+         ORDER BY updated_at DESC, candidate_id DESC LIMIT 50`, [status])
+  const rows = recent('confirmed')
+  if (!confirmedOnly) rows.push(...recent('proposed'))
+  return rows.flatMap(row => {
+    const id = row.candidate_id
+    const direction = stableExpression(row.statement)
+    if (!direction || !currentPersonalBasis(db, id) || !growthEvidenceActive(db, id)) return []
+    const sources = sourcesOf(db, id)
+    if (!desktopExpressionSources(db, sources.map(source => source.source_id), row.statement)) return []
+    const { hash } = growthCandidateContentHash(db, id)
+    const latest = latestDecision(db, id)
+    if (row.status === 'confirmed'
+      ? latest?.decision !== 'confirm' || latest.content_hash !== hash || !latest.decided_by.startsWith('os:') ||
+        (owner !== undefined && owner !== latest.decided_by)
+      : latest !== null) return []
+    return [{ candidateId: id, direction, hint: expressionDirections[direction], hash, status: row.status,
+      updatedAt: row.updated_at, evidence: sources.length }]
+  })
+}
+
+/** Match the exact original artifact, even when several claims share one source. */
+function currentPersonalBasis(db: Db, candidateId: string): boolean {
+  const visible = derivedArtifactVisible('r.artifact_id', 'r.revision', { surface: 'personal' })
+  const rows = db.all<{ artifact_id: string; type: string; semantic_key: string }>(
+    `SELECT DISTINCT r.artifact_id, c.type, c.semantic_key
+       FROM growth_candidates c JOIN growth_candidate_sources g ON g.candidate_id=c.candidate_id
+       JOIN artifact_evidence e ON e.source_id=g.source_id
+       JOIN artifact_revisions r ON r.artifact_id=e.artifact_id AND r.revision=e.revision
+      WHERE c.candidate_id=? AND c.scope='personal' AND c.statement=r.statement
+        AND r.revision=(SELECT MAX(h.revision) FROM artifact_revisions h WHERE h.artifact_id=r.artifact_id)
+        AND r.state='active' AND (${visible.sql})`,
+    [candidateId, ...visible.params],
+  )
+  return rows.some(row => row.semantic_key === growthSemanticKey(row.type, row.artifact_id, 'personal'))
 }
 
 function confirmedChangeStillValid(db: Db, candidateId: string, confirmedHash: string): boolean {
@@ -316,21 +377,17 @@ function confirmedChangeStillValid(db: Db, candidateId: string, confirmedHash: s
     return false
   }
   if (current.hash !== confirmedHash) return false
-  const sources = db.all<{ source_id: string }>(
-    'SELECT source_id FROM growth_candidate_sources WHERE candidate_id = ?',
-    [candidateId],
-  )
-  if (sources.length === 0) return false
-  for (const source of sources) {
-    const exists = db.get<{ n: number }>('SELECT COUNT(*) AS n FROM sources WHERE source_id = ?', [source.source_id])
-    if (Number(exists?.n ?? 0) === 0) return false
-    const deleted = db.get<{ n: number }>(
-      'SELECT COUNT(*) AS n FROM external_source_deletion_events WHERE source_id = ?',
-      [source.source_id],
-    )
-    if (Number(deleted?.n ?? 0) > 0) return false
-  }
-  return true
+  return growthEvidenceActive(db, candidateId)
+}
+
+function growthEvidenceActive(db: Db, candidateId: string): boolean {
+  const result = db.get<{ total: number; active: number }>(`
+    SELECT count(*) AS total, count(CASE WHEN s.source_id IS NOT NULL
+      AND ${sameScopeEvidenceActive('s', 'growth')}
+      THEN 1 END) AS active
+    FROM growth_candidate_sources g LEFT JOIN sources s ON s.source_id=g.source_id
+    WHERE g.candidate_id=?`, [candidateId])
+  return !!result && result.total > 0 && result.active === result.total
 }
 
 function truncate(text: string, max: number): string {

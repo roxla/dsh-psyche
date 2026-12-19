@@ -35,11 +35,15 @@ function collect(tree, predicate, out = []) {
   return out
 }
 const textOf = node => { const text = node?.props?.children; return Array.isArray(text) ? text.join('') : text }
-function createPage() {
+function createPage(appearance = new Map()) {
   const requests = [], intervals = new Map(), timers = new Map()
   let next = 0, plugin, Page
   const context = {
     console, AbortController, URLSearchParams,
+    localStorage: {
+      getItem(key) { return appearance?.get(key) ?? null },
+      setItem(key, value) { if (!appearance) throw new Error('blocked'); appearance.set(key, value) },
+    },
     setInterval(fn) { intervals.set(++next, fn); return next }, clearInterval(id) { intervals.delete(id) },
     setTimeout(fn) { timers.set(++next, fn); return next }, clearTimeout(id) { timers.delete(id) },
     fetch(url, options = {}) { return new Promise((resolve, reject) => requests.push({ url, options, resolve, reject })) },
@@ -47,7 +51,10 @@ function createPage() {
   }
   vm.runInNewContext(readFileSync('dist/client/index.js', 'utf8'), context)
   plugin.apply({ slots: { inject(_name, cb) { return cb() }, register(meta, component) { if (meta.name === 'main') Page = component; return () => {} } } })
-  const child = Page({}).props.children[0]
+  // PanelHost 外面现在包了一层页签级错误边界（class 组件）：这里的假 React 不渲染 class，
+  // 所以往下剥到真正的页面组件再挂。真 React 的隔离行为由 test/panel-boundary.ts 负责验。
+  const unwrapHost = el => { let node = el; while (node && node.type?.prototype?.render) node = Array.isArray(node.props.children) ? node.props.children[0] : node.props.children; return node }
+  const child = unwrapHost(Page({}).props.children[0])
   const page = mount(child.type)
   const settings = () => find(page.render(), n => n.type?.name === 'SettingsTab')
   const open = id => { find(page.render(), n => n.props?.id === 'lb-tab-' + id).props.onClick(); page.render() }
@@ -56,16 +63,30 @@ function createPage() {
   const poll = () => { [...intervals.values()][0](); page.render(); return requests.at(-1) }
   return { page, requests, intervals, timers, settings, open, settle, reply, poll }
 }
-const snapshot = (sea = false, promptSection = null) => ({ ok: true, enabled: true, prefs: { sea, promptSection }, settings: [], personaInit: null, notes: [], state: null, proposals: [], behavior: null })
+const snapshot = (sea = false, promptSection = null) => ({ ok: true, enabled: true, prefs: { sea, promptSection }, settings: [], personaInit: null, notes: [], state: null, proposals: [], behavior: null,
+  bootstrap: { ready: true, reason: null, protectedExisting: true } })
+async function createRunningPage(appearance) {
+  const host = createPage(appearance)
+  await host.reply(host.requests[0], snapshot())
+  return host
+}
 const ack = (sea, promptSection) => ({ ok: true, prefs: { sea, promptSection } })
 const p = createPage()
+ok('normal settings navigation is absent before bootstrap is known', !find(p.page.tree, n => n.props?.id === 'lb-tab-settings'))
+await p.reply(p.requests[0], { ...snapshot(), bootstrap: { ready: false, reason: 'setup', protectedExisting: false } })
+const setup = find(p.page.tree, n => n.type?.name === 'BootstrapPage')
+ok('setup cannot present default preferences as confirmed', Boolean(setup) && !p.settings())
+const brokenSetup = mount(setup.type, { ...setup.props, data: { ...snapshot(), bootstrap: {
+  ready: false, reason: 'setup', protectedExisting: true,
+  diagnostics: [{at:'2026-12-16T01:00:00Z', scope:'人格校验', message:'identity-drift · 暂停运行'}],
+} } })
+ok('setup shows startup faults before the operations tab is available',
+  Boolean(find(brokenSetup.tree, n => n.props?.['data-dsh-part'] === 'startup-diagnostics')) &&
+  JSON.stringify(brokenSetup.tree).includes('identity-drift'))
+await p.reply(p.poll(), snapshot())
 p.open('settings')
-let node = p.settings(), settingsUi = mount(node.type, node.props)
-eq('initial controls disabled until panel arrives', ['sea', 'promptSection'].map(k => find(settingsUi.tree, n => n.props?.id === 'lb-pref-' + k).props.disabled), [true, true])
-ok('no default preference is presented as confirmed', find(settingsUi.tree, n => n.props?.value === 'unavailable'))
-await p.reply(p.requests[0], snapshot())
 eq('reads raw null inheritance state', p.settings().props.data.prefs, { sea: false, promptSection: null })
-settingsUi.unmount(); node = p.settings(); settingsUi = mount(node.type, node.props)
+let node = p.settings(), settingsUi = mount(node.type, node.props)
 const select = find(settingsUi.tree, n => n.props?.id === 'lb-pref-promptSection')
 eq('three-state selector preserves inherit', select.props.value, 'inherit')
 eq('three-state selector offers all options', select.props.children.filter(Boolean).map(n => n.props.value), ['inherit', 'true', 'false'])
@@ -140,13 +161,14 @@ await p.reply(lateWrite, ack(false, false))
 eq('late response after unmount does not replace snapshot', p.settings().props.data, oldData)
 eq('settled requests release timeout handles', p.timers.size, 0)
 
-const q = createPage(); q.open('settings')
+const q = createPage()
 await q.reply(q.requests[0], { ok: true })
-ok('missing prefs never treated as defaults', q.settings().props.data === null && q.settings().props.error === 'PREFS_UNAVAILABLE')
+const unavailable = find(q.page.tree, n => n.type?.name === 'BootstrapPage')
+ok('missing prefs never treated as defaults', unavailable?.props.data === null && unavailable?.props.error === 'PREFS_UNAVAILABLE')
 q.page.unmount()
 
 // UI-2a1：六页导航（v29.67 起「花费」由设置下的隐藏路由升为一级页签）+ 隐藏路由可达性。
-const nav = createPage()
+const nav = await createRunningPage()
 nav.open('overview')
 const headingOf = tree => { const node = find(tree, n => n.type === 'h1'); return textOf(node) }
 const tabLabels = tree => collect(tree, n => n.props?.role === 'tab').map(textOf)
@@ -161,10 +183,13 @@ const spendTab = find(navTree, n => n.props?.role === 'tab' && textOf(n) === '�
 ok('UI-2a1 spend tab is highlighted on its own route', spendTab.props['aria-selected'] === true)
 nav.open('settings')
 const usageEntry = find(nav.page.render(), n => n.type === 'button' && textOf(n) === '用量与花费')
-const opsEntry = find(nav.page.render(), n => n.type === 'button' && textOf(n) === '运维')
+const settingsNavComponent = nav.settings()
+const settingsNav = mount(settingsNavComponent.type, settingsNavComponent.props)
+const opsEntry = find(settingsNav.tree, n => n.type === 'button' && textOf(n) === '运维')
 ok('UI-2a1 settings no longer duplicates the spend entry', usageEntry == null)
 ok('UI-2a1 settings still exposes ops entry', Boolean(opsEntry))
 opsEntry.props.onClick()
+settingsNav.unmount()
 navTree = nav.page.render()
 eq('UI-2a1 hidden ops route keeps title', headingOf(navTree), '运维')
 const backToSettings = find(navTree, n => n.type === 'button' && textOf(n) === '返回设置')
@@ -174,17 +199,53 @@ ok('UI-2a1 parent tab stays highlighted on hidden route', settingsTab.props['ari
 backToSettings.props.onClick()
 nav.page.render()
 eq('UI-2a1 back returns to settings', headingOf(nav.page.render()), '设置')
-const settingsComponent = find(nav.page.render(), n => typeof n.type === 'function')
+const settingsComponent = nav.settings()
 const settingsUi2 = mount(settingsComponent.type, settingsComponent.props)
 const settingsTree = settingsUi2.tree
 const sectionTitles = collect(settingsTree, n => n.type === 'h2').map(textOf)
-eq('UI-2a2 settings has three stacked sections', sectionTitles.filter(t => ['个性化', 'DSH 运行配置', '高级与维护'].includes(t)), ['个性化', 'DSH 运行配置', '高级与维护'])
-ok('UI-2a2 settings links to DSH Plugins page', Boolean(find(settingsTree, n => n.type === 'button' && textOf(n) === '打开 DSH Plugins 页')))
+eq('settings has appearance, runtime and maintenance sections', sectionTitles, ['个性化', 'DSH 运行配置', '高级与维护'])
+ok('settings puts the appearance and runtime cards in the responsive grid', find(settingsTree,
+  n => n.props?.className === 'lb-settings-grid')?.props.children.length === 2)
+ok('settings links to DSH Plugins page', Boolean(find(settingsTree, n => n.type === 'button' && textOf(n) === '打开宿主插件设置')))
 ok('UI-2a2 settings drops category filter', !find(settingsTree, n => n.props?.['aria-label'] === '设置分类'))
 const effectTexts = collect(settingsTree, n => typeof n.type === 'string').map(textOf).filter(t => typeof t === 'string')
 eq('UI-2a2 settings marks immediate effects', effectTexts.filter(t => t === '即时').length, 2)
 ok('UI-2a2 settings marks restart effects', effectTexts.includes('重启后') || effectTexts.some(t => /暂不可用/.test(t)))
 settingsUi2.unmount()
+
+// Apply the rendered radio controls to the registered panel. Theme settings belong to the client.
+const storage = new Map()
+const themed = await createRunningPage(storage)
+const selectedTheme = () => themed.page.render().props['data-lb-theme']
+const themeControl = (page, value) => {
+  const settings = page.settings()
+  const tree = mount(settings.type, settings.props)
+  const radioGroup = find(tree.tree, n => n.type?.name === 'ThemePicker')
+  const radio = find(radioGroup.type(radioGroup.props), n => n.type === 'input' && n.props.value === value)
+  tree.unmount()
+  return radio
+}
+eq('appearance defaults to host', selectedTheme(), 'host')
+themed.open('settings')
+const requestCount = themed.requests.length
+const first = themeControl(themed, 'host')
+ok('theme picker exposes checked native radio for following host', first.props.type === 'radio' && first.props.checked)
+themeControl(themed, 'dark').props.onChange()
+eq('deep blue applies immediately to panel root', selectedTheme(), 'dark')
+eq('theme selection does not post panel prefs', themed.requests.length, requestCount)
+themed.open('qq')
+eq('theme persists across panel routes', selectedTheme(), 'dark')
+const reopened = await createRunningPage(storage)
+eq('new panel mount restores client theme', reopened.page.render().props['data-lb-theme'], 'dark')
+reopened.open('settings')
+themeControl(reopened, 'host').props.onChange()
+eq('one click restores host theme', reopened.page.render().props['data-lb-theme'], 'host')
+const disabledStorage = await createRunningPage(null)
+disabledStorage.open('settings')
+themeControl(disabledStorage, 'dark').props.onChange()
+ok('session remains usable when local storage is blocked',
+  disabledStorage.page.render().props['data-lb-theme'] === 'dark' && disabledStorage.settings().props.appearance.sessionOnly)
+for (const page of [themed, reopened, disabledStorage]) page.page.unmount()
 // UI-2b：记忆页结论检索 + 情绪页八维卡（只验结构，不造真实数据结论）。
 const memData = {
   ...snapshot(true, null),
@@ -194,11 +255,17 @@ const memData = {
   contacts: [],
   growth: null,
 }
-await nav.reply(nav.requests[0], memData)
+await nav.reply(nav.poll(), memData)
 nav.open('memory')
 const memTree = nav.page.render()
 const memNode = find(memTree, n => n.type?.name === 'MemoryTab')
 const memUi = mount(memNode.type, memNode.props)
+const memoryHistoryNode = find(memUi.tree, n => n.type?.name === 'MemoryHistorySection')
+ok('C4 history entry is exposed from the memory page', Boolean(memoryHistoryNode))
+const memoryHistoryUi = mount(memoryHistoryNode.type, memoryHistoryNode.props)
+ok('C4 history page describes browsing without a memory ID',
+  collect(memoryHistoryUi.tree, n => typeof n.type === 'string').some(n => textOf(n).includes('记忆 ID 留空时')))
+memoryHistoryUi.unmount()
 ok('UI-2b memory exposes conclusion search', Boolean(find(memUi.tree, n => n.props?.['aria-label'] === '搜索记忆结论')))
 eq('UI-2b memory defaults to five conclusions', collect(memUi.tree, n => n.props?.className === 'lb-memory-item').length, 5)
 ok('UI-2b memory keeps proposal owner boundary', Boolean(find(memUi.tree, n => n.type?.name === 'ProposalsTab')))
@@ -232,20 +299,20 @@ ok('UI-2b mood offers radar/number toggle', ['雷达', '数字'].every(label => 
 radarUi.unmount(); moodUi.unmount(); nav.page.unmount()
 
 // UI-2c：QQ 页默认只看状态/授权/计数，日志与诊断收进「高级诊断」。
-const qq = createPage()
+const qq = await createRunningPage()
 qq.open('qq')
 const qqData = {
   ok: true,
   enabled: true,
   connection: 'connected',
-  account: { uinMasked: '1***9', nickname: '灵伴', online: true },
+  account: { uinMasked: '1***9', nickname: '心灵', online: true },
   allowFrom: { ownerConfigured: true, ownerMasked: '1***9', extraCount: 0, extraMasked: [] },
   counts: {
     received: 1, delivered: 1, sendErrors: 0, rejected: 0, rejectReplies: 0,
     rateLimitedDrops: 0, rejectSendErrors: 0, outOfScopeDrops: 0, contactSuppressed: 0,
   },
   activity: { lastHeartbeatAt: null, lastMessageAt: null, lastSentAt: null },
-  logs: [],
+  logs: [{ seq: 1, at: '2026-11-23T00:00:00.000Z', level: 'info', message: 'QQ fixture connected' }],
 }
 // v29.49：工作区卡的五态数据由宿主现算，这里只按形状回放。
 const qqWorkspace = {
@@ -271,8 +338,11 @@ for (let round = 0; round < 3; round += 1) {
   while (qqHandled < qq.requests.length) {
     const request = qq.requests[qqHandled++]
     // 管理接口由下面的显式断言按顺序回复；这里跳过，避免把快照当令牌用。
-    if (request.url.includes('/api/psyche/qq/admin/')) continue
-    if (request.url.includes('/qq/diagnostics')) await qq.reply(request, { ok: true, items: [], matched: 0, nextBefore: null })
+    // 例外：工作区卡现在走管理路由，令牌与管理快照都必须给，否则卡永远停在读取中。
+    if (request.url.includes('/qq/admin/session')) await qq.reply(request, { ok: true, token: 'x'.repeat(64) })
+    else if (request.url.includes('/qq/admin/workspace')) await qq.reply(request, qqWorkspace)
+    else if (request.url.includes('/api/psyche/qq/admin/')) continue
+    else if (request.url.includes('/qq/diagnostics')) await qq.reply(request, { ok: true, items: [], matched: 0, nextBefore: null })
     else if (request.url.includes('/qq/workspace')) await qq.reply(request, qqWorkspace)
     else if (request.url.includes('/api/psyche/qq')) await qq.reply(request, qqData)
     else await qq.reply(request, snapshot())
@@ -357,16 +427,19 @@ ok('QQ-UI-2c QQ ops 有 SnowLuma 服务卡', opsTexts.some(text => text.includes
 for (const label of ['连接', '断开', '重连', '测试', '启动', '重启', '停止', '打开 WebUI', '保存目录', '保存显示名']) {
   ok('QQ-UI-2c QQ ops 有按钮 ' + label, Boolean(find(qqUi.tree, n => n.type === 'button' && String(textOf(n) ?? '').includes(label))))
 }
-ok('QQ-UI-6a QQ ops 有日志搜索框', Boolean(find(qqUi.tree, n => n.type === 'input' && n.props?.placeholder === '搜索日志内容')))
+const logNav = find(qqUi.tree, n => n.type === 'button' && n.props?.['aria-label'] === '运行日志')
+logNav.props.onClick()
+qqUi.render()
+ok('QQ-UI-6a 运行日志页有日志搜索框', Boolean(find(qqUi.tree, n => n.type === 'input' && n.props?.placeholder === '搜索日志内容')))
 // 命中一条日志行并点开：详情区必须给出序号/时间/级别/内容四项，而不是只把原文再重复一遍。
-const logRow = find(qqUi.tree, n => typeof n.props?.onClick === 'function' && /\[\w+\]/.test(String(textOf(n) ?? '')))
+const logRow = find(qqUi.tree, n => n.props?.id === 'lb-log-row-1')
 if (logRow && typeof logRow.props.onClick === 'function') {
   logRow.props.onClick()
   qqUi.render()
 }
 const detailTexts = collect(qqUi.tree, n => typeof n.type === 'string').map(textOf).filter(text => typeof text === 'string')
-ok('QQ-UI-6a QQ ops 日志行可点开详情', !logRow || detailTexts.some(text => text.startsWith('序号 ')))
-ok('QQ-UI-6a QQ ops 日志详情含时间/级别/内容', !logRow || (detailTexts.some(text => text.startsWith('时间 ')) && detailTexts.some(text => text.startsWith('级别 ')) && detailTexts.some(text => text.startsWith('内容 '))))
+ok('QQ-UI-6a 运行日志页点开真实日志行', Boolean(logRow) && detailTexts.some(text => text.startsWith('序号 ')))
+ok('QQ-UI-6a 运行日志页详情含时间/级别/内容', Boolean(logRow) && detailTexts.some(text => text.startsWith('时间 ')) && detailTexts.some(text => text.startsWith('级别 ')) && detailTexts.some(text => text.startsWith('内容 ')))
 qqUi.unmount()
 
 // UI-4：概览读取失败态（组件级；真实宿主视觉仍 NOT VERIFIED）。
@@ -374,7 +447,10 @@ const errPage = createPage()
 await errPage.reply(errPage.requests[0], { error: 'boom' }, 500)
 await errPage.settle()
 errPage.page.render()
-ok('UI-4 overview read failure state', collect(errPage.page.tree, n => typeof n.type === 'string').some(n => textOf(n) === '暂时无法读取数据，请重试。'))
+const failedBootstrap = find(errPage.page.tree, n => n.type?.name === 'BootstrapPage')
+const failedPage = mount(failedBootstrap.type, failedBootstrap.props)
+ok('UI-4 initial read failure state', Boolean(find(failedPage.tree, n => n.props?.role === 'alert')))
+failedPage.unmount()
 errPage.page.unmount()
 
 console.log(`client-ui-preferences: ${passed} 通过 / ${failures.length} 失败`)

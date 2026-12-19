@@ -22,10 +22,14 @@
 // `tools/psyche-archive.mjs` 的命令行（冷恢复：DSH 关掉时最安全）。
 // ─────────────────────────────────────────────────────────────────────────────
 
+import { SCHEMA_VERSION } from './schema.js'
+import { readUserVersionFromFile, retireRestoredAuthorizations } from './restore-authorizations.js'
+import { privacyRecords } from './restore-privacy.js'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -38,6 +42,7 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { gzipSync, gunzipSync } from 'node:zlib'
 import { CODE, PsycheError } from './errors.js'
 import { checkDatabaseFile } from './dbcheck.js'
+import { PROFILE_SETTINGS_DIRECTORY, PROFILE_SETTING_FILENAME, parseProfileSetting, readProfileSettingFile } from './profile-settings-file.js'
 
 /** 包格式版本：清单结构或成员布局变了就 +1，恢复侧按它决定能不能读。 */
 export const ARCHIVE_FORMAT = 'psyche-archive'
@@ -182,6 +187,19 @@ function collectDir(dir: string, base: string, role: ArchiveRole, out: { path: s
   }
 }
 
+function collectProfileSettings(base: string): TarMember[] {
+  const directory = join(base, PROFILE_SETTINGS_DIRECTORY)
+  if (!existsSync(directory) || !lstatSync(directory).isDirectory()) return []
+  const files = readdirSync(directory, { withFileTypes: true })
+    .filter(entry => entry.isFile() && PROFILE_SETTING_FILENAME.test(entry.name))
+    .sort((first, second) => first.name.localeCompare(second.name))
+  return files.flatMap(({ name }) => {
+    try {
+      return [{ name: `${PROFILE_SETTINGS_DIRECTORY}/${name}`, data: readProfileSettingFile(join(directory, name)).data }]
+    } catch { return [] }
+  })
+}
+
 /** 计算一个文件的 sha256（十六进制小写），用于清单与恢复期校验。 */
 export function sha256Of(file: string): string {
   return createHash('sha256').update(readFileSync(file)).digest('hex')
@@ -199,7 +217,7 @@ export function sha256Of(file: string): string {
 export function createArchive(options: {
   db: { exec: (sql: string) => unknown }
   dataDir: string
-  counts: Record<string, number>
+  counts: Record<string, number> | ((snapshot: string) => Record<string, number>)
   version: string
   schemaVersion: number
   algorithmVersion: string
@@ -242,6 +260,7 @@ export function createArchive(options: {
     }
     collectDir(join(options.dataDir, 'assets'), options.dataDir, 'asset', collected)
     collectDir(join(options.dataDir, 'narrative'), options.dataDir, 'narrative', collected)
+    const settings = collectProfileSettings(options.dataDir)
 
     // 3) 逐个算 sha256 并组装清单。
     const files: ArchiveFile[] = collected.map((item) => ({
@@ -250,6 +269,9 @@ export function createArchive(options: {
       bytes: statSync(item.file).size,
       sha256: sha256Of(item.file)
     }))
+    files.push(...settings.map(({ name, data }) => ({
+      path: name, role: 'prefs' as const, bytes: data.length, sha256: createHash('sha256').update(data).digest('hex'),
+    })))
     const manifest: ArchiveManifest = {
       format: ARCHIVE_FORMAT,
       formatVersion: ARCHIVE_FORMAT_VERSION,
@@ -264,7 +286,7 @@ export function createArchive(options: {
       driver: options.driver ?? 'node:sqlite',
       backupMode: 'vacuum-into',
       totalBytes: files.reduce((sum, entry) => sum + entry.bytes, 0),
-      counts: options.counts,
+      counts: typeof options.counts === 'function' ? options.counts(snapshot) : options.counts,
       files,
       notes: [
         'memory.sqlite3 是 VACUUM INTO 出来的一致性快照，不含 WAL。',
@@ -276,7 +298,8 @@ export function createArchive(options: {
     // 4) 写 tar（manifest 排第一），gzip 之后原子改名。
     const members: TarMember[] = [
       { name: MANIFEST_NAME, data: Buffer.from(JSON.stringify(manifest, null, 2), 'utf8') },
-      ...collected.map((item) => ({ name: item.path, data: readFileSync(item.file) }))
+      ...collected.map((item) => ({ name: item.path, data: readFileSync(item.file) })),
+      ...settings,
     ]
     const gz = gzipSync(buildTar(members), { level: 9 })
 
@@ -482,7 +505,7 @@ function readArchive(file: string, limits: ArchiveLimits = ARCHIVE_LIMITS): {
   }
   const parsed = parseTar(tar, limits)
   const manifestMember = parsed.find((member) => member.name === MANIFEST_NAME)
-  if (!manifestMember) throw new Error(`包里没有 ${MANIFEST_NAME}：不像是灵伴的迁移包`)
+  if (!manifestMember) throw new Error(`包里没有 ${MANIFEST_NAME}：不像是心灵的迁移包`)
   let manifest: ArchiveManifest
   try {
     manifest = JSON.parse(manifestMember.data.toString('utf8')) as ArchiveManifest
@@ -551,7 +574,7 @@ export function verifyArchive(file: string, options: { limits?: ArchiveLimits } 
   } catch (error) {
     return { ok: false, manifest, problems: [{ path: '', reason: (error as Error).message }], bytes }
   }
-  if (manifest.format !== ARCHIVE_FORMAT) problems.push({ path: '', reason: `不是灵伴迁移包（format=${String(manifest.format)}）` })
+  if (manifest.format !== ARCHIVE_FORMAT) problems.push({ path: '', reason: `不是心灵迁移包（format=${String(manifest.format)}）` })
   if (manifest.formatVersion > ARCHIVE_FORMAT_VERSION) {
     problems.push({ path: '', reason: `包格式版本 ${manifest.formatVersion} 比插件支持的 ${ARCHIVE_FORMAT_VERSION} 新，请先升级插件` })
   }
@@ -584,6 +607,13 @@ export function verifyArchive(file: string, options: { limits?: ArchiveLimits } 
     }
     const digest = createHash('sha256').update(data).digest('hex')
     if (digest !== entry.sha256) problems.push({ path: entry.path, reason: 'sha256 不符（文件被改过或包损坏）' })
+    if (entry.path.split('/')[0] === PROFILE_SETTINGS_DIRECTORY) {
+      try {
+        const name = entry.path.slice(PROFILE_SETTINGS_DIRECTORY.length + 1)
+        if (entry.role !== 'prefs' || !PROFILE_SETTING_FILENAME.test(name)) throw new Error('PROFILE_SETTING_INVALID')
+        parseProfileSetting(data)
+      } catch { problems.push({ path: entry.path, reason: '能力插件设置格式无效' }) }
+    }
   }
   // 包里多出清单之外的文件也算问题：恢复时不知道该不该落盘，索性拒绝
   for (const name of members.keys()) {
@@ -681,7 +711,7 @@ export function prepareRestore(options: {
   limits?: ArchiveLimits
 }): RestorePlan {
   const problems: ArchiveProblem[] = []
-  const stagedDir = join(dirname(resolve(options.dataDir)), `.psyche-restore-${Date.now()}`)
+  const stagedDir = join(dirname(resolve(options.dataDir)), `.psyche-restore-${randomUUID()}`)
   let manifest: ArchiveManifest | null = null
   let extracted: ArchiveExtractResult | null = null
   try {
@@ -767,6 +797,19 @@ export function applyRestore(options: { dataDir: string; stagedDir: string; now?
     throw new Error('暂存目录必须与数据根同级，否则跨盘移动不是原子操作')
   }
   const stamp = new Date(options.now ?? Date.now()).toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
+  // The low-level swap has no confirmation or privacy replay. Use the journal for protected roots.
+  if (privacyRecords(dataDir).size) throw new Error('目标含隐私记录，请使用带确认和核验的恢复流程')
+  const file = join(staged, 'memory.sqlite3')
+  const database = lstatSync(file)
+  if (!relative(dataDir, staged) || !lstatSync(staged).isDirectory() || !database.isFile() || database.nlink !== 1) {
+    throw new PsycheError(CODE.validation, '需要独立的恢复暂存库')
+  }
+  const version = readUserVersionFromFile(file)
+  if (!version || version < 1 || version > SCHEMA_VERSION ||
+      !checkDatabaseFile({ file, expectedVersion: version }).ok) {
+    throw new PsycheError(CODE.validation, '暂存库版本或结构校验失败，请重新准备恢复')
+  }
+  retireRestoredAuthorizations(staged, version, options.now ?? new Date())
   const keptDir = existsSync(dataDir) ? `${dataDir}.old-${stamp}` : null
   let movedOld = false
   try {

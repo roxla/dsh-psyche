@@ -57,7 +57,7 @@ const ensure = sliceBetween(ENTRY, 'const ensureQqWorkspace = async', 'const cre
   ok('A8 聊天类型/群号与登记行不一致 → origin-group-mismatch（不猜）',
     gate.includes("reason: 'origin-group-mismatch'")
       && gate.includes("entry.kind !== 'group'")
-      && gate.includes("entry.groupId !== sessionId.slice('qq-group-'.length)"),
+      && gate.includes('entry.groupId !== sessionTarget.groupId'),
     gate.slice(0, 0))
   // 第 138 轮：群成员会话的权限对象是群，不能只凭成员 QQ 号判。
   ok('A9 群权限单独复核（isGroupAllowed），群被移出名单 → group-revoked',
@@ -114,7 +114,8 @@ const ensure = sliceBetween(ENTRY, 'const ensureQqWorkspace = async', 'const cre
   ok('E2 补挂门不从前缀推身份（只在一致性校验里用一次比较）',
     gate.includes('qqSessionGroupId(') === false
       && gate.includes('qqSessionKind(') === false
-      && gate.includes("entry.groupId !== sessionId.slice('qq-group-'.length)"), gate.slice(0, 200))
+      && gate.includes('const sessionTarget = qqTargetOf(sessionId)')
+      && gate.includes('entry.groupId !== sessionTarget.groupId'), gate.slice(0, 200))
   ok('E3 登记入口要求创建方给出 groupId（群会话缺群号拒绝）',
     origin.includes("if (kind === 'group' && (groupId === null || groupId.length === 0)) return false"), origin.slice(0, 200))
   ok('E4 重新授权实际生效时结清待复查（不是等下次补挂）',

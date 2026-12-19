@@ -14,14 +14,14 @@ import { newId, PREFIX, stableStringify } from './ids.js'
 import { CODE, PsycheError } from './errors.js'
 import type { Db } from './adapter.js'
 import { upsertFtsRow, deleteFtsRow } from './fts.js'
+import { derivedAccessCurrent, type DerivedAccess } from './derived-access.js'
+import { diaryReferencesWithdrawn } from './erase-projections.js'
+import { diaryVisible } from './diary-visibility.js'
 
 /** 日记的归属范围：全局 / 某个 Contact / 某个 Room（至多一个非空）。 */
-export interface DiaryScope {
-  contactId?: string | null
-  roomId?: string | null
-}
+export type DiaryScope = DerivedAccess
 
-/** 日记正文引用的来源。`refRevision` 只对 artifact 有意义。 */
+/** 日记正文引用的来源。Artifact revision 和 Tension version 均固定到确切版本。 */
 export interface DiarySourceRef {
   refType: 'artifact' | 'event' | 'tension' | 'source'
   refId: string
@@ -86,6 +86,7 @@ export interface DiaryFilter {
   contactId?: string | null
   localDate?: string
   limit?: number
+  access?: DiaryScope
 }
 
 const MAX_BODY = 200_000
@@ -105,14 +106,20 @@ export function diaryScopeKey(scope: DiaryScope): string {
   if (contact !== '' && room !== '') {
     throw new PsycheError(CODE.validation, '日记范围只能属于 Contact 或 Room 之一', { contact, room })
   }
-  if (contact !== '') return `contact:${contact}`
-  if (room !== '') return `room:${room}`
+  const account = scope.qqAccountId
+  if (account !== undefined && (!/^[1-9][0-9]{0,19}$/.test(account) || (contact === '' && room === ''))) {
+    throw new PsycheError(CODE.validation, 'QQ 日记需要可信账号及对象')
+  }
+  const namespace = account === undefined ? '' : `qq:${account}:`
+  if (contact !== '') return `${namespace}contact:${contact}`
+  if (room !== '') return `${namespace}room:${room}`
   return 'global'
 }
 
 function scopeColumns(key: string): { contactId: string | null; roomId: string | null } {
-  if (key.startsWith('contact:')) return { contactId: key.slice('contact:'.length), roomId: null }
-  if (key.startsWith('room:')) return { contactId: null, roomId: key.slice('room:'.length) }
+  const audience = key.replace(/^qq:[1-9][0-9]{0,19}:/, '')
+  if (audience.startsWith('contact:')) return { contactId: audience.slice('contact:'.length), roomId: null }
+  if (audience.startsWith('room:')) return { contactId: null, roomId: audience.slice('room:'.length) }
   return { contactId: null, roomId: null }
 }
 
@@ -189,41 +196,46 @@ export function loadDiaryByKey(
   return row ? rowToDiary(row) : null
 }
 
-/** 读一条 diary 的 head（壳 + head 版本）；不存在返回 null。 */
-export function readDiary(db: Db, diaryId: string, version?: number | null): DiaryHead | null {
+/** Read the exact permitted version. Hidden and absent versions both return null. */
+export function readDiary(db: Db, diaryId: string, version?: number | null, access: DiaryScope = {}): DiaryHead | null {
   const id = clean(diaryId, 80)
-  if (id === '') return null
-  const shell = db.get<Record<string, unknown>>('SELECT * FROM diaries WHERE diary_id = ?', [id])
-  if (!shell) return null
-  const diary = rowToDiary(shell)
-  const target = version == null ? diary.headVersion : Number(version)
+  if (id === '' || !derivedAccessCurrent(access)) return null
+  const visible = diaryVisible(access)
   const row = db.get<Record<string, unknown>>(
-    'SELECT * FROM diary_versions WHERE diary_id = ? AND version = ?',
-    [id, target],
+    `SELECT d.*, v.version, v.body, v.source_refs, v.tension_refs, v.algorithm_version, v.content_hash,
+            v.created_at AS version_created_at
+      FROM diaries d JOIN diary_versions v ON v.diary_id=d.diary_id AND v.version=COALESCE(?,d.head_version)
+      WHERE d.diary_id=? AND (${visible.sql})`,
+    [version ?? null, id, ...visible.params],
   )
-  return { diary, version: row ? rowToVersion(row) : null }
+  return row && derivedAccessCurrent(access)
+    ? { diary: rowToDiary(row), version: rowToVersion({ ...row, created_at: row.version_created_at }) }
+    : null
 }
 
 export function listDiaries(db: Db, filter: DiaryFilter = {}): DiaryRecord[] {
-  const where: string[] = []
-  const params: Array<string | number> = []
+  const access = filter.access ?? {}
+  if (!derivedAccessCurrent(access)) return []
+  const visible = diaryVisible(access)
+  const where = [`(${visible.sql})`]
+  const params = [...visible.params]
   if (filter.localDate) {
-    where.push('local_date = ?')
+    where.push('d.local_date = ?')
     params.push(clean(filter.localDate, 10))
   }
   if (filter.contactId !== undefined) {
     if (filter.contactId === null) {
-      where.push("scope_key = 'global'")
+      where.push("d.scope_key = 'global'")
     } else {
-      where.push('scope_key = ?')
-      params.push(`contact:${clean(filter.contactId, 64)}`)
+      where.push('d.contact_id = ?')
+      params.push(clean(filter.contactId, 64))
     }
   }
   const limit = Math.max(1, Math.min(200, Number(filter.limit ?? 50)))
-  const sql =
-    `SELECT * FROM diaries ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}` +
-    ' ORDER BY local_date DESC, diary_id ASC LIMIT ?'
-  return db.all<Record<string, unknown>>(sql, [...params, limit]).map(rowToDiary)
+  const sql = `SELECT d.* FROM diaries d JOIN diary_versions v ON v.diary_id=d.diary_id AND v.version=d.head_version
+    WHERE ${where.join(' AND ')} ORDER BY d.local_date DESC, d.diary_id ASC LIMIT ?`
+  const rows = db.all<Record<string, unknown>>(sql, [...params, limit])
+  return derivedAccessCurrent(access) ? rows.map(rowToDiary) : []
 }
 
 /**
@@ -249,11 +261,17 @@ export function upsertDiary(db: Db, input: UpsertDiaryInput): DiaryUpsertResult 
   const timezone = clean(input.timezone, 60) || 'Asia/Shanghai'
 
   return db.transaction((): DiaryUpsertResult => {
+    if (diaryReferencesWithdrawn(db, input.sourceRefs, input.tensionRefs ?? [])) {
+      throw new PsycheError(CODE.state, '日记证据已撤回')
+    }
     const existing = loadDiaryByKey(db, scopeKey, localDate)
     if (existing && existing.headVersion > 0) {
-      const head = readDiary(db, existing.diaryId)
-      if (head?.version && head.version.contentHash === input.contentHash) {
-        return { diaryId: existing.diaryId, version: head.version.version, created: false, updated: false }
+      const head = db.get<{ content_hash: string; algorithm_version: string }>(
+        'SELECT content_hash,algorithm_version FROM diary_versions WHERE diary_id=? AND version=?',
+        [existing.diaryId, existing.headVersion],
+      )
+      if (head?.content_hash === input.contentHash && head.algorithm_version === input.algorithmVersion) {
+        return { diaryId: existing.diaryId, version: existing.headVersion, created: false, updated: false }
       }
     }
 
@@ -330,12 +348,12 @@ export function deleteDiary(db: Db, diaryId: string): boolean {
  * 计算某个 IANA 时区下「某一天」的日期与 UTC 毫秒区间。
  *
  * 不使用运行机器的本地时区：`Intl.DateTimeFormat` 只按传入的 timeZone 换算。
- * 区间算法：取该时区下 YYYY-MM-DD 的 00:00，再用「该时刻的时区偏移」换回 UTC；
- * 偏移在 DST 切换日会变，所以迭代两次收敛。
+ * 在 UTC 时间轴上查找两个日期边界，适用于午夜因时区偏移而跳过的日期。
  */
 export function resolveDiaryDate(
   now: Date,
   timezone: string,
+  requestedDate?: string,
 ): { localDate: string; periodStart: number; periodEnd: number } {
   const tz = timezone.trim() || 'Asia/Shanghai'
   const fmt = new Intl.DateTimeFormat('en-CA', {
@@ -344,40 +362,25 @@ export function resolveDiaryDate(
     month: '2-digit',
     day: '2-digit',
   })
-  const localDate = fmt.format(now)
-  const [year, month, day] = localDate.split('-').map((part) => Number(part))
-
-  // 把「某时区下这一天的 00:00」换算成 UTC ms：
-  // 先用朴素 UTC 猜测，再用该猜测时刻的时区偏移校正；DST 切换日迭代两次足够收敛。
-  const zonedMidnight = (y: number, m: number, d: number): number => {
-    const naive = Date.UTC(y, m - 1, d)
-    let guess = naive
-    for (let i = 0; i < 2; i += 1) {
-      const parts = new Intl.DateTimeFormat('en-US', {
-        timeZone: tz,
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hour12: false,
-      }).formatToParts(new Date(guess))
-      const value = (type: string): number => {
-        const part = parts.find((item) => item.type === type)
-        return part ? Number(part.value) : 0
-      }
-      const hour = value('hour') === 24 ? 0 : value('hour')
-      const wallClock = Date.UTC(value('year'), value('month') - 1, value('day'), hour, value('minute'), value('second'))
-      // offset = 本地钟面 - UTC（东八区是 +8h）；用 naive - offset 把本地零点的钟面换回 UTC。
-      const offset = wallClock - guess
-      guess = naive - offset
-    }
-    return guess
+  const localDate = requestedDate ?? fmt.format(now)
+  const dayMs = 86_400_000
+  const anchor = Date.parse(`${localDate}T00:00:00.000Z`)
+  if (!/^[1-9]\d{3}-\d{2}-\d{2}$/u.test(localDate) || !Number.isFinite(anchor) ||
+      new Date(anchor).toISOString().slice(0, 10) !== localDate) {
+    throw new PsycheError(CODE.validation, '日记日期必须是有效的 YYYY-MM-DD', { localDate })
   }
-
-  const next = new Date(Date.UTC(year, month - 1, day + 1))
-  const periodStart = zonedMidnight(year, month, day)
-  const periodEnd = zonedMidnight(next.getUTCFullYear(), next.getUTCMonth() + 1, next.getUTCDate())
-  return { localDate, periodStart, periodEnd: periodEnd > periodStart ? periodEnd : periodStart + 86_400_000 }
+  const boundary = (at: number, after: boolean): number => {
+    let left = at - dayMs * 2
+    let right = at + dayMs * 2
+    while (right - left > 1) {
+      const middle = left + Math.floor((right - left) / 2)
+      const date = fmt.format(middle)
+      if (date < localDate || (after && date === localDate)) left = middle
+      else right = middle
+    }
+    return right
+  }
+  const periodStart = boundary(anchor, false)
+  const periodEnd = boundary(anchor + dayMs, true)
+  return { localDate, periodStart, periodEnd }
 }

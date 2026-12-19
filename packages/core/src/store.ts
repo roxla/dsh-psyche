@@ -1,4 +1,4 @@
-// 灵伴核心存储逻辑（设计 §5 / §9 / §11.3 / §11.4）
+// 心灵核心存储逻辑（设计 §5 / §9 / §11.3 / §11.4）
 //
 // 职责边界：
 // - 本文件只管「怎么写进 SQLite 才符合设计」，不碰 DSH 的工具/服务形态。
@@ -23,7 +23,8 @@ import { CODE, PsycheError, invalid } from './errors.js'
 import { PREFIX, newId, newWindowKey, stableStringify } from './ids.js'
 import { nowIso } from './adapter.js'
 import type { Db, DbLogger, Row, SqlParams } from './adapter.js'
-import type { GroupMessageInput, GroupMessageResult } from './room-intake.js'
+import { capturedMediaMetadata, isQqGroupTransportId, type GroupMessageInput, type GroupMessageResult } from './room-intake.js'
+import { groupReceiptAccount, usesGroupAccountReceipts } from './group-account-receipts.js'
 import { groupHash, groupNameMatches, groupPartsText, roomPolicy } from './group-policy.js'
 import { applyGroupCommand, readGroupBatch, readGroupSchedule, type GroupCommand } from './group-scheduling.js'
 import { groupProofData } from './group-proof.js'
@@ -37,7 +38,20 @@ import {
 import { recentApprovedAdjustments } from './proposals.js'
 import { assessQuality, type QualityAssessment } from './quality/index.js'
 import { decideAdmission, type AdmissionResult } from './admission/index.js'
-import { isArtifactVisibleInScope, upsertFtsRow, type FtsScope } from './fts.js'
+import { isArtifactVisibleInScope, sourceSessionCondition, upsertFtsRow, type FtsScope } from './fts.js'
+import {
+  andEventSourcesActive,
+  andExternalSourceActive,
+  andHeadEvidenceSourcesActive,
+  recordExternalSource,
+  requestExternalSourceDeletion,
+  revisionHasDeletedExternalSource,
+  sha256OfExternalContent,
+  sourceEvidenceWithdrawn,
+} from './external-source.js'
+import { completeWebActivity, WEB_ACTIVITY_REPEATED_RESULT, type WebActivityRun } from './activity-ledger.js'
+import { currentProjectSubmission, finishProjectSubmission, normalizeProjectDraft, projectSubmission, type ProjectSubmission } from './project-intake.js'
+import { saveCheckpoint } from './project-handoff-store.js'
 import {
   clampAffinity,
   clampDailyDelta,
@@ -66,7 +80,10 @@ import {
   type ContactTrustReviewPayload,
 } from './contact-trust.js'
 import type { RelationshipBrief } from './relationship-projection.js'
-import { RECALL_ABSTAIN_GUIDANCE, recallMemory, type RecallEngineResult, type RecallItem, type RecallResult, type RecallScope } from './recall.js'
+import { RECALL_ABSTAIN_GUIDANCE, readRecallHistory, recallHistoricalMemory, recallMemory, recheckDiaryResults, recheckRecallEvents, recheckRecallHeads,
+  type RecallEngineResult, type RecallItem, type RecallResult, type RecallScope } from './recall.js'
+import type { RecallHistoryQuery } from 'dsh-psyche-contract'
+import { andMemoryActive } from './memory-hygiene.js'
 import {
   createRecallRun,
   hashQueryText,
@@ -175,6 +192,56 @@ export const KIND_STATES: Readonly<Record<ArtifactKind, readonly ArtifactState[]
   relationship: ['active', 'challenged', 'superseded', 'retracted', 'forgotten'],
   procedure: ['draft', 'testing', 'active', 'deprecated'],
 })
+// Presentation differences are not new evidence. Keep arithmetic signs, numbers and negations.
+function claimKey(statement: string): string {
+  return statement.normalize('NFKC').toLowerCase()
+    .replace(/[\s\p{Cf}“”‘’「」『』]/gu, '')
+    .replace(/[。.!！]+$/u, '')
+    .replace(/^(?:用户表示|用户说|据用户描述|据用户反馈|结论|事实|记录)[:：]/u, '')
+}
+
+const GENERIC_CLAIM_BIGRAMS = new Set([
+  '用户', '主人', '本人', '自己', '目前', '现在', '以前', '最近', '曾经', '觉得', '认为', '表示', '有关', '关于',
+  '可能', '应该', '记录', '结论', '事实', '根据', '据说', '这个', '那个', '因为', '所以', '已经', '后来', '一次',
+  '一些', '一个', '时候', '事情', '内容', '提到', '说明', '感觉', '发现', '发生', '存在', '需要', '可以',
+])
+
+function claimNumbers(statement: string): string[] {
+  return [...statement.normalize('NFKC').matchAll(/\p{N}+(?:[.,]\p{N}+)*/gu)].map(match => match[0])
+}
+
+function claimNegations(statement: string): string[] {
+  return [...statement.normalize('NFKC').matchAll(/并非|不是|没有|从不|无需|避免|不|没|无|未|非/gu)].map(match => match[0])
+}
+
+function cjkClaimBigrams(statement: string): Set<string> {
+  const pairs = new Set<string>()
+  for (const run of statement.normalize('NFKC').matchAll(/[\u3400-\u4dbf\u4e00-\u9fff]+/gu)) {
+    const characters = Array.from(run[0])
+    for (let index = 0; index < characters.length - 1; index += 1) {
+      const pair = characters[index] + characters[index + 1]
+      if (!GENERIC_CLAIM_BIGRAMS.has(pair)) pairs.add(pair)
+    }
+  }
+  return pairs
+}
+
+/** Catch clear Chinese paraphrases without treating shared topic words as semantic proof. */
+function isConservativeClaimRewrite(previous: string, incoming: string): boolean {
+  if (claimNumbers(previous).join('|') !== claimNumbers(incoming).join('|')) return false
+  if (claimNegations(previous).join('|') !== claimNegations(incoming).join('|')) return false
+  const oldPairs = cjkClaimBigrams(previous)
+  const newPairs = cjkClaimBigrams(incoming)
+  if (oldPairs.size < 2 || newPairs.size < 2) return false
+  let shared = 0
+  for (const pair of oldPairs) if (newPairs.has(pair)) shared += 1
+  return shared >= 2 && shared / Math.min(oldPairs.size, newPairs.size) >= 0.35
+}
+
+function dormantState(state: ArtifactState): boolean {
+  return state === 'forgotten' || state === 'retracted' || state === 'deprecated' || state === 'superseded'
+}
+
 /** 新建结论的初始状态：procedure 从 draft 起步（要先试跑），其余直接 active。 */
 const INITIAL_STATE: Readonly<Record<ArtifactKind, ArtifactState>> = Object.freeze({
   fact: 'active',
@@ -381,6 +448,11 @@ export interface CaptureInput extends SourceRefsInput {
    * DSH 用 `${sessionId}:${seq}` 生成；不传就退化为「每次都是新来源」（手动工具路径靠 opId 幂等）。
    */
   captureKey?: string | null
+  /**
+   * 轮次身份（第 31 轮）：群聊按「发言轮」写入，同一账号同一群内发言人不变即续接同一轮。
+   * 缺省不写（NULL），摘要规划只认有轮次的来源。
+   */
+  turnId?: string | null
   metadata?: Record<string, unknown>
 }
 
@@ -580,6 +652,10 @@ export interface RecallQuery {
   kind?: string
   subject?: string
   limit?: number
+  ranking?: 'diverse'
+  matching?: 'expanded' | 'adaptive'
+  related?: boolean
+  history?: RecallHistoryQuery
   /** @deprecated R3 起事件收窄为 relatedEvents 摘要，不再单独返回事件栏。 */
   eventLimit?: number
   /** @deprecated R3 起事件收窄为 relatedEvents 摘要，不再单独返回事件栏。 */
@@ -588,6 +664,9 @@ export interface RecallQuery {
 
 /** Core 的构造配置：只调活动窗口长度和中性好感基准，其余走默认值。 */
 export interface CoreConfig {
+  /** Small sets of equivalent names supplied by the installation owner. */
+  recallAliases?: readonly (readonly string[])[]
+  recallScopedAliases?: readonly import('./recall-query-expansion.js').ScopedRecallAliases[]
   /** 独立证据窗口：同一会话内间隔不超过这么多分钟，算同一次活动（同一份证据）。 */
   independence?: { activityWindowMinutes?: number }
   /** 没有好感投影时的中性基准分，bandFor 再把它映射成档位。 */
@@ -757,6 +836,7 @@ export type WriteResult<T> = T extends unknown ? { ok: true; opId: string; repla
  * **不建回复轮、不排队、不发送**。幂等键 = platform + sessionRef + captureKey。
  */
 export interface PrivateMessageInput {
+  media?: readonly { type: string; count: number }[]
   /** 稳定 QQ 号（不是昵称）。 */
   stableUserId: string
   /** OneBot 消息 id；`captureKey` 由它构造，重复消息据此幂等。 */
@@ -767,6 +847,24 @@ export interface PrivateMessageInput {
   at?: string
   /** 会话引用，缺省 `qq-private-<stableUserId>`。 */
   sessionRef?: string
+  /**
+   * 收到这条消息的登录账号（可信值，由桥给）。
+   *
+   * 第 223 轮②：词条证据要按「登录账号 + 对象」核受众，而私聊这条采集路径过去
+   * 没有落账号——同一个人被两个账号各聊过一次时，来源就证明不了是谁看到的。
+   * 账号不合法时按未提供处理（宁可不记，也不记一个假账号）。
+   */
+  accountId?: string
+  /**
+   * 可信事件时间（消息真正被发生时的时间，不是收到的时间）。
+   *
+   * 第 224 轮 D3：QQ 入站的 `time` 早于绑定、晚于绑定都可能，把它和「收到时刻」
+   * 混成一列，规划就会把绑定前的原文当成新素材封存。这里分开收：`at` 仍是收到
+   * 时刻（写 metadata.dsh.receivedAt），`eventAt` 只有在来源能给出可信事件时间时
+   * 才写，并据此把 `captured_at` 记成事件时间、把 `metadata.dsh.timeSource` 标成
+   * `event`；拿不到就记 `capture`，规划层按不可信时间处理（不进窗口）。
+   */
+  eventAt?: string
   /** 发送者展示名，可选，仅用于建档时补名字。 */
   displayName?: string
 }
@@ -1135,7 +1233,7 @@ export interface FetchPayload {
 }
 
 /**
- * 灵伴的存储核心：所有落库/查询都从这里走，工具层只调这些 public 方法，不直接碰 db。
+ * 心灵的存储核心：所有落库/查询都从这里走，工具层只调这些 public 方法，不直接碰 db。
  * 约定：public 写方法一律经 #write（事务 + opId 幂等 + 失败记账）；读方法经 #read 或 #rows/#row；
  * 带 # 的私有方法都假定调用方已在事务里，自己不开事务（除了 #write 专门另开一笔记失败）。
  */
@@ -1533,11 +1631,13 @@ export class Core {
     const ids = parseList(sourceIds)
     if (ids.length === 0) return []
     const placeholders = ids.map(() => '?').join(',')
-    const rows = this.#rows<SourceRow>(`SELECT * FROM sources WHERE source_id IN (${placeholders})`, ids)
+    const rows = this.#rows<SourceRow>(`SELECT * FROM sources s WHERE s.source_id IN (${placeholders})
+      AND s.platform<>'project-mcp' AND ${andExternalSourceActive('s')}`, ids)
     const missing = ids.filter((id) => !rows.some((row) => row.source_id === id))
     if (missing.length > 0) {
       throw new PsycheError(CODE.notFound, `找不到这些 Source：${missing.join(', ')}`)
     }
+    if (sourceEvidenceWithdrawn(this.db, ids)) throw new PsycheError(CODE.state, '证据已撤回')
     // R6-CAP-2：被隔离的 Source 不能再当证据。原始记录保留（审计与追溯），
     // 但任何「用它支撑一条结论」的写入都必须在入口被挡下，否则隔离只是摆设。
     const quarantined = quarantinedIds(this.db, ids)
@@ -1575,6 +1675,41 @@ export class Core {
       stableUserId: input.stableUserId ?? null,
     })
     return this.#loadSources([created.sourceId])
+  }
+
+  /** Match evidence independently of the kind chosen by a later extractor. */
+  #rejectForgottenReplay(statement: string, sourceIds: string[], restoringId?: string): void {
+    const ids = [...new Set(sourceIds)]
+    if (!ids.length) return
+    const previous = this.#rows<{ statement: string }>(`
+      WITH RECURSIVE provenance(root, source_id) AS (
+        SELECT value, value FROM json_each(?)
+        UNION
+        SELECT p.root, ref.value FROM provenance p JOIN sources s ON s.source_id=p.source_id
+          JOIN json_each(CASE WHEN json_valid(s.quoted_source_refs) THEN s.quoted_source_refs ELSE '[]' END) ref
+      ), equivalent(root, source_id) AS (
+        SELECT root, source_id FROM provenance
+        UNION
+        SELECT p.root, old.source_id FROM provenance p
+          JOIN external_sources x ON x.source_id=p.source_id
+          JOIN external_sources old ON old.content_sha256=x.content_sha256
+            AND old.scope=x.scope AND old.scope_ref IS x.scope_ref AND old.kind=x.kind
+      ), reused AS (
+        SELECT e.artifact_id FROM equivalent p JOIN artifact_evidence e ON e.source_id=p.source_id
+        GROUP BY e.artifact_id HAVING count(DISTINCT p.root)=?
+      )
+      SELECT DISTINCT prior.statement FROM reused
+        JOIN artifacts a ON a.artifact_id=reused.artifact_id
+        JOIN artifact_revisions prior ON prior.artifact_id=a.artifact_id
+      WHERE a.persona_id=? AND a.artifact_id IS NOT ? AND (
+        SELECT state FROM artifact_revisions
+        WHERE artifact_id=a.artifact_id ORDER BY revision DESC LIMIT 1
+      ) IN ('forgotten','retracted','deprecated')`, [JSON.stringify(ids), ids.length, PERSONA_ID, restoringId ?? null])
+    const replayed = claimKey(statement)
+    if (previous.some(row => claimKey(row.statement) === replayed
+      || isConservativeClaimRewrite(row.statement, statement))) {
+      throw new PsycheError(CODE.state, '该结论已停用，旧证据不能重新建立同一结论')
+    }
   }
 
   /** 工具层用 subject、服务层用 subjectRefs，两者都认（§5.3 subjectRefs）。纯函数。 */
@@ -1705,8 +1840,7 @@ export class Core {
   }
 
   /**
-   * 把来源行映射成证据草稿。**纯函数，不写库**。
-   * 关键在 independenceKey：取 activity_window_key，即「同一次活动里的多条来源只算一份证据」；
+   * 把来源行映射成证据草稿。使用同一视频文件经外部来源登记的稳定标识，其他来源使用活动窗口；
    * 没有窗口 key 时才退回 source:<id>。否则同一个群里连说三句话就会被算成三份独立证据。
    */
   #evidenceFromSources(
@@ -1714,14 +1848,14 @@ export class Core {
     relation: EvidenceRelation = 'supports',
     confidence: Confidence = 'medium',
   ): EvidenceDraft[] {
-    return sourceRows.map((row) => ({
-      sourceId: row.source_id,
-      relation,
-      quote: null,
-      confidence,
-      independenceKey: row.activity_window_key || `source:${row.source_id}`,
-      sessionRef: row.session_ref || '',
-    }))
+    return sourceRows.map((row) => {
+      const origin = row.origin === 'external' && row.platform === 'local-video'
+        ? this.#row<{ provenance: string }>("SELECT provenance FROM external_sources WHERE source_id=? AND kind='file'", [row.source_id])
+        : undefined
+      const verifiedVideo = origin?.provenance && /^urn:psyche:video:[a-f0-9]{64}$/u.test(origin.provenance) ? origin.provenance : null
+      return { sourceId: row.source_id, relation, quote: null, confidence,
+        independenceKey: verifiedVideo || row.activity_window_key || `source:${row.source_id}`, sessionRef: row.session_ref || '' }
+    })
   }
 
   /**
@@ -1748,6 +1882,7 @@ export class Core {
     salience = 0,
     temporal = {},
     directExtraction = false,
+    restoring = false,
     disclosure = 'restricted',
     disclosureSource = 'default',
     opId = null,
@@ -1767,6 +1902,7 @@ export class Core {
     salience?: number
     temporal?: Record<string, unknown>
     directExtraction?: boolean
+    restoring?: boolean
     disclosure?: Disclosure
     disclosureSource?: DisclosureSource
     opId?: string | null
@@ -1778,6 +1914,9 @@ export class Core {
       throw new PsycheError(CODE.state, `${kind} 的状态只能是 ${allowed.join(' / ')}，收到「${state}」`)
     }
     const now = nowIso()
+    if (!dormantState(state)) {
+      this.#rejectForgottenReplay(statement, evidence.map(item => item.sourceId), restoring ? artifactId : undefined)
+    }
     const basisCount = evidence.length
     // 独立性按 independenceKey 去重，不按 sourceId：同一活动窗口里的多条来源只算一份证据
     const independent = new Set(evidence.map((item) => item.independenceKey)).size
@@ -1848,6 +1987,10 @@ export class Core {
          VALUES (?, ?, ?, ?, ?, ?)`,
         [artifactId, revision, item.targetArtifactId, item.targetRevision ?? null, item.relation, now],
       )
+    }
+    // Recheck the full graph in the write transaction, including inherited and event-only inputs.
+    if (revisionHasDeletedExternalSource(this.db, artifactId, revision)) {
+      throw new PsycheError(CODE.state, '证据已撤回')
     }
     // 最后推进 artifacts.updated_at：列表按「最近变动」排序要用它，不必再扫 revision
     this.db.run(`UPDATE artifacts SET updated_at = ? WHERE artifact_id = ?`, [now, artifactId])
@@ -1970,6 +2113,7 @@ export class Core {
            JOIN artifact_revisions r ON r.artifact_id = a.artifact_id
           WHERE r.revision = (SELECT max(revision) FROM artifact_revisions WHERE artifact_id = a.artifact_id)
             AND r.state IN ('active', 'challenged')
+            AND ${andHeadEvidenceSourcesActive()}
           ORDER BY r.updated_at DESC
           LIMIT 200`,
       )
@@ -2168,6 +2312,7 @@ export class Core {
     )
     if (!artifact) return
     const head = this.#head(artifact.artifact_id)
+    if (dormantState(head.state)) return
     const revision = this.#insertRevision({
       artifactId: head.artifact_id,
       kind: 'stance',
@@ -2318,7 +2463,7 @@ export class Core {
     tool: string,
     args: unknown,
     work: (meta: WriteMeta) => T,
-    { important = true, source = 'tool' }: { important?: boolean; source?: string } = {},
+    { important = true, source = 'tool', authorize }: { important?: boolean; source?: string; authorize?: () => void } = {},
   ): Promise<WriteResult<T>> {
     // 冻结期一刀切：恢复已经排好队，新记忆不能再进来（否则预恢复包不等于替换前状态）
     if (this.#writesFrozen) {
@@ -2336,6 +2481,7 @@ export class Core {
     const run = (): { replayed: boolean; payload: T } =>
       this.db.transaction(
         () => {
+          authorize?.()
           const prior = this.#row<{ op_id: string; status: string; result: string | null; args_hash: string }>(
             `SELECT op_id, status, result, args_hash FROM operations WHERE op_id = ?`,
             [opId],
@@ -2488,24 +2634,261 @@ export class Core {
     return { ...result, ok: true }
   }
 
+  /** Explicit desktop import. The same transaction writes the evidence and its governance record. */
+  async importWebSource(input: {
+    url: string; title: string; text: string; fetchedAt: string; publishedAt: string | null
+    extraction: 'text/plain' | 'text/html'; createdBy: string; provider?: string
+  }, authorize?: () => void, activity?: WebActivityRun) {
+    return this.#importExternalText({ ...input, kind: 'web', metadata: { title: input.title, publishedAt: input.publishedAt,
+      extraction: input.extraction, locator: 'normalized-text-lines', ...(input.provider ? { provider: input.provider } : {}) } }, authorize, activity)
+  }
+
+  async importVideoSubtitles(input: {
+    url: string; title: string; text: string; fetchedAt: string; createdBy: string; format: 'srt' | 'vtt'; cueCount: number
+    provider?: string; submittedSubtitleSha256?: string
+  }, authorize?: () => void) {
+    return this.#importExternalText({ ...input, kind: 'video', metadata: { title: input.title,
+      extraction: input.format, contentLevel: 'subtitles', cueCount: input.cueCount, locator: 'cue-time-ranges',
+      ...(input.provider ? { provider: input.provider } : {}),
+      ...(input.submittedSubtitleSha256 ? { submittedSubtitleSha256: input.submittedSubtitleSha256 } : {}) } }, authorize)
+  }
+
+  participantSources(before?: number) {
+    if (before !== undefined && (!Number.isSafeInteger(before) || before <= 0)) throw invalid('来源分页参数无效')
+    const rows = this.db.all<{
+      cursor: number; sourceId: string; digest: string; component: string; source: string; version: string
+      createdAt: number; withdrawn: number; provider: string
+    }>(`SELECT s.rowid AS cursor, s.source_id AS sourceId, x.content_sha256 AS digest, x.created_at AS createdAt,
+        json_extract(s.metadata, '$.component') AS component, json_extract(s.metadata, '$.provider') AS provider,
+        json_extract(s.metadata, '$.source') AS source, json_extract(s.metadata, '$.version') AS version,
+        EXISTS(SELECT 1 FROM external_source_deletion_events d WHERE d.source_id=x.source_id) AS withdrawn
+      FROM sources s JOIN external_sources x ON s.source_id=x.source_id
+      WHERE s.platform='participant' AND s.persona_id='main' AND s.origin='external' AND s.channel='system'
+        AND x.kind='file' AND x.scope='personal' AND x.disclosure='private' AND x.provenance LIKE 'urn:psyche:participant:%'
+        AND json_valid(s.metadata) AND s.rowid < ? ORDER BY s.rowid DESC LIMIT 11`, [before ?? Number.MAX_SAFE_INTEGER])
+    return { items: rows.slice(0, 10), next: rows.length > 10 ? rows[9]!.cursor : null }
+  }
+
+  async withdrawParticipantSource(sourceId: string, digest: string, by: string, authorize: () => void) {
+    return this.#write('psyche_withdraw_participant_source', { sourceId, digest, by }, () => {
+      const found = this.#row(`SELECT 1 FROM sources s JOIN external_sources x ON x.source_id=s.source_id
+        WHERE s.source_id=? AND x.content_sha256=? AND s.platform='participant' AND s.persona_id='main'
+          AND s.origin='external' AND s.channel='system' AND x.kind='file' AND x.scope='personal'
+          AND x.disclosure='private' AND x.provenance LIKE 'urn:psyche:participant:%'`, [sourceId, digest])
+      if (!found) throw new Error('ECOSYSTEM_SOURCE_VERSION_CONFLICT')
+      const result = requestExternalSourceDeletion(this.db, { sourceId, by, reason: 'owner_withdrew_participant_source' })
+      authorize()
+      return { sourceId, idempotent: result.idempotent }
+    }, { source: 'owner', authorize })
+  }
+
+  async importParticipantSource(input: {
+    provider: string; component: string; source: string; version: string; text: string; createdBy: string
+  }, authorize: () => void) {
+    const { provider, component, source, version, createdBy } = input
+    if (!/^[a-f0-9]{64}$/.test(provider) || !/^[a-zA-Z0-9_.:@-]{1,96}$/.test(source) ||
+        !/^[a-zA-Z0-9_.:@-]{1,64}$/.test(version) || input.text.length > 4000) throw invalid('插件来源无效')
+    const text = requireText(input.text, 'text', 4000)
+    const digest = sha256OfExternalContent(text)
+    const provenance = 'urn:psyche:participant:' + sha256OfExternalContent(JSON.stringify([provider, source]))
+    return this.#write('psyche_import_participant_source', input, () => {
+      const previous = this.#row<{ source_id: string; content_sha256: string; withdrawn: number }>(
+        `SELECT x.source_id,x.content_sha256,
+          EXISTS (SELECT 1 FROM external_source_deletion_events d WHERE d.source_id=x.source_id) AS withdrawn
+          FROM external_sources x JOIN sources s ON s.source_id=x.source_id
+          WHERE x.provenance=? AND x.kind='file' AND s.platform='participant'
+            AND json_extract(s.metadata,'$.version')=?`, [provenance, version])
+      if (previous) {
+        if (previous.withdrawn) throw new Error('ECOSYSTEM_SOURCE_WITHDRAWN')
+        if (previous.content_sha256 !== digest) throw new Error('ECOSYSTEM_SOURCE_VERSION_CONFLICT')
+        return { sourceId: previous.source_id, imported: false }
+      }
+      // A provider may relabel an unchanged item. Do not give it another independent source or a new retention window.
+      const identical = this.#row<{ source_id: string; withdrawn: number }>(
+        `SELECT x.source_id, EXISTS(SELECT 1 FROM external_source_deletion_events d WHERE d.source_id=x.source_id) AS withdrawn
+          FROM external_sources x WHERE x.provenance=? AND x.kind='file' AND x.content_sha256=?
+          ORDER BY withdrawn DESC, x.created_at LIMIT 1`, [provenance, digest])
+      if (identical?.withdrawn) throw new Error('ECOSYSTEM_SOURCE_WITHDRAWN')
+      if (identical) return { sourceId: identical.source_id, imported: false }
+      const captured = this.#insertSource({ origin: 'external', kind: 'action', platform: 'participant', channel: 'system',
+        sessionRef: provenance, text, captureKey: 'participant:' + version,
+        metadata: { component, provider, source, version, contentSha256: digest } })
+      const result = recordExternalSource(this.db, {
+        sourceId: captured.sourceId, kind: 'file', provenance, content: text, scope: 'personal', disclosure: 'private', createdBy,
+      })
+      if (result.row.deletion_action !== null) throw new Error('ECOSYSTEM_SOURCE_WITHDRAWN')
+      authorize()
+      return { sourceId: captured.sourceId, imported: result.created }
+    }, { source: 'owner', authorize })
+  }
+
+  async importLocalVideoReview(input: { fileSha256: string; name: string; reviewedAt: string; observations: string; createdBy: string },
+    authorize: () => void) {
+    if (!/^[a-f0-9]{64}$/u.test(input.fileSha256) || !Number.isFinite(Date.parse(input.reviewedAt))) {
+      throw new Error('ECOSYSTEM_VIDEO_INVALID_OBSERVATION')
+    }
+    const text = requireText(input.observations, 'observations', 18_000)
+    const title = cleanText(input.name, 200)
+    const sha = sha256OfExternalContent(text)
+    const provenance = `urn:psyche:video:${input.fileSha256}`
+    return this.#write('psyche_import_local_video', input, () => {
+      if (this.#row(`SELECT 1 FROM external_sources x JOIN external_source_deletion_events d ON d.source_id=x.source_id
+        WHERE x.kind='file' AND x.provenance=? AND x.content_sha256=? LIMIT 1`, [provenance, sha])) {
+        throw new Error('ECOSYSTEM_VIDEO_SOURCE_WITHDRAWN')
+      }
+      const captured = this.#insertSource({ origin: 'external', kind: 'video', platform: 'local-video', channel: 'web',
+        sessionRef: provenance, text, at: input.reviewedAt, captureKey: `video-review:${sha}`,
+        metadata: { title, reviewedAt: input.reviewedAt, contentSha256: sha, fileSha256: input.fileSha256, contentLevel: 'observations' } })
+      const result = recordExternalSource(this.db, {
+        sourceId: captured.sourceId, kind: 'file', provenance, content: text, scope: 'personal', disclosure: 'public',
+        createdBy: input.createdBy, retentionDays: null,
+      })
+      return { sourceId: captured.sourceId, imported: result.created }
+    }, { source: 'owner', authorize })
+  }
+
+  async decideProjectSubmission(input: {
+    submissionId: string; draftHash: string; decision: 'approve' | 'reject'; ownerId: string; localOwnerId: string
+  }, authorizeOwner: () => void, authorizeSubmitter: (item: ProjectSubmission) => void) {
+    const result = await this.#write('psyche_project_checkpoint_intake', input, () => {
+      const item = projectSubmission(this.db, input.submissionId)
+      if (!item || item.draftHash !== input.draftHash) throw new Error('ECOSYSTEM_PROJECT_SUBMISSION_CONFLICT')
+      const expectedState = input.decision === 'approve' ? 'approved' : 'rejected'
+      if (item.state === expectedState) return { submissionId: item.submissionId, state: item.state, revision: item.acceptedRevision }
+      if (item.state !== 'pending' || item.draft === null) throw new Error('ECOSYSTEM_PROJECT_SUBMISSION_CONFLICT')
+      if (input.decision === 'reject') return finishProjectSubmission(this.db, item, input.ownerId, null)
+      authorizeSubmitter(item)
+      const stage = currentProjectSubmission(this.db, item)
+      if (!stage || stage.revision !== item.expectedRevision || sha256OfExternalContent(item.draft) !== item.draftHash) {
+        throw new Error('ECOSYSTEM_PROJECT_SUBMISSION_CONFLICT')
+      }
+      const draft = normalizeProjectDraft(JSON.parse(item.draft))
+      const at = nowIso()
+      const source = this.#insertSource({
+        origin: 'external', kind: 'action', platform: 'project-mcp', channel: 'system', sessionRef: stage.sessionRef,
+        text: item.draft, at, captureKey: `checkpoint:${item.submissionId}`,
+        metadata: { submissionId: item.submissionId, projectId: item.projectId, branchKey: item.branchKey },
+      })
+      recordExternalSource(this.db, {
+        sourceId: source.sourceId, kind: 'file', provenance: `mcp:${item.peerFingerprint}:${item.submissionId}`,
+        content: item.draft, scope: 'personal', disclosure: 'public', createdBy: input.localOwnerId, retentionDays: null,
+      })
+      const position = Math.max(1, stage.handoff)
+      const saved = saveCheckpoint(this.db, {
+        projectId: item.projectId, branchKey: item.branchKey, bindingId: item.bindingId, mode: 'manual',
+        requestId: `mcp-${item.submissionId}`, payloadHash: item.draftHash, fromSeq: position, toSeq: position,
+        algorithmVersion: 'mcp-owner-intake-v1', expectedRevision: item.expectedRevision,
+        digest: { bodyJson: JSON.stringify({ submissionId: item.submissionId, draftHash: item.draftHash }), sourceIds: [source.sourceId] },
+        revision: { currentGoal: draft.goal, completed: draft.completed ? [draft.completed] : [],
+          blockers: draft.blocker ? [draft.blocker] : [], nextSteps: draft.nextStep ? [draft.nextStep] : [],
+          decisions: draft.decision ? [draft.decision] : [], confidence: 'medium', generator: 'mcp-owner-intake-v1' },
+        references: [{ itemKey: 'mcp-owner-intake', sourceId: source.sourceId }],
+      })
+      if (!saved.saved) throw new Error('ECOSYSTEM_PROJECT_SUBMISSION_CONFLICT')
+      return finishProjectSubmission(this.db, item, input.ownerId, saved.revision)
+    }, { source: 'owner', authorize: authorizeOwner })
+    return { submissionId: result.submissionId, state: result.state, revision: result.revision }
+  }
+
+  #importExternalText(input: {
+    url: string; text: string; fetchedAt: string; createdBy: string; kind: 'web' | 'video'; metadata: Record<string, unknown>
+  }, authorize?: () => void, activity?: WebActivityRun) {
+    const text = requireText(input.text, 'text', 18_000)
+    const url = new URL(input.url)
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash || url.href.length > 2048) {
+      throw invalid('网页来源地址非法')
+    }
+    const sha = sha256OfExternalContent(text)
+    const captureKey = `${input.kind}:${sha256OfExternalContent(url.href)}:${sha}`
+    return this.#write('psyche_import_external_text', input, ({ opId }) => {
+      const captured = this.#insertSource({
+        origin: 'external', kind: input.kind, platform: 'web', channel: 'web', sessionRef: 'psyche:web-import',
+        text, captureKey, at: input.fetchedAt,
+        metadata: { ...input.metadata, url: url.href, fetchedAt: input.fetchedAt, contentSha256: sha },
+      })
+      const result = recordExternalSource(this.db, {
+        sourceId: captured.sourceId, kind: input.kind === 'web' ? 'web' : 'file', provenance: url.href, content: text,
+        scope: 'personal', disclosure: 'public', createdBy: input.createdBy,
+      })
+      if (result.row.deletion_action !== null) throw invalid('这个版本已撤回，请核对来源记录')
+      if (activity) {
+        if (!authorize || activity.personaId !== PERSONA_ID || input.metadata.provider !== activity.provider) {
+          throw new Error('ECOSYSTEM_ACTIVITY_UNAVAILABLE')
+        }
+        const source = this.#row<SourceRow>('SELECT * FROM sources WHERE source_id=?', [captured.sourceId])
+        if (!source) throw new Error('ECOSYSTEM_ACTIVITY_UNAVAILABLE')
+        const eventId = this.#insertEvent({ kind: 'interaction', type: 'action_result',
+          text: result.created ? '已读取公开网页' : WEB_ACTIVITY_REPEATED_RESULT,
+          at: input.fetchedAt, sourceRows: [source], opId })
+        completeWebActivity(this.db, activity, captured.sourceId, eventId, Date.now())
+      }
+      return { sourceId: captured.sourceId, imported: result.created, hash: sha, riskFlags: JSON.parse(result.row.risk_flags) as string[] }
+    }, { authorize })
+  }
+
   /** 与 capture 走同一个 #insertSource，只有「不打 debug 日志」这一点不同。写库、开事务。 */
   async perceive(input: CaptureInput = {}): Promise<{ ok: true } & CaptureResult> {
     const source = this.db.transaction(() => this.#insertSource(input))
     return { ok: true, ...source }
   }
 
+  #groupIntakeReference(input: GroupMessageInput, roomId: string | null, accountKey: string | null, sessionRef: string) {
+    if (!roomId || !accountKey || !input.replyToMessageId) return { reply: undefined, delivered: undefined }
+    const quoted = this.#row<SourceRow & { metadata: string | null }>(
+      `SELECT s.* FROM sources s WHERE s.persona_id=? AND s.platform='qq' AND s.channel='group' AND s.room_id=?
+       AND s.session_ref=? AND s.message_id=? AND ${andExternalSourceActive('s')}
+       AND NOT EXISTS (SELECT 1 FROM quarantined_sources q WHERE q.source_id=s.source_id)
+       ORDER BY s.rowid DESC LIMIT 1`, [PERSONA_ID, roomId, sessionRef, input.replyToMessageId],
+    )
+    const reply = quoted && groupReceiptAccount(quoted, input.externalRoomId) === accountKey ? quoted : undefined
+    const delivered = this.#row<{ source_id: string }>(
+      `SELECT b.source_id FROM room_reply_bindings b JOIN sources s ON s.source_id=b.source_id
+        WHERE b.platform='qq' AND b.account_key=? AND b.room_id=? AND b.platform_message_id=? AND s.origin='self'
+          AND s.room_id=b.room_id AND ${andExternalSourceActive('s')}
+          AND NOT EXISTS (SELECT 1 FROM quarantined_sources q WHERE q.source_id=s.source_id)`,
+      [accountKey, roomId, input.replyToMessageId],
+    )
+    return { reply, delivered }
+  }
+
+  #retainsGroupInput(input: GroupMessageInput, mentionedSelf: boolean, referencedSelf: boolean, namedSelf: boolean): boolean {
+    return input.captureMode === 'all_visible_messages' || mentionedSelf || referencedSelf || namedSelf
+  }
+
+  /** A trusted bridge can ask before fetching audio. This never creates a room or a receipt. */
+  groupVoiceCaptureEligible(input: GroupMessageInput): boolean {
+    if (this.writesFrozen || input.text.length > 18_500 || typeof input.selfId !== 'string' || !/^[1-9][0-9]{0,19}$/.test(input.selfId) ||
+        !usesGroupAccountReceipts(this.db)) return false
+    const room = this.#row<{ room_id: string; active: number }>(
+      `SELECT room_id,active FROM rooms WHERE persona_id=? AND platform='qq' AND channel='group' AND external_room_id=?`,
+      [PERSONA_ID, input.externalRoomId],
+    )
+    if (room && room.active !== 1) return false
+    const accountKey = groupHash(input.selfId)
+    if (room && this.#row('SELECT 1 FROM room_message_seq WHERE room_id=? AND platform=? AND account_key=? AND message_id=?',
+      [room.room_id, 'qq', accountKey, input.messageId])) return false
+    const { reply, delivered } = this.#groupIntakeReference(input, room?.room_id ?? null,
+      accountKey, `qq-group-${input.selfId}-${input.externalRoomId}`)
+    return this.#retainsGroupInput(input, input.mentions?.includes(input.selfId) === true, reply?.origin === 'self' || !!delivered,
+      !!input.policy && !!input.parts && groupNameMatches(input.parts, input.policy.names).length > 0)
+  }
+
   /** D-1 可信桥接专用；不挂模型工具。Source/Event/序号同事务，普通消息不存正文。 */
-  async ingestGroupMessage(input: GroupMessageInput): Promise<WriteResult<GroupMessageResult>> {
-    return this.#write('psyche_group_intake', input, ({ opId }) => {
-      const qqId = (value: unknown): value is string => typeof value === 'string' && /^[1-9][0-9]{0,19}$/.test(value)
+  async ingestGroupMessage(input: GroupMessageInput, authorize?: () => void): Promise<WriteResult<GroupMessageResult>> {
+    const qqId = (value: unknown): value is string => typeof value === 'string' && /^[1-9][0-9]{0,19}$/.test(value)
+    const result = await this.#write('psyche_group_intake', input, ({ opId }) => {
       if (!qqId(input.externalRoomId) || !qqId(input.stableUserId)) throw invalid('群或发送者身份非法')
       if (typeof input.messageId !== 'string' || !/^[A-Za-z0-9_:-]{1,120}$/.test(input.messageId)) throw invalid('群消息身份缺失或非法')
       if (!['mentioned_only', 'all_visible_messages'].includes(input.captureMode)) throw invalid('群采集模式非法')
       if (typeof input.text !== 'string' || input.text.length > 20000) throw invalid('群消息正文长度非法')
+      if (input.voiceTranscript !== undefined && (typeof input.voiceTranscript !== 'string' || !input.voiceTranscript.trim() ||
+        input.voiceTranscript.length > 1200 || !qqId(input.selfId))) throw invalid('GROUP_VOICE_INVALID')
       const policy=input.policy===undefined?null:roomPolicy(input.policy)
       if(policy&&(policy.externalRoomId!==input.externalRoomId||policy.captureMode!==input.captureMode))throw invalid('GROUP_POLICY_BINDING')
       if(input.parts&&groupPartsText(input.parts)!==input.text)throw invalid('GROUP_PARTS_TEXT_MISMATCH')
       if(input.schedulingReady!==undefined&&typeof input.schedulingReady!=='boolean')throw invalid('GROUP_READY_INVALID')
+      const transportId = input.transportId ?? 'qq-onebot'
+      if (!isQqGroupTransportId(transportId)) throw invalid('GROUP_ROUTE_INVALID')
       const nameMatches=policy&&input.parts?groupNameMatches(input.parts,policy.names):[]
       const at = input.at ?? nowIso()
       if (!Number.isFinite(Date.parse(at))) throw invalid('群消息采集时间非法')
@@ -2519,15 +2902,29 @@ export class Core {
       const roomId = this.#ensureRoom({ platform: 'qq', channel: 'group', externalRoomId: input.externalRoomId })!
       const room = this.#row<{ active: number; capture_mode: string }>('SELECT active,capture_mode FROM rooms WHERE room_id=? AND persona_id=?', [roomId, PERSONA_ID])
       if (!room || room.active !== 1) throw invalid('群 Room 已停用')
+      const groupAccount = qqId(input.selfId) ? input.selfId : null
+      const accountKey = groupAccount === null ? null : groupHash(groupAccount)
+      const accountReceipts = usesGroupAccountReceipts(this.db)
       const prior = this.#row<{ room_seq: number; source_id: string | null; event_id: string | null }>(
-        'SELECT room_seq,source_id,event_id FROM room_message_seq WHERE platform=? AND room_id=? AND message_id=?',
-        ['qq', roomId, input.messageId],
+        `SELECT room_seq,source_id,event_id FROM room_message_seq WHERE platform=? AND room_id=? AND message_id=?${accountReceipts ? ' AND account_key=?' : ''}`,
+        accountReceipts ? ['qq', roomId, input.messageId, accountKey ?? ''] : ['qq', roomId, input.messageId],
       )
       if (prior) {
         if (prior.source_id) {
-          const source = this.#row<SourceRow>('SELECT * FROM sources WHERE source_id=?', [prior.source_id])
+          const source = this.#row<SourceRow & { metadata: string | null }>('SELECT * FROM sources WHERE source_id=?', [prior.source_id])
           if (!source) throw invalid('群消息来源引用损坏')
-          this.#replaySource(source, { text: input.text, origin: 'user', kind: 'message' })
+          if (accountKey === null || groupReceiptAccount(source, input.externalRoomId) !== accountKey) {
+            throw invalid('GROUP_RECEIPT_ACCOUNT_UNVERIFIED')
+          }
+          if (this.#row(`SELECT 1 FROM sources s WHERE s.source_id=? AND ${andExternalSourceActive('s')}
+            AND NOT EXISTS (SELECT 1 FROM quarantined_sources q WHERE q.source_id=s.source_id)`, [source.source_id]) === undefined) {
+            return { roomId, roomSeq: prior.room_seq, sourceId: null, eventId: null, retained: false, replayed: true }
+          }
+          const metadata = parseJson<{ groupVoiceBaseHash?: unknown } | null>(source.metadata, null)
+          if (typeof metadata?.groupVoiceBaseHash === 'string' && hashText(cleanText(input.text, 20_000) || '') !== metadata.groupVoiceBaseHash) {
+            throw new PsycheError(CODE.captureConflict, '同一群消息的原始内容与已有来源不一致', { sourceId: source.source_id })
+          }
+          this.#replaySource(source, { text: metadata?.groupVoiceBaseHash ? source.text ?? '' : input.text, origin: 'user', kind: 'message' })
           const sender = this.#row<{ stable_user_id: string }>('SELECT stable_user_id FROM contacts WHERE contact_id=?', [source.sender_contact_id])
           if (sender?.stable_user_id !== input.stableUserId) throw invalid('同一群消息的发送者身份冲突')
         }
@@ -2539,16 +2936,25 @@ export class Core {
       if (!Number.isSafeInteger(last) || last >= Number.MAX_SAFE_INTEGER) throw invalid('群序号容量已耗尽')
       const roomSeq = last + 1
       const contactId = this.#resolveContactSync({ platform: 'qq', stableUserId: input.stableUserId, roomId })
-      const reply = input.replyToMessageId ? this.#row<{ source_id: string; origin: string }>(
-        "SELECT source_id,origin FROM sources WHERE persona_id=? AND platform='qq' AND channel='group' AND room_id=? AND message_id=? ORDER BY rowid DESC LIMIT 1",
-        [PERSONA_ID, roomId, input.replyToMessageId],
-      ) : undefined
-      const accountKey=qqId(input.selfId)?groupHash(input.selfId):null
-      const delivered=accountKey&&input.replyToMessageId?this.#row<{source_id:string}>(
-        "SELECT b.source_id FROM room_reply_bindings b JOIN sources s ON s.source_id=b.source_id WHERE b.platform='qq' AND b.account_key=? AND b.room_id=? AND b.platform_message_id=? AND s.origin='self' AND s.room_id=b.room_id",
-        [accountKey,roomId,input.replyToMessageId]):undefined
+      // 第 29 轮：群会话也按登录账号落 `session_ref`（`qq-group-<账号>-<群号>`），
+      // 否则同一群里两个账号的原文会混进同一个会话。拿不到可信账号时才退回旧形态。
+      const groupSessionRef = groupAccount === null
+        ? `qq-group-${input.externalRoomId}`
+        : `qq-group-${groupAccount}-${input.externalRoomId}`
+      const { reply, delivered } = this.#groupIntakeReference(input, roomId, accountKey, groupSessionRef)
+      // 第 24 轮：群消息与私聊同一口径——有可信事件时间就记事件时间并标 `event`，
+      // 否则把接收时刻当 `capture`。`captured_at` 仍是「这一行在时间轴上的位置」。
+      const groupEventAt = typeof input.eventAt === 'string' && input.eventAt.trim() !== '' ? input.eventAt.trim() : null
+      const groupCapturedAt = groupEventAt ?? at
+      const groupTimeSource = groupEventAt === null ? 'capture' : 'event'
+      // 第 31 轮：群轮次＝「发言轮」。同一账号、同一群内连续消息的发言人不变 → 续接上一轮；
+      // 换人 → 开新轮（旧轮随之关闭，开放轮只可能是最后一条）。身份不明的发言打断连续性并
+      // 自身不成轮，避免把别人的发言并进来。缺可信账号时不记账（与私聊同口径）。
+      const groupTurnId = groupAccount === null
+        ? null
+        : this.#groupTurnIdFor({ roomId, sessionRef: groupSessionRef, stableUserId: input.stableUserId, messageId: input.messageId })
       const atMatch=qqId(input.selfId)&&mentions.includes(input.selfId)
-      const retained = input.captureMode === 'all_visible_messages' || atMatch || reply?.origin === 'self' || !!delivered || nameMatches.length>0
+      const retained = this.#retainsGroupInput(input, atMatch, reply?.origin === 'self' || !!delivered, nameMatches.length > 0)
       const reasons=policy?[
         ...(atMatch&&policy.triggers.at?['at']:[]),...(delivered&&policy.triggers.reply?['reply']:[]),
         ...(nameMatches.length&&policy.triggers.name?['name']:[]),
@@ -2556,28 +2962,79 @@ export class Core {
       let sourceId: string | null = null
       let eventId: string | null = null
       if (retained) {
+        const transcript = accountReceipts && input.text.length <= 18_500 ? input.voiceTranscript?.trim() : undefined
+        const text = transcript ? `${input.text ? `${input.text}\n` : ''}[语音转写] ${transcript}` : input.text
         const source = this.#insertSource({
-          platform: 'qq', channel: 'group', roomId, sessionRef: `qq-group-${input.externalRoomId}`,
+          platform: 'qq', channel: 'group', roomId, sessionRef: groupSessionRef,
           senderContactId: contactId, messageId: input.messageId, replyToMessageId: input.replyToMessageId,
-          mentions, quotedSourceRefs: delivered?[delivered.source_id]:reply?[reply.source_id]:[], origin: 'user', kind: 'message', text: input.text,
-          captureKey: `qq-group:${input.externalRoomId}:message:${input.messageId}`, at,
-          ...(policy?{metadata:{groupIntakeVersion:2,policyHash:policy.policyHash,reasons,nameMatches,accountKey,legacySelfReference:reply?.origin==='self'&&!delivered}}:{}),
+          mentions, quotedSourceRefs: delivered?[delivered.source_id]:reply?[reply.source_id]:[], origin: 'user', kind: 'message', text,
+          turnId: groupTurnId,
+          captureKey: `qq-group:${input.externalRoomId}:message:${input.messageId}`, at: groupCapturedAt,
+          metadata:{
+            ...capturedMediaMetadata(input.media),
+            dsh:{timeSource:groupTimeSource,...(groupEventAt===null?{}:{eventAt:groupEventAt}),receivedAt:at},
+            ...(groupAccount === null ? {} : { qqAccountId: groupAccount }),
+            ...(transcript ? { groupVoiceBaseHash: hashText(cleanText(input.text, 20_000) || '') } : {}),
+            ...(policy?{groupIntakeVersion:2,policyHash:policy.policyHash,reasons,nameMatches,accountKey,legacySelfReference:reply?.origin==='self'&&!delivered}:{}),
+          },
         })
         sourceId = source.sourceId
         eventId = this.#insertEvent({ kind: 'interaction', type: 'conversation', text: '群内消息已采集', at,
-          sessionRef: `qq-group-${input.externalRoomId}`, roomId, subjectRefs: [contactId], opId,
+          sessionRef: groupSessionRef, roomId, subjectRefs: [contactId], opId,
           sourceRows: [this.#row<SourceRow>('SELECT * FROM sources WHERE source_id=?', [sourceId])!],
         })
       }
-      this.db.run('INSERT INTO room_message_seq(room_id,platform,message_id,room_seq,source_id,event_id,received_at) VALUES (?,?,?,?,?,?,?)',
-        [roomId, 'qq', input.messageId, roomSeq, sourceId, eventId, at])
+      if (accountReceipts) {
+        this.db.run('INSERT INTO room_message_seq(room_id,platform,message_id,room_seq,source_id,event_id,received_at,account_key) VALUES (?,?,?,?,?,?,?,?)',
+          [roomId, 'qq', input.messageId, roomSeq, sourceId, eventId, at, accountKey ?? ''])
+      } else {
+        this.db.run('INSERT INTO room_message_seq(room_id,platform,message_id,room_seq,source_id,event_id,received_at) VALUES (?,?,?,?,?,?,?)',
+          [roomId, 'qq', input.messageId, roomSeq, sourceId, eventId, at])
+      }
       this.db.run('UPDATE room_participation_state SET last_seq=?,updated_at=? WHERE room_id=?', [roomSeq, at, roomId])
       const ms=Date.parse(at)
-      this.db.run("UPDATE room_triggers SET last_arrival_ms=MAX(last_arrival_ms,?) WHERE room_id=? AND state='armed'",[ms,roomId])
+      if (accountKey) this.db.run("UPDATE room_triggers SET last_arrival_ms=MAX(last_arrival_ms,?) WHERE room_id=? AND account_key=? AND transport_id=? AND state='armed'",[ms,roomId,accountKey,transportId])
       if(sourceId&&policy&&reasons.length&&accountKey) this.db.run(`INSERT INTO room_triggers(room_id,room_seq,source_id,policy_hash,account_key,transport_id,state,reason,created_ms,last_arrival_ms)
-        VALUES(?,?,?,?,?,'qq-onebot',?,?,?,?)`,[roomId,roomSeq,sourceId,policy.policyHash,accountKey,input.schedulingReady===true&&policy.reply.enabled?'armed':'suppressed',input.schedulingReady===true&&policy.reply.enabled?null:'reply_or_proof_disabled',ms,ms])
+        VALUES(?,?,?,?,?,?,?,?,?,?)`,[roomId,roomSeq,sourceId,policy.policyHash,accountKey,transportId,input.schedulingReady===true&&policy.reply.enabled?'armed':'suppressed',input.schedulingReady===true&&policy.reply.enabled?null:'reply_or_proof_disabled',ms,ms])
       return { roomId, roomSeq, sourceId, eventId, retained, replayed: false }
-    }, { source: 'host' })
+    }, { source: 'host', authorize })
+    // An explicit operation key can replay a stored result before the intake body runs.
+    // A late quarantine or deletion still hides the previously returned evidence.
+    if (result.sourceId === null) return result
+    const active = this.#row<{ session_ref: string | null; metadata: string | null }>(
+      `SELECT s.session_ref, s.metadata FROM sources s WHERE s.source_id=? AND ${andExternalSourceActive('s')}
+        AND NOT EXISTS (SELECT 1 FROM quarantined_sources q WHERE q.source_id=s.source_id)`, [result.sourceId],
+    )
+    if (!active) return { ...result, sourceId: null, eventId: null, retained: false }
+    if (result.replayed && (!qqId(input.selfId) || groupReceiptAccount(active, input.externalRoomId) !== groupHash(input.selfId))) {
+      throw invalid('GROUP_RECEIPT_ACCOUNT_UNVERIFIED')
+    }
+    return result
+  }
+
+  /**
+   * 群轮次身份（第 31 轮裁定）：v1 只按发言人变化切轮，不做时间切分。
+   *
+   * - 「连续」以首次成功落库的顺序（`rowid`）为准；`room_batch`、重连、接收间隔都不切轮。
+   * - 上一条缺 `turn_id`（身份不明）或发言人不同 → 开新轮；身份不明的发言因此打断连续性。
+   * - 新轮 id 用「账号 + 群号 + 首条稳定 `message_id`」的哈希，重放与分批到达得到同一个 id。
+   * - 昵称变化不影响判定（比的是 `stable_user_id`）。
+   */
+  #groupTurnIdFor(input: { roomId: string; sessionRef: string; stableUserId: string; messageId: string }): string | null {
+    if (!/^[1-9][0-9]{0,19}$/.test(input.stableUserId)) return null
+    const last = this.#row<{ turn_id: string | null; stable_user_id: string | null }>(
+      `SELECT s.turn_id, c.stable_user_id FROM sources s
+         LEFT JOIN contacts c ON c.contact_id = s.sender_contact_id
+        WHERE s.persona_id=? AND s.platform='qq' AND s.channel='group' AND s.room_id=? AND s.session_ref=?
+        ORDER BY s.rowid DESC LIMIT 1`,
+      [PERSONA_ID, input.roomId, input.sessionRef],
+    )
+    if (last?.turn_id && last.stable_user_id === input.stableUserId) return last.turn_id
+    const digest = createHash('sha256')
+      .update(JSON.stringify(['qq-turn-v1', input.sessionRef, input.messageId]))
+      .digest('hex')
+      .slice(0, 32)
+    return `qq-turn:${digest}`
   }
 
   /**
@@ -2588,7 +3045,7 @@ export class Core {
    * 幂等：同一 `platform + sessionRef + captureKey` 再进来，返回既有 Source/Event（不新增
    * Event）；正文变了解释为「同一条消息内容冲突」，由 `#replaySource` 抛 E_CAPTURE_CONFLICT。
    */
-  async ingestPrivateMessage(input: PrivateMessageInput): Promise<WriteResult<PrivateMessageResult>> {
+  async ingestPrivateMessage(input: PrivateMessageInput, authorize?: () => void): Promise<WriteResult<PrivateMessageResult>> {
     return this.#write('psyche_private_intake', input, ({ opId }) => {
       const qqId = (value: unknown): value is string => typeof value === 'string' && /^[1-9][0-9]{0,19}$/.test(value)
       if (!qqId(input.stableUserId)) throw invalid('私聊对象身份非法')
@@ -2598,6 +3055,14 @@ export class Core {
       if (typeof input.text !== 'string' || input.text.length > 20000) throw invalid('私聊消息正文长度非法')
       const at = input.at ?? nowIso()
       if (!Number.isFinite(Date.parse(at))) throw invalid('私聊消息采集时间非法')
+      // 第 224 轮 D3：事件时间与收到时刻分开。可信事件时间存在时，`captured_at`
+      // 记事件时间（列的语义 = “这一行在时间轴上的位置，由 timeSource 标注来源”），
+      // 否则记收到时刻并标 `capture`——规划层只把 `event` 当可信时间。
+      const eventAt = typeof input.eventAt === 'string' && Number.isFinite(Date.parse(input.eventAt))
+        ? input.eventAt
+        : null
+      const capturedAt = eventAt ?? at
+      const timeSource = eventAt === null ? 'capture' : 'event'
       const sessionRef = input.sessionRef ?? `qq-private-${input.stableUserId}`
       if (typeof sessionRef !== 'string' || sessionRef.length === 0 || sessionRef.length > 200) {
         throw invalid('私聊会话引用非法')
@@ -2632,6 +3097,8 @@ export class Core {
         stableUserId: input.stableUserId,
         displayName: input.displayName ?? null,
       })
+      // 第 223 轮②：账号随来源落库，供词条证据做「登录账号 + 对象」的受众核对。
+      const accountId = typeof input.accountId === 'string' && qqId(input.accountId.trim()) ? input.accountId.trim() : null
       const source = this.#insertSource({
         platform: 'qq',
         channel: 'private',
@@ -2642,7 +3109,16 @@ export class Core {
         kind: 'message',
         text: input.text,
         captureKey,
-        at,
+        at: capturedAt,
+        metadata: {
+          ...capturedMediaMetadata(input.media),
+          ...(accountId === null ? {} : { qqAccountId: accountId }),
+          dsh: {
+            timeSource,
+            ...(eventAt === null ? {} : { eventAt }),
+            receivedAt: at,
+          },
+        },
       })
       const eventId = this.#insertEvent({
         kind: 'interaction',
@@ -2655,7 +3131,7 @@ export class Core {
         sourceRows: [this.#row<SourceRow>('SELECT * FROM sources WHERE source_id = ?', [source.sourceId])!],
       })
       return { sessionRef, sourceId: source.sourceId, eventId, replayed: false }
-    }, { source: 'host' })
+    }, { source: 'host', authorize })
   }
 
   /** D-1 内部只读快照；不推进水位、不向模型暴露写句柄。 */
@@ -3037,6 +3513,7 @@ export class Core {
            FROM artifacts a
            JOIN artifact_revisions r ON r.artifact_id = a.artifact_id
           WHERE a.kind = 'relationship'
+            AND ${andHeadEvidenceSourcesActive()}
             AND r.revision = (SELECT max(revision) FROM artifact_revisions WHERE artifact_id = a.artifact_id)
             AND json_valid(r.payload) = 1
             AND json_extract(r.payload, '$.type') = 'contact_trust_assessment'
@@ -3356,6 +3833,9 @@ export class Core {
       if (contactRefs.length !== 1 || contactRefs[0] !== contactId) {
         throw invalid('共享归属的结论不能通过按钮追加证据：请走 revise 的显式流程')
       }
+      if (revisionHasDeletedExternalSource(this.db, id, head.revision)) {
+        throw new PsycheError(CODE.state, '证据已撤回')
+      }
       const rows = this.#loadSources(input.sourceIds ?? input.source_ids)
       const quarantined = quarantinedIds(
         this.db,
@@ -3444,7 +3924,7 @@ export class Core {
    * E_VALIDATION（text/statement 缺失、kind=stance、kind 给了却没 statement）、
    * E_NO_SOURCE（兜底来源也写不进去）、E_IDEMPOTENT_CONFLICT（同 opId 不同入参）。
    */
-  async remember(input: RememberInput = {}): Promise<WriteResult<RememberPayload>> {
+  async remember(input: RememberInput = {}, authorize?: () => void): Promise<WriteResult<RememberPayload>> {
     const result = await this.#write('psyche_remember', input, ({ opId }) => {
       // 没给事件类型就按 conversation 记：默认「记了一句话」，而不是「记了一个动作」
       const eventType = normaliseEventType(input.eventType ?? input.event_type)
@@ -3531,7 +4011,9 @@ export class Core {
             payload: input.payload ?? {},
             confidence: input.confidence ?? 'medium',
             salience: input.salience ?? 0,
-            temporal: input.temporal ?? { validFrom: input.at ?? nowIso() },
+            temporal: input.temporal === undefined
+              ? { validFrom: input.at ?? nowIso(), validitySource: 'observation' }
+              : { ...input.temporal, validitySource: 'specified' },
             directExtraction: input.directExtraction === true,
             // 未指定就是 restricted；敏感内容即使请求 public，没有授权也落 restricted
             disclosure: effectiveDisclosure,
@@ -3540,6 +4022,7 @@ export class Core {
           })
         } else {
           // 没够门槛也要把 gate 结果回给调用方：要让人知道「差什么」，而不是静默吞掉
+          this.#rejectForgottenReplay(statement, sourceRows.map(row => row.source_id))
           promotion = { ...gate, kind }
         }
       }
@@ -3558,7 +4041,7 @@ export class Core {
         disclosure: effectiveDisclosure,
         grantRequired,
       }
-    })
+    }, { authorize })
     // 写后局部重算立场：belief 攒够了才合成；失败只 warn，不影响这次记住
     this.#reconcileStancesOf(result.artifactId)
     return result
@@ -3732,11 +4215,11 @@ export class Core {
         }
         // 休眠态（遗忘 / 撤回 / 被取代 / 废弃）不是普通修订：那等于「复活」一条已经不用的结论，
         // 必须显式 restore:true 并带上新的 refs（refs 在函数开头已强制），否则就是无痕改写历史。
-        const dormant =
-          head.state === 'forgotten' ||
-          head.state === 'retracted' ||
-          head.state === 'superseded' ||
-          head.state === 'deprecated'
+        const dormant = dormantState(head.state)
+        // A status-only revision cannot act as a new, unscoped basis for restoration.
+        if (dormant && !head.statement && revisionHasDeletedExternalSource(this.db, artifactId, head.revision - 1)) {
+          throw new PsycheError(CODE.state, '证据已撤回')
+        }
         if (dormant && input.restore !== true) {
           throw new PsycheError(
             CODE.state,
@@ -3797,6 +4280,7 @@ export class Core {
           subjectRefs: input.subjectRefs ?? parseJson<string[]>(head.subject_refs, []),
           payload: input.payload ?? parseJson<Record<string, unknown>>(head.payload, {}),
           confidence: input.confidence ?? head.confidence,
+          restoring: dormant,
           evidence: merged,
           // 触发事件累积（旧的全留）+ 本次 refs 命中的事件
           triggerEvents: [...this.#triggerEventsOf(artifactId, head.revision), ...triggerEvents],
@@ -3811,7 +4295,8 @@ export class Core {
           ],
           relations: this.#relationsOf(artifactId, head.revision),
           salience: input.salience ?? head.salience,
-          temporal: input.temporal ?? parseJson<Record<string, unknown>>(head.temporal, {}),
+          temporal: input.temporal === undefined
+            ? parseJson<Record<string, unknown>>(head.temporal, {}) : { ...input.temporal, validitySource: 'specified' },
           directExtraction: head.direct_extraction === 1,
           // 披露属于 revision：修订不传就沿用当前 head，收紧或放宽都必须显式设置；
           // 敏感内容请求 public 但授权不足时强制落 restricted；来源一并记下（grant 链不继承）
@@ -3934,7 +4419,7 @@ export class Core {
         payload: input.payload ?? {},
         confidence: input.confidence ?? oldHead?.confidence ?? 'medium',
         salience: input.salience ?? oldHead?.salience ?? 0,
-        temporal: input.temporal ?? {},
+        temporal: input.temporal === undefined ? {} : { ...input.temporal, validitySource: 'specified' },
         directExtraction: false,
         state: input.state ? normaliseEnum(input.state, KIND_STATES[kind], 'state') : undefined,
         // 新命题取代旧对象：不传就继承被取代者的披露等级；不因为换了句话就自动放宽；
@@ -3966,8 +4451,7 @@ export class Core {
       if (
         oldHead &&
         KIND_STATES[oldHead.kind].includes('superseded') &&
-        oldHead.state !== 'superseded' &&
-        oldHead.state !== 'forgotten'
+        !dormantState(oldHead.state)
       ) {
         const marked = this.#insertRevision({
           artifactId: oldHead.artifact_id,
@@ -4032,6 +4516,9 @@ export class Core {
       const artifactId = requireText(input.artifactId ?? input.artifact_id, 'artifactId', 120)
       // 复核针对的是「当前这条结论」，所以取最新 revision，而不是调用方指定的某一版
       const head = this.#head(artifactId)
+      if (dormantState(head.state)) {
+        throw new PsycheError(CODE.state, '停用结论需要显式恢复后才能复核')
+      }
       const note = cleanText(input.note, 200)
 
       const sourceRows = this.#loadSources(input.sourceIds ?? input.source_ids)
@@ -4158,29 +4645,43 @@ export class Core {
    * **写库**，走 #write（opId 幂等）。
    * @throws E_NOT_FOUND（artifactId 不存在）、E_VALIDATION（artifactId 空）
    */
-  async forget(input: ForgetInput = {}): Promise<WriteResult<ForgetPayload>> {
-    return this.#write('psyche_forget', input, ({ opId }) => {
-      const artifactId = requireText(input.artifactId ?? input.artifact_id, 'artifactId', 120)
-      const head = this.#head(artifactId)
-      const target = forgottenStateFor(head.kind)
-      if (head.state === target) {
-        const payload: ForgetPayload = {
-          artifactId,
-          kind: head.kind,
-          state: head.state,
-          revision: head.revision,
-          previousRevision: head.revision,
-          previousState: head.state,
-          alreadyForgotten: true,
-        }
-        return payload
-      }
-      // 状态变化也走新 revision：历史证据与旧状态都保留，审计能回答「什么时候被遗忘的」
-      const inserted = this.#insertRevision({
+  async forget(input: ForgetInput = {}, authorize?: () => void): Promise<WriteResult<ForgetPayload>> {
+    return this.#write('psyche_forget', input, ({ opId }) => this.#forgetRevision(input, opId), { authorize })
+  }
+
+  /** Synchronous replay on the unopened restore candidate, before any business readers start. */
+  static replayForgotten(db: Db, artifactIds: string[]): void {
+    const core = new Core({ db })
+    for (const artifactId of artifactIds) {
+      core.#forgetRevision({ artifactId }, null)
+    }
+  }
+
+  #forgetRevision(input: ForgetInput, opId: string | null): ForgetPayload {
+    const artifactId = requireText(input.artifactId ?? input.artifact_id, 'artifactId', 120)
+    const head = this.#head(artifactId)
+    const target = forgottenStateFor(head.kind)
+    if (head.state === target) {
+      const payload: ForgetPayload = {
         artifactId,
         kind: head.kind,
-        revision: head.revision + 1,
-        state: target,
+        state: head.state,
+        revision: head.revision,
+        previousRevision: head.revision,
+        previousState: head.state,
+        alreadyForgotten: true,
+      }
+      return payload
+    }
+    // A withdrawn head keeps its audit trail on the prior revision. Copying its
+    // evidence would publish a new derivative and invalidate completed erasures.
+    const withdrawn = revisionHasDeletedExternalSource(this.db, artifactId, head.revision)
+    const inserted = this.#insertRevision({
+      artifactId,
+      kind: head.kind,
+      revision: head.revision + 1,
+      state: target,
+      ...(withdrawn ? { statement: '' } : {
         statement: head.statement,
         subjectRefs: parseJson<string[]>(head.subject_refs, []),
         payload: parseJson<Record<string, unknown>>(head.payload, {}),
@@ -4192,22 +4693,21 @@ export class Core {
         salience: head.salience,
         temporal: parseJson<Record<string, unknown>>(head.temporal, {}),
         directExtraction: head.direct_extraction === 1,
-        // 遗忘不改披露等级：它只回答「还用不用」，不回答「能不能说」
         disclosure: normaliseDisclosure(head.disclosure),
         disclosureSource: normaliseDisclosureSource(head.disclosure_source),
-        opId,
-      })
-      const payload: ForgetPayload = {
-        artifactId,
-        kind: head.kind,
-        state: inserted.state,
-        revision: inserted.revision,
-        previousRevision: head.revision,
-        previousState: head.state,
-        alreadyForgotten: false,
-      }
-      return payload
+      }),
+      opId,
     })
+    const payload: ForgetPayload = {
+      artifactId,
+      kind: head.kind,
+      state: inserted.state,
+      revision: inserted.revision,
+      previousRevision: head.revision,
+      previousState: head.state,
+      alreadyForgotten: false,
+    }
+    return payload
   }
 
   /**
@@ -4298,6 +4798,7 @@ export class Core {
                   WHERE a.kind IN (${kindPlaceholders})
                     AND r.revision = (SELECT max(revision) FROM artifact_revisions WHERE artifact_id = a.artifact_id)
                     AND r.state IN (${statePlaceholders})
+                    AND ${andHeadEvidenceSourcesActive()}
                     AND r.disclosure = 'public'`
       if (subject) {
         // subject_refs 是 JSON 数组文本，用 instr 子串匹配而不是等值：能匹配到数组里的单个元素
@@ -4528,12 +5029,13 @@ export class Core {
              ON r.artifact_id = a.artifact_id
             AND r.revision = (SELECT MAX(revision) FROM artifact_revisions WHERE artifact_id = a.artifact_id)
           WHERE a.kind = 'belief' AND r.state IN ('active', 'challenged')
+            AND ${andHeadEvidenceSourcesActive()}
           ORDER BY a.updated_at DESC
           LIMIT 5`,
       ).map((row) => ({ artifactId: row.artifact_id, kind: row.kind, statement: row.statement }))
       const changes = this.#rows<{ type: string; text: string; at: string }>(
         `SELECT type, text, at FROM events
-          WHERE persona_id = ? AND kind = 'cognitive'
+          WHERE persona_id = ? AND kind = 'cognitive' AND ${andEventSourcesActive()}
           ORDER BY at DESC, rowid DESC
           LIMIT 3`,
         [PERSONA_ID],
@@ -4585,6 +5087,7 @@ export class Core {
          FROM artifacts a
          JOIN artifact_revisions r ON r.artifact_id = a.artifact_id
         WHERE a.kind = 'relationship'
+          AND ${andHeadEvidenceSourcesActive()}
           AND r.revision = (SELECT max(revision) FROM artifact_revisions WHERE artifact_id = a.artifact_id)
           AND r.state = 'active'
           AND json_valid(r.payload) = 1
@@ -4654,6 +5157,7 @@ export class Core {
            FROM artifacts a
            JOIN artifact_revisions r ON r.artifact_id = a.artifact_id
           WHERE a.kind = 'relationship'
+            AND ${andHeadEvidenceSourcesActive()}
             AND r.revision = (SELECT max(revision) FROM artifact_revisions WHERE artifact_id = a.artifact_id)
             AND r.state = 'active'
             AND json_valid(r.payload) = 1
@@ -4741,16 +5245,33 @@ export class Core {
    */
   async recall(query: RecallQuery = {}, scope: RecallScope = {}): Promise<ReadResult<RecallPayload>> {
     let engine: RecallEngineResult | undefined
+    let recheckRecall: { retrieve: () => RecallEngineResult; verifies: (item: RecallItem) => boolean } | undefined
+    const history = query.history === undefined ? null : readRecallHistory(query.history, query.limit)
     const read = await this.#read('psyche_recall', query, () => {
       const text = cleanText(query.text ?? query.query, 200)
       const kind = query.kind ? normaliseKind(query.kind) : null
       const subject = cleanText(query.subject, 100)
       const limit = clampLimit(query.limit, 8, 20)
-      const result = recallMemory(
+      if (history && (text || kind || subject || query.ranking || query.matching || query.related)) {
+        throw invalid('按历史时点读取时请只提供 history 和结果上限')
+      }
+      const now = new Date()
+      const retrieve = () => recallMemory(
         this.db,
-        { ...(text ? { text } : {}), ...(kind ? { kind } : {}), ...(subject ? { subject } : {}), limit },
-        scope,
+        { ...(text ? { text } : {}), ...(kind ? { kind } : {}), ...(subject ? { subject } : {}), limit,
+          ...(query.ranking === 'diverse' ? { ranking: query.ranking } : {}),
+          ...(query.matching === 'expanded' || query.matching === 'adaptive' ? { matching: query.matching } : {}),
+          related: query.related },
+        scope, {
+          aliases: Array.isArray(this.config.recallAliases) ? this.config.recallAliases : [],
+          scopedAliases: Array.isArray(this.config.recallScopedAliases) ? this.config.recallScopedAliases : [],
+          now,
+        },
       )
+      const result = history ? recallHistoricalMemory(this.db, history, scope) : retrieve()
+      if (history) recheckRecall = { retrieve: () => recallHistoricalMemory(this.db, history, scope), verifies: () => true }
+      else if (result.recordedRangeApplied || result.evidenceMatched) recheckRecall = { retrieve, verifies: () => true }
+      else if (result.items.some(item => item.relatedMatch)) recheckRecall = { retrieve, verifies: item => item.relatedMatch !== undefined }
       engine = result
       // R4-A：对外只收敛成 RecallResult；rejected/searched 留在内核，不进模型可见结果。
       return {
@@ -4761,7 +5282,49 @@ export class Core {
       }
     })
     // R4-B：回执独立于返回值；回执写失败不影响这次召回（但不能静默成功，记 warn）。
-    if (engine !== undefined) this.#recordRecallReceipt(engine, query, scope)
+    let authorized = true
+    try { authorized = scope.isCurrent?.() !== false } catch { authorized = false }
+    let current = authorized ? recheckRecallEvents(this.db, recheckDiaryResults(this.db, read.results, scope), scope) : []
+    if (recheckRecall && current.length > 0) {
+      const { retrieve, verifies } = recheckRecall
+      const confirmed = new Map(retrieve().items.filter(verifies)
+        .map(item => [`${item.artifactId}@${item.revision}`, item]))
+      current = current.flatMap(item => {
+        if (!verifies(item)) return [item]
+        const verified = confirmed.get(`${item.artifactId}@${item.revision}`)
+        return verified ? [verified] : []
+      })
+    }
+    if (engine) {
+      if (!authorized) {
+        engine.candidates = []
+        engine.searched = 0
+      } else if (history || engine.evidenceMatched) {
+        const ranks = new Map(current.map((item, index) => [`${item.artifactId}@${item.revision}`, index + 1]))
+        engine.candidates = engine.candidates.filter(candidate => ranks.has(`${candidate.artifactId}@${candidate.revision}`))
+          .map(candidate => ({ ...candidate, finalRank: ranks.get(`${candidate.artifactId}@${candidate.revision}`) ?? null }))
+        engine.searched = engine.candidates.length
+      } else {
+        const heads = recheckRecallHeads(this.db, engine.candidates, scope)
+        current = current.filter(item => item.kind === 'diary' || item.relatedMatch || heads.get(item.artifactId) === item.state)
+        const ranks = new Map(current.map((item, index) => [item.artifactId, index + 1]))
+        const before = engine.candidates.length
+        engine.candidates = engine.candidates.filter(candidate => {
+          if (!candidate.eligible) return true
+          if (candidate.finalRank !== null) return ranks.has(candidate.artifactId)
+          return candidate.rawRank !== null && heads.has(candidate.artifactId)
+        }).map(candidate => ({ ...candidate, finalRank: ranks.get(candidate.artifactId) ?? null }))
+        engine.searched -= before - engine.candidates.length
+      }
+    }
+    if (current.length !== read.results.length || current.some((item, index) => item !== read.results[index])) {
+      read.results = current
+      read.abstained = current.length === 0
+      read.abstainReason = read.abstained ? 'no_eligible_results' : null
+      if (read.abstained) read.guidance = RECALL_ABSTAIN_GUIDANCE
+      if (engine) Object.assign(engine, { items: current, abstained: read.abstained })
+    }
+    if (engine !== undefined) this.#recordRecallReceipt(engine, query, scope, history?.limit)
     return read
   }
 
@@ -4776,21 +5339,28 @@ export class Core {
    * 为什么 rawRank 与 finalRank 分开：检索原始序与准入后最终序是两次排序，
    * 只留一个就回答不了「这条高相关记忆为什么被拒」。
    */
-  #recordRecallReceipt(result: RecallEngineResult, query: RecallQuery, scope: RecallScope): void {
+  #recordRecallReceipt(result: RecallEngineResult, query: RecallQuery, scope: RecallScope, historyLimit?: number): void {
     if (!this.dataDir) return
     try {
       this.#recallKey ??= loadOrCreateRecallKey(this.dataDir)
       const key = this.#recallKey
       const text = cleanText(query.text ?? query.query, 200)
-      const limit = clampLimit(query.limit, 8, 20)
+      const historical = query.history !== undefined
+      const limit = historyLimit ?? clampLimit(query.limit, 8, 20)
       const scopeType = recallScopeTypeOf(scope)
+      const diverse = query.ranking === 'diverse' && Boolean(text) && query.kind !== 'diary'
+      const adaptive = query.matching === 'adaptive' && Boolean(text)
+      const expanded = adaptive || (query.matching === 'expanded' && Boolean(text))
+      const related = query.related === true && Boolean(text) && query.kind !== 'diary'
       const runId = randomUUID()
       createRecallRun(this.db, {
         runId,
         requestId: null,
         personaId: PERSONA_ID,
-        queryHash: text ? hashQueryText(key.key, text) : null,
-        queryMode: 'recall',
+        queryHash: historical ? hashQueryText(key.key, JSON.stringify(query.history)) : text ? hashQueryText(key.key, text) : null,
+        queryMode: historical ? 'recall-time' : adaptive ? 'recall-adaptive' : related ? 'recall-related'
+          : expanded ? (diverse ? 'recall-expanded-mmr' : 'recall-expanded')
+          : diverse ? 'recall-mmr' : 'recall',
         scopeType,
         scopeHash: hashRecallScope(key.key, {
           scopeType,
@@ -4799,7 +5369,8 @@ export class Core {
         }),
         requestedLimit: limit,
         matchedCount: result.searched,
-        eligibleCount: result.items.length,
+        eligibleCount: diverse || related || expanded ? result.candidates.filter(candidate => candidate.eligible).length +
+          result.items.filter(item => item.diaryId).length : result.items.length,
         returnedCount: result.items.length,
         abstained: result.abstained,
         compositionStatus: 'not_applicable',
@@ -4816,6 +5387,7 @@ export class Core {
           eligible: candidate.eligible,
           rejectReason: candidate.rejectReason,
           finalRank: candidate.finalRank,
+          ...(diverse || historical || expanded || related ? { selected: candidate.finalRank !== null } : {}),
         })),
       )
     } catch (error) {
@@ -4857,17 +5429,52 @@ export class Core {
     }
   }
 
+  /**
+   * 把工具注入的群身份（platform + 外部群号）归一成 rooms.room_id。
+   * recall 侧有 ftsScopeOf 做这件事；fetch 直接收 Scope，必须在入口补上，
+   * 否则 group 表面永远 roomId=null → 群里的 fetch 全部 missing。
+   */
+  #scopeWithRoom(scope: FtsScope | undefined): FtsScope | undefined {
+    if (scope === undefined || (typeof scope.roomId === 'string' && scope.roomId.length > 0)) return scope
+    const platform = typeof scope.platform === 'string' ? scope.platform.trim().toLowerCase() : ''
+    const groupId = typeof scope.groupId === 'string' ? scope.groupId.trim() : ''
+    if (platform === '' || groupId === '') return scope
+    const row = this.#row<{ room_id: string }>(
+      `SELECT room_id FROM rooms
+        WHERE platform = ? AND channel = 'group' AND external_room_id = ?
+        ORDER BY created_at ASC LIMIT 1`,
+      [platform, groupId],
+    )
+    return row ? { ...scope, roomId: row.room_id } : scope
+  }
+
   /** Source 的渠道域是否落在当前可信 Scope 内（越界一律不可见，不确认存在性）。 */
   #sourceVisibleInScope(
-    source: { channel: string | null; sender_contact_id: string | null; room_id: string | null },
+    source: { source_id: string; platform: string | null; channel: string | null; sender_contact_id: string | null;
+      room_id: string | null; session_ref?: string | null },
     scope: FtsScope | undefined,
   ): boolean {
+    if (source.platform === 'project-mcp') return false
+    if (sourceEvidenceWithdrawn(this.db, [source.source_id])) return false
     const rule = this.#scopeRule(scope)
     if (rule === null) return true
+    const sessionRef = typeof scope?.sessionRef === 'string' ? scope.sessionRef.trim() : ''
+    const sessionMatches = () => {
+      if (scope?.qqAccountId === undefined) return sessionRef === '' || source.session_ref === sessionRef
+      const { sql, params } = sourceSessionCondition('s', scope)
+      return this.#row(`SELECT 1 FROM sources s WHERE s.source_id = ? AND ${sql}`, [source.source_id, ...params]) !== undefined
+    }
     const channel = typeof source.channel === 'string' ? source.channel : ''
     if (channel === 'desktop' || channel === 'web' || channel === 'system') return rule.personal
-    if (channel === 'private') return rule.contact !== null && source.sender_contact_id === rule.contact
-    if (channel === 'group') return rule.room !== null && source.room_id === rule.room
+    if (channel === 'private') {
+      if (!(rule.contact !== null && source.sender_contact_id === rule.contact)) return false
+      // 账号化会话 id 是账号 + 对端的联合身份；只比 contactId 会把另一个登录账号那侧的记忆带出来。
+      return sessionMatches()
+    }
+    if (channel === 'group') {
+      if (!(rule.room !== null && source.room_id === rule.room)) return false
+      return sessionMatches()
+    }
     return false
   }
 
@@ -4877,6 +5484,7 @@ export class Core {
     revision: number,
     scope: FtsScope | undefined,
   ): boolean {
+    if (revisionHasDeletedExternalSource(this.db, artifactId, revision)) return false
     if (scope === undefined) return true
     return isArtifactVisibleInScope(this.db, artifactId, revision, scope)
   }
@@ -4888,8 +5496,16 @@ export class Core {
   #eventVisibleInScope(eventId: string, scope: FtsScope | undefined): boolean {
     const rule = this.#scopeRule(scope)
     if (rule === null) return true
-    const sources = this.db.all<{ channel: string | null; sender_contact_id: string | null; room_id: string | null }>(
-      `SELECT s.channel, s.sender_contact_id, s.room_id
+    const sessionRef = typeof scope?.sessionRef === 'string' ? scope.sessionRef.trim() : ''
+    const sources = this.db.all<{
+      source_id: string
+      platform: string | null
+      channel: string | null
+      sender_contact_id: string | null
+      room_id: string | null
+      session_ref: string | null
+    }>(
+      `SELECT s.source_id, s.platform, s.channel, s.sender_contact_id, s.room_id, s.session_ref
          FROM event_sources es JOIN sources s ON s.source_id = es.source_id
         WHERE es.event_id = ?`,
       [eventId],
@@ -4897,7 +5513,18 @@ export class Core {
     if (sources.length > 0) {
       return sources.every((row) => this.#sourceVisibleInScope(row, scope))
     }
-    const event = this.#row<{ room_id: string | null }>(`SELECT room_id FROM events WHERE event_id = ?`, [eventId])
+    if (scope?.qqAccountId !== undefined) return false
+    // 没有来源的事件只按事件自带的会话/群兜底；声明了账号化会话 id 时，事件也必须属于该会话，
+    // 否则「甲账号会话里的事件 id」会被乙账号的 fetch 读到。
+    const event = this.#row<{ room_id: string | null; session_id: string | null }>(
+      `SELECT room_id, session_id FROM events WHERE event_id = ?`,
+      [eventId],
+    )
+    if (sessionRef.length > 0) {
+      if (!event || event.session_id !== sessionRef) return false
+      if (event.room_id !== null && event.room_id !== undefined) return rule.room !== null && event.room_id === rule.room
+      return rule.personal
+    }
     if (event && typeof event.room_id === 'string' && event.room_id.length > 0) {
       return rule.room !== null && event.room_id === rule.room
     }
@@ -4921,6 +5548,8 @@ export class Core {
     const list = parseList(ids)
     return this.#read('psyche_fetch', { ids: list, budget }, () => {
       if (list.length === 0) throw invalid('fetch 需要 ids（Source / Event / Artifact id，逗号分隔）')
+      // 群身份先归一成 roomId：工具注入的是 groupId，直接拿它比 room_id 永远不相等。
+      const effectiveScope = this.#scopeWithRoom(scope)
       // 预算夹在 200..8000，默认 2000：太小取不到东西，太大一次把上下文塞爆
       const remaining = Math.max(200, Math.min(Number(budget) || 2000, 8000))
       const items: FetchItem[] = []
@@ -4936,7 +5565,7 @@ export class Core {
         const source = this.#row<SourceRow>(`SELECT * FROM sources WHERE source_id = ?`, [id])
         let item: Exclude<FetchItem, { type: 'missing' }> | null = null
         if (source) {
-          item = this.#sourceVisibleInScope(source, scope)
+          item = this.#sourceVisibleInScope(source, effectiveScope)
             ? {
                 id,
                 type: 'source',
@@ -4956,18 +5585,25 @@ export class Core {
           const row = this.#row<{
             kind: ArtifactKind
             revision: number
+            current_revision: number
             state: ArtifactState
             statement: string
             updated_at: string
           }>(
-            `SELECT a.kind, r.revision, r.state, r.statement, r.updated_at
+            `SELECT a.kind, r.revision, r.state, r.statement, r.updated_at, head.revision AS current_revision
                FROM artifacts a JOIN artifact_revisions r ON r.artifact_id = a.artifact_id
+               JOIN artifact_revisions head ON head.artifact_id=a.artifact_id
+                 AND head.revision=(SELECT MAX(h.revision) FROM artifact_revisions h WHERE h.artifact_id=a.artifact_id)
               WHERE a.artifact_id = ? AND r.revision = ?
-                AND r.disclosure = 'public'`,
-            [rawId, Number.isFinite(revisionNo) ? revisionNo : -1],
+                AND r.disclosure = 'public'
+                AND (?=0 OR (head.disclosure='public' AND head.state IN ('active','challenged','superseded')
+                  AND r.state IN ('active','challenged','superseded') ${andMemoryActive('a')}))`,
+            [rawId, Number.isFinite(revisionNo) ? revisionNo : -1, effectiveScope === undefined ? 0 : 1],
           )
           if (row) {
-            item = this.#artifactVisibleInScope(rawId, row.revision, scope)
+            item = this.#artifactVisibleInScope(rawId, row.revision, effectiveScope) &&
+              (effectiveScope === undefined || row.current_revision === row.revision ||
+                this.#artifactVisibleInScope(rawId, row.current_revision, effectiveScope))
               ? {
                   id,
                   type: 'artifact',
@@ -4986,9 +5622,9 @@ export class Core {
             type: EventType
             at: string
             text: string
-          }>(`SELECT * FROM events WHERE event_id = ?`, [id])
+          }>(`SELECT * FROM events WHERE event_id = ? AND ${andEventSourcesActive()}`, [id])
           if (event) {
-            item = this.#eventVisibleInScope(id, scope)
+            item = this.#eventVisibleInScope(id, effectiveScope)
               ? {
                   id,
                   type: 'event',
@@ -5015,7 +5651,7 @@ export class Core {
               [id],
             )
             if (artifact) {
-              item = this.#artifactVisibleInScope(id, artifact.revision, scope)
+              item = this.#artifactVisibleInScope(id, artifact.revision, effectiveScope)
                 ? {
                     id,
                     type: 'artifact',

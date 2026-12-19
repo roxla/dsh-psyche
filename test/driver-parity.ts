@@ -14,6 +14,7 @@ import { join } from 'node:path'
 import { openDatabase, migrate } from '../dist/lib/adapter.js'
 import { Core } from '../dist/lib/store.js'
 import { bigramText, searchFts, verifyFtsIndex } from '../dist/lib/fts.js'
+import { SCHEMA_VERSION } from 'dsh-psyche-core'
 
 let passed = 0
 let failed = 0
@@ -197,7 +198,7 @@ eq('better-sqlite3 重开后 artifact 数不变', beforeCount(betterScenario), b
 function beforeCount(scenario) {
   return scenario.beforeClose
 }
-eq('重开后版本仍是 48', nodeScenario.userVersion, 48)
+eq('重开后版本仍是当前生产 Schema', nodeScenario.userVersion, SCHEMA_VERSION)
 
 console.log('\n[5] 同一库文件跨驱动互操作')
 {

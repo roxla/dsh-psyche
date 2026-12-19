@@ -13,7 +13,7 @@ function ok(name: string, condition: boolean): void {
   }
 }
 
-const prev = { at: '2026-11-10T00:00:00.000Z', fingerprint: '10:20:2026-11-10T00:00:00.000Z', instanceKey: 'abc123' }
+const prev = { at: '2026-11-10T00:00:00.000Z', fingerprint: 'sea-v3:abc123', instanceKey: 'abc123' }
 
 ok('first visit has no diff', classifyDiff(null, { createdAt: '2026-11-11T00:00:00.000Z', revisedAt: null }) === null)
 ok('created after visit is new', classifyDiff(prev, { createdAt: '2026-11-11T00:00:00.000Z', revisedAt: null }) === 'new')
@@ -27,7 +27,7 @@ const scene = {
   diffAvailable: true,
   stats: { totalArtifacts: 10, totalEvents: 20, span: { from: '2026-11-01T00:00:00.000Z', to: '2026-11-10T00:00:00.000Z' } },
 }
-ok('fingerprint uses totals and window end', fingerprint(scene as any) === '10:20:2026-11-10T00:00:00.000Z')
+ok('fingerprint depends on reliable data instance', fingerprint(scene.instanceKey) === 'sea-v3:abc123' && fingerprint(null) === null)
 ok('same instance and valid fingerprint does not reset', shouldReset(prev, scene as any) === false)
 ok('different instance resets', shouldReset(prev, { ...scene, instanceKey: 'def456' } as any) === true)
 ok('unavailable diff resets', shouldReset(prev, { ...scene, diffAvailable: false } as any) === true)

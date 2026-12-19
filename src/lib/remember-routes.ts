@@ -8,8 +8,9 @@
 //   - 不直接操作数据库，写入全部走 Core（opId 幂等、归属校验、v13 派生列）；
 //   - 不返回会话原文，只返回提炼出的结论与动作。
 //
-// 访问控制与 init/grant 路由一致：只挂在本机 Web 服务上，不做独立身份认证。
+// 只接受 HTTP 网关验证过的 Owner，请求失效后停止读取和写入。
 import type { HttpRequest, HttpRoute, HttpResponse } from '@deepseek-ai/cordis'
+import { authenticatedOwner } from './owner-http.js'
 
 import {
   RememberButtonError,
@@ -30,6 +31,7 @@ export interface RememberRouteDeps {
 
 /** 错误码 → HTTP 状态：400 调用方给错；404 找不到消息；409 状态不允许；503 环境不支持。 */
 export function rememberErrorStatus(code: string | null): number {
+  if (code === 'E_OWNER_RESULT_EXPIRED') return 403
   if (code === 'E_EMPTY_STATEMENT' || code === 'E_SOURCE_MISSING') return 400
   if (code === 'E_NOT_FOUND') return 404
   if (code === 'E_SOURCE_QUARANTINED' || code === 'E_UNSUPPORTED') return 409
@@ -47,6 +49,11 @@ export function registerRememberRoutes(deps: RememberRouteDeps): HttpRoute[] {
     async handler(request: HttpRequest, response: HttpResponse) {
       if (request.method !== 'POST') {
         deps.send(response, 405, { ok: false, code: 'E_METHOD', error: '只接受 POST' })
+        return
+      }
+      const owner = authenticatedOwner(request)
+      if (!owner?.isCurrent()) {
+        deps.send(response, 403, { ok: false, code: 'E_OWNER_PROOF_REQUIRED', error: '请验证本机 Owner' })
         return
       }
       await deps.ready
@@ -72,7 +79,7 @@ export function registerRememberRoutes(deps: RememberRouteDeps): HttpRoute[] {
         return
       }
       try {
-        const result = await rememberAssistantMessage(current, { sessionId, assistantMessageId })
+        const result = await rememberAssistantMessage(current, { sessionId, assistantMessageId }, owner.isCurrent)
         deps.sendJson(response, result)
       } catch (error) {
         const code = error instanceof RememberButtonError ? error.code : errorFieldOf(error, 'code')

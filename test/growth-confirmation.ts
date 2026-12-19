@@ -9,10 +9,15 @@
 // - decidedBy 必须是 os:<SID/UID>。
 //
 // 跑法：node test/growth-confirmation.ts（需要先 npm run build）
+import { createExpressionPreferences } from '../dist/lib/expression-preferences.js'
+import { stableExpression } from '../packages/core/dist/expression-preference.js'
+import { continuityAllowed, continuitySection, retiredContext } from '../dist/lib/continuity-surface.js'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openDatabase, migrate } from '../packages/core/dist/adapter.js'
+import { Core } from '../packages/core/dist/store.js'
+import { readDiaryReview } from '../packages/core/dist/diary-generation.js'
 import { reflectGrowthCandidates } from '../packages/core/dist/growth-reflection.js'
 import { buildTools } from '../dist/lib/tools.js'
 import {
@@ -69,17 +74,18 @@ async function freshDb(): Promise<any> {
 }
 
 let seq = 0
-function addSource(db: any, input: { channel: string; sender?: string | null; origin?: 'user' | 'external' | 'self'; independence?: string | null; at?: string }): string {
+function addSource(db: any, input: { channel: string; platform?: string; sender?: string | null; origin?: 'user' | 'external' | 'self'; quotes?: string[]; independence?: string | null; at?: string }): string {
   seq += 1
   const id = `src_c${seq}`
   const at = input.at ?? T0
   db.prepare(
     `INSERT INTO sources
       (source_id, persona_id, platform, channel, room_id, sender_contact_id, origin, kind, text,
-       independence_key, captured_at, created_at)
-     VALUES (?, 'main', 'qq', ?, NULL, ?, ?, 'message', ?, ?, ?, ?)`,
+       independence_key, captured_at, created_at, quoted_source_refs)
+     VALUES (?, 'main', ?, ?, NULL, ?, ?, 'message', ?, ?, ?, ?, ?)`,
   ).run(
     id,
+    input.platform ?? 'qq',
     input.channel,
     input.sender ?? null,
     input.origin ?? 'user',
@@ -87,11 +93,12 @@ function addSource(db: any, input: { channel: string; sender?: string | null; or
     input.independence ?? `ind_${id}`,
     at,
     at,
+    JSON.stringify(input.quotes ?? []),
   )
   return id
 }
 
-function addFact(db: any, input: { sourceIds: string[]; statement: string; kind?: string; at?: string }): void {
+function addFact(db: any, input: { sourceIds: string[]; statement: string; kind?: string; at?: string; disclosure?: 'public' | 'restricted' }): void {
   seq += 1
   const artifactId = `art_c${seq}`
   const at = input.at ?? T0
@@ -103,9 +110,9 @@ function addFact(db: any, input: { sourceIds: string[]; statement: string; kind?
   )
   db.prepare(
     `INSERT INTO artifact_revisions
-      (artifact_id, revision, state, statement, subject_refs, created_at, updated_at)
-     VALUES (?, 1, 'active', ?, '["user"]', ?, ?)`,
-  ).run(artifactId, input.statement, at, at)
+      (artifact_id, revision, state, statement, subject_refs, created_at, updated_at, disclosure)
+     VALUES (?, 1, 'active', ?, '["user"]', ?, ?, ?)`,
+  ).run(artifactId, input.statement, at, at, input.disclosure ?? 'restricted')
   for (const [index, sourceId] of input.sourceIds.entries()) {
     db.prepare(
       `INSERT INTO artifact_evidence
@@ -154,6 +161,180 @@ function cleanup(): void {
   const changes = readConfirmedGrowthChanges(db)
   eq('projection includes confirmed personal', changes.length, 1)
   ok('projection line has date', formatConfirmedGrowthLine(changes[0]).includes(changes[0].decidedAt.slice(0, 10)))
+}
+
+for (const [text, key] of [
+  ['以后，别每次都道歉', 'apology'], ['今后不用总是分点回答', 'structure'], ['以后别复述我的问题', 'natural'],
+]) eq('明确长期表达方向 ' + text, stableExpression(text), key)
+
+for (const text of ['以后不用分点解决这个问题', '以后别总是道歉，算了', '以后别每句话都叫主人，如果你喜欢就继续', '这次别像客服', '他说以后别像客服', '以后不要给方案', '以后别每条都追问？']) {
+  eq('不把临时要求、条件和转述长期化', stableExpression(text), null)
+}
+
+for (const sourceType of ['desktop', 'web', 'mismatch', 'quoted', 'missing-proof', 'forgotten', 'restricted']) {
+  const db = await freshDb()
+  const dataDir = dirs.at(-1)!
+  const statement = '以后别每句话都叫主人'
+  const core = new Core({ db, dataDir, config: {}, logger: log })
+  const id = 'desktop-personal'
+  const external = sourceType === 'web'
+  const sourceIds: string[] = []
+  for (const n of [1, 2]) {
+    const sessionId = id + '-' + n
+    const { sourceId } = await core.capture({
+      platform: external ? 'web' : 'dsh-session', channel: external ? 'web' : 'desktop',
+      origin: external ? 'external' : 'user', sessionRef: sessionId, captureKey: String(n), kind: 'message', at: T0,
+      text: sourceType === 'mismatch' ? '我没要求这样做' : statement,
+      metadata: sourceType === 'missing-proof' ? {} : { dsh: { role: 'user', sessionId, seq: n } },
+      quotedSourceRefs: sourceType === 'quoted' && n === 2 ? [sourceIds[0]] : [],
+    })
+    sourceIds.push(sourceId)
+  }
+  const stored = await core.remember({ kind: 'belief', sourceIds, statement, at: T0,
+    disclosure: sourceType === 'restricted' ? 'restricted' : 'public' })
+  reflectGrowthCandidates(db, { minBatch: 1, now: T1 })
+  let persona = 'identity-one'
+  const open = () => createExpressionPreferences(() => dataDir, () => persona, () => true)
+  const preferences = open()
+  const list = () => preferences.manage(db, { action: 'expression-list' }, () => true)
+  const items = list().items
+  if (!['desktop', 'forgotten'].includes(sourceType)) {
+    eq('排除非本人表达证据 ' + sourceType, items.length, 0)
+    continue
+  }
+  ok('真实观点晋升成功', !!stored.artifactId)
+  eq('桌面稳定要求进入单独候选列表', items.length, 1)
+  eq('每次反思只归属当前会话', items[0]?.evidence, 1)
+  eq('不复制原始正文', JSON.stringify(list()).includes(statement), false)
+  eq('普通候选列表不含表达指令', listGrowthCandidates(db).length, 0)
+  const command = { action: 'expression-decision', candidateId: items[0].candidateId, hash: items[0].hash, decision: 'confirm' }
+  throws('旧哈希拒绝', () => preferences.manage(db, { ...command, hash: 'stale' }, () => true), 'ECOSYSTEM_REVISION_CONFLICT')
+  let checks = 0
+  throws('确认事务提交前撤权', () => preferences.manage(db, command, () => ++checks < 3), 'ECOSYSTEM_OWNER_RESULT_EXPIRED')
+  eq('撤权回滚', list().items[0].status, 'proposed')
+  preferences.manage(db, command, () => true)
+  throws('不能重放确认', () => preferences.manage(db, command, () => true), 'ECOSYSTEM_REVISION_CONFLICT')
+  eq('确认后默认暂停', preferences.select(db), [])
+  eq('避免绕过暂停经普通成长投影', readConfirmedGrowthChanges(db).length, 0)
+  const mode = (enabled: boolean) => preferences.manage(db, { action: 'expression-mode', enabled }, () => true)
+  mode(true)
+  eq('重开设置后读回', open().select(db).length, 1)
+  const pause = { action: 'expression-pause', candidateId: command.candidateId, hash: command.hash, paused: true }
+  throws('暂停前复核依据', () => preferences.manage(db, { ...pause, hash: 'old' }, () => true), 'ECOSYSTEM_REVISION_CONFLICT')
+  let live = true
+  throws('暂停前复核授权', () => preferences.manage(db, pause, () => {
+    const valid = live
+    live = false
+    return valid
+  }), 'ECOSYSTEM_OWNER_RESULT_EXPIRED')
+  eq('撤权时不改动偏好', list().items[0].paused, false)
+  preferences.manage(db, pause, () => true)
+  throws('拒绝重复暂停', () => preferences.manage(db, pause, () => true), 'ECOSYSTEM_REVISION_CONFLICT')
+  eq('独立暂停仍保持总开关', list().enabled, true)
+  eq('暂停不改变确认', list().items[0].status, 'confirmed')
+  eq('独立暂停跨重开', open().select(db).length, 0)
+  mode(false)
+  mode(true)
+  eq('总开关不清除独立暂停', list().items[0].paused, true)
+  preferences.manage(db, { ...pause, paused: false }, () => true)
+  eq('恢复后可用', open().select(db).length, 1)
+  if (sourceType === 'desktop') {
+    // A queue of newer unverified proposals must not hide a live, revocable preference.
+    for (let i = 0; i < 51; i++) {
+      db.run(`INSERT INTO growth_candidates
+        (candidate_id,persona_id,reflection_id,semantic_key,type,subject_refs,predicate,statement,scope,status,independent_count,created_at,updated_at)
+        SELECT ?,persona_id,reflection_id,?,type,subject_refs,predicate,statement,scope,'proposed',0,created_at,?
+        FROM growth_candidates WHERE candidate_id=?`, ['pending-' + i, 'pending-key-' + i, '2099-01-01T00:00:00Z', command.candidateId])
+    }
+    eq('积压的待审建议不挤掉已生效偏好', list().items.map(item => item.candidateId), [command.candidateId])
+  }
+  persona = 'other-persona'
+  eq('不同人格不沿用开启状态', preferences.select(db), [])
+  persona = 'identity-one'
+  mode(false)
+  eq('暂停可重开', open().select(db), [])
+  mode(true)
+  if (sourceType === 'forgotten') {
+    await core.forget({ artifactId: db.get('SELECT artifact_id FROM artifacts LIMIT 1').artifact_id })
+  } else {
+    preferences.manage(db, { ...command, decision: 'withdraw' }, () => true)
+  }
+  eq('撤回和失效后不再投影', open().select(db), [])
+  eq('列表不再显示失效内容', list().items.length, 0)
+}
+
+for (const change of ['withdraw', 'forget', 'restricted']) {
+  const db = await freshDb()
+  const source = addSource(db, { channel: 'desktop', platform: 'dsh' })
+  const statement = '我把改进写作习惯列为长期目标。'
+  addFact(db, { sourceIds: [source], statement, disclosure: 'public' })
+  const artifactId = db.get('SELECT artifact_id FROM artifacts LIMIT 1').artifact_id
+  reflectGrowthCandidates(db, { minBatch: 1, now: T1, candidateFilter: false })
+  const candidateId = listGrowthCandidates(db)[0].candidateId
+  const scope = { surface: 'personal', platform: 'desktop' } as const
+  const review = (period: 'day' | 'week') => readDiaryReview(db, { scope, period, date: '2020-01-01' })
+  eq('待确认内容不进入自我认知', review('day')?.currentUnderstanding, undefined)
+  decideGrowthCandidate(db, { candidateId, decision: 'confirm', decidedBy: OWNER, expectedHash: growthCandidateContentHash(db, candidateId).hash })
+  const live = () => readConfirmedGrowthChanges(db, { requirePersonalEvidence: true })
+  const section = continuitySection(live().map(formatConfirmedGrowthLine).join('\n'))
+  const grant = { section, current: () => live().some(row => row.candidateId === candidateId) }
+  const context = { source: { kind: 'runtime-context' }, content: [{ type: 'text', text: '宿主' + section }] }
+  eq('成长投影授权可读', continuityAllowed([context], undefined, grant), true)
+  eq('日报读回当前成长', review('day')?.currentUnderstanding?.[0].statement, statement)
+  eq('周结同源且隐去确认人', Object.keys(review('week')?.currentUnderstanding?.[0] ?? {}).sort().join(','), 'decidedAt,statement')
+  eq('历史无经历时不生成当天叙事', review('day')?.days.length, 0)
+  eq('QQ 回顾不含桌面自我认知', readDiaryReview(db, { period: 'day', scope: { surface: 'private', platform: 'qq',
+    qqAccountId: '20001', contactId: 'ct_a', sessionRef: 'qq-private-20001-20002', isCurrent: () => true } })?.currentUnderstanding, undefined)
+  if (change === 'withdraw') {
+    decideGrowthCandidate(db, { candidateId, decision: 'withdraw', decidedBy: OWNER })
+  } else if (change === 'forget') {
+    const core = new Core({ db, config: {}, logger: log, dataDir: dirs[dirs.length - 1] })
+    await core.forget({ artifactId })
+  } else {
+    addFact(db, { sourceIds: [source], statement, disclosure: 'public' })
+    db.run(`INSERT INTO artifact_revisions (artifact_id, revision, state, statement, subject_refs, disclosure, created_at, updated_at)
+      VALUES (?, 2, 'active', ?, '["user"]', 'restricted', ?, ?)`, [artifactId, statement, T0, T0])
+    db.run(`INSERT INTO artifact_evidence (artifact_id, revision, source_id, relation, independence_key, created_at)
+      VALUES (?, 2, ?, 'supports', 'restricted-revision', ?)`, [artifactId, source, T0])
+  }
+  eq('成长失效后不得在派发前重用 ' + change, continuityAllowed([context], undefined, grant), false)
+  eq('下一轮退休成长块 ' + change, retiredContext(context)?.content?.[0]?.text, '宿主')
+  eq(`成长失效后移出周结 ${change}`, review('week')?.currentUnderstanding, undefined)
+}
+
+for (const confirmed of [false, true]) {
+  const db = await freshDb()
+  const { candidateId, hash } = await proposed(db)
+  const decide = () => decideGrowthCandidate(db, { candidateId, decision: 'confirm', decidedBy: OWNER, expectedHash: hash })
+  if (confirmed) decide()
+  const core = new Core({ db, config: {}, logger: log, dataDir: dirs[dirs.length - 1] })
+  await core.forget({ artifactId: db.get('SELECT artifact_id FROM artifacts LIMIT 1').artifact_id })
+  throws('遗忘使旧提案确认失效', decide, 'E_GROWTH_EVIDENCE_INACTIVE')
+  eq('遗忘后投影排除已确认提案', readConfirmedGrowthChanges(db).length, 0)
+}
+
+for (const stage of ['before', 'proposed', 'confirmed']) {
+  const db = await freshDb()
+  const original = addSource(db, { channel: 'web', origin: 'external' })
+  const citation = addSource(db, { channel: 'web', origin: 'external', quotes: [original] })
+  const nested = addSource(db, { channel: 'web', origin: 'external', quotes: [citation] })
+  addFact(db, { sourceIds: [nested], statement: '用户喜欢早晨写作。' })
+  const quarantine = () => db.run('INSERT INTO quarantined_sources(source_id,reason,quarantined_at) VALUES (?,?,?)',
+    [original, 'runtime-injection', T1])
+  if (stage === 'before') quarantine()
+  reflectGrowthCandidates(db, { minBatch: 1, now: T1, candidateFilter: false })
+  if (stage === 'before') {
+    eq('隔离上游原话后禁止生成成长提案', db.get('SELECT count(*) n FROM growth_candidates').n, 0)
+    continue
+  }
+  const candidateId = listGrowthCandidates(db)[0].candidateId
+  const expectedHash = growthCandidateContentHash(db, candidateId).hash
+  const confirm = () => decideGrowthCandidate(db, { candidateId, decision: 'confirm', decidedBy: OWNER, expectedHash })
+  if (stage === 'confirmed') confirm()
+  quarantine()
+  eq('撤回二级引文后列表隐藏提案', listGrowthCandidates(db, { status: stage }).length, 0)
+  throws('撤回二级引文后拒绝确认', confirm, 'E_GROWTH_EVIDENCE_INACTIVE')
+  eq('撤回二级引文后退出成长投影', readConfirmedGrowthChanges(db).length, 0)
 }
 
 // 2. 哈希绑定：内容变化后旧哈希拒绝；缺哈希拒绝。

@@ -3,6 +3,9 @@ import type { Db } from './adapter.js'
 import { invalid } from './errors.js'
 import { groupCanonical, groupHash, groupSilenced, roomPolicy, type RoomPolicy } from './group-policy.js'
 import type { GroupProofData } from './group-proof.js'
+import { groupReceiptAccount, usesGroupAccountReceipts } from './group-account-receipts.js'
+import { andExternalSourceActive } from './external-source.js'
+import { isQqGroupTransportId } from './room-intake.js'
 
 export interface GroupCommand {
   opId?: string
@@ -32,7 +35,17 @@ const terminal=['completed','incomplete','interrupted','suppressed']
 function sourceValid(db:Db,roomId:string,sourceId:string,eventId:string):boolean {
   return !!db.get(`SELECT 1 FROM sources s JOIN event_sources es ON es.source_id=s.source_id JOIN events e ON e.event_id=es.event_id
     WHERE s.source_id=? AND s.room_id=? AND s.channel='group' AND s.platform='qq' AND s.persona_id='main' AND s.origin='user'
-    AND e.event_id=? AND e.room_id=s.room_id AND NOT EXISTS(SELECT 1 FROM quarantined_sources q WHERE q.source_id=s.source_id)`,[sourceId,roomId,eventId])
+    AND e.event_id=? AND e.room_id=s.room_id AND ${andExternalSourceActive('s')}
+    AND NOT EXISTS(SELECT 1 FROM quarantined_sources q WHERE q.source_id=s.source_id)`,[sourceId,roomId,eventId])
+}
+
+function receiptAccountSql(db: Db, receiptAlias: string): string {
+  // Predicates are evaluated before LIMIT and before a projection is assembled from message bodies.
+  if (usesGroupAccountReceipts(db)) return `${receiptAlias}.account_key = ?`
+  const meta = "CASE WHEN json_valid(s.metadata) THEN s.metadata ELSE '{}' END"
+  return `json_extract(${meta}, '$.accountKey') = ? AND s.session_ref =
+    'qq-group-' || json_extract(${meta}, '$.qqAccountId') || '-' ||
+    (SELECT r.external_room_id FROM rooms r WHERE r.room_id = ${receiptAlias}.room_id)`
 }
 function owner(db:Db,c:GroupCommand) {
   if(!Number.isSafeInteger(c.now)||c.now<0||typeof c.ownerId!=='string'||!c.ownerId||c.ownerId.length>120)throw invalid('GROUP_OWNER_INVALID')
@@ -50,7 +63,21 @@ function release(db:Db,b:GroupBatch,now:number) {
   db.run("UPDATE room_triggers SET state='consumed' WHERE room_id=? AND state='claimed' AND room_seq IN (SELECT room_seq FROM room_batch_members WHERE batch_id=? AND is_trigger=1)",[b.room_id,b.batch_id])
   db.run("UPDATE room_participation_state SET participation_state='idle',updated_at=? WHERE room_id=?",[new Date(now).toISOString(),b.room_id])
 }
-function omittedAndAdvance(db:Db,roomId:string,now:number) {
+function omittedAndAdvance(db:Db,roomId:string,now:number,accountKey:string) {
+  if (usesGroupAccountReceipts(db)) {
+    if (accountKey === '') return
+    db.run(`INSERT OR IGNORE INTO room_seq_confirmations(room_id,room_seq,disposition,confirmed_ms)
+      SELECT room_id,room_seq,'policy_omitted',? FROM room_message_seq
+      WHERE room_id=? AND account_key=? AND source_id IS NULL AND event_id IS NULL`, [now, roomId, accountKey])
+    const state = db.get<{ last: number | null; gap: number | null }>(`SELECT MAX(m.room_seq) AS last,
+      MIN(CASE WHEN c.room_id IS NULL THEN m.room_seq END) AS gap FROM room_message_seq m
+      LEFT JOIN room_seq_confirmations c ON c.room_id=m.room_id AND c.room_seq=m.room_seq
+      WHERE m.room_id=? AND m.account_key=?`, [roomId, accountKey])!
+    if (state.last !== null) db.run(`INSERT INTO room_account_watermarks(room_id,account_key,read_through_seq) VALUES (?,?,?)
+      ON CONFLICT(room_id,account_key) DO UPDATE SET read_through_seq=MAX(read_through_seq,excluded.read_through_seq)`,
+    [roomId, accountKey, state.gap === null ? state.last : state.gap - 1])
+    return
+  }
   db.run(`INSERT OR IGNORE INTO room_seq_confirmations(room_id,room_seq,disposition,confirmed_ms)
     SELECT room_id,room_seq,'policy_omitted',? FROM room_message_seq WHERE room_id=? AND source_id IS NULL AND event_id IS NULL`,[now,roomId])
   const state=db.get<{last_seq:number;read_through_seq:number}>('SELECT last_seq,read_through_seq FROM room_participation_state WHERE room_id=?',[roomId])!
@@ -62,7 +89,11 @@ function omittedAndAdvance(db:Db,roomId:string,now:number) {
 export function readGroupBatch(db:Db,batchId:string):{batch:GroupBatch;members:GroupMember[];projection:string} {
   const b=db.get<GroupBatch>('SELECT * FROM room_batches WHERE batch_id=?',[batchId])
   if(!b)throw invalid('GROUP_BATCH_INVALID')
-  const members=db.all<GroupMember>(`SELECT m.*,s.text,s.sender_contact_id FROM room_batch_members m JOIN sources s ON s.source_id=m.source_id WHERE batch_id=? ORDER BY room_seq`,[batchId])
+  const members=db.all<GroupMember>(`SELECT m.*,s.text,s.sender_contact_id FROM room_batch_members m
+    JOIN room_message_seq receipts ON receipts.room_id=m.room_id AND receipts.room_seq=m.room_seq AND receipts.source_id=m.source_id
+    JOIN sources s ON s.source_id=m.source_id WHERE m.batch_id=? AND ${receiptAccountSql(db, 'receipts')}
+      AND ${andExternalSourceActive('s')} AND NOT EXISTS (SELECT 1 FROM quarantined_sources q WHERE q.source_id=s.source_id)
+    ORDER BY m.room_seq`,[batchId,b.account_key])
   if(members.length!==b.member_count||members.some(m=>typeof m.text!=='string'||groupHash(m.text)!==m.source_hash||groupProjectionHash(groupMemberText(m.sender_alias,m.text))!==m.projection_hash||!sourceValid(db,b.room_id,m.source_id,m.event_id)))throw invalid('GROUP_EVIDENCE_INVALID')
   const projection=groupProjection(members)
   if(groupProjectionHash(projection)!==b.projection_hash)throw invalid('GROUP_PROJECTION_INVALID')
@@ -104,25 +135,26 @@ export function applyGroupCommand(db:Db,c:GroupCommand,proof:Readonly<GroupProof
     const policy=roomPolicy(c.policy)
     const room=db.get<{active:number;external_room_id:string}>('SELECT active,external_room_id FROM rooms WHERE room_id=? AND persona_id=? AND platform=? AND channel=?',[c.roomId,'main','qq','group'])
     if(!room||room.external_room_id!==policy.externalRoomId)throw invalid('GROUP_ROOM_INVALID')
-    omittedAndAdvance(db,c.roomId,c.now)
-    const arms=db.all<{room_seq:number;created_ms:number;last_arrival_ms:number;overflowed:number}>("SELECT * FROM room_triggers WHERE room_id=? AND state='armed' ORDER BY room_seq",[c.roomId])
+    const account = c.accountKey ?? ''
+    omittedAndAdvance(db,c.roomId,c.now,account)
+    const arms=db.all<{room_seq:number;created_ms:number;last_arrival_ms:number;overflowed:number}>("SELECT * FROM room_triggers WHERE room_id=? AND account_key=? AND state='armed' ORDER BY room_seq",[c.roomId,account])
     if(!arms.length)return {status:'empty'}
-    const suppress=(reason:string)=>{db.run("UPDATE room_triggers SET state='suppressed',reason=? WHERE room_id=? AND state='armed'",[reason,c.roomId!]);return {status:'suppressed',reason}}
+    const suppress=(reason:string)=>{db.run("UPDATE room_triggers SET state='suppressed',reason=? WHERE room_id=? AND account_key=? AND state='armed'",[reason,c.roomId!,account]);return {status:'suppressed',reason}}
     if(!room.active||!policy.reply.enabled)return suppress('reply_disabled')
     if(groupSilenced(policy,c.now))return suppress('silence')
     if(c.now<lease.last_decision_ms)return {status:'deferred',reason:'clock_regression'}
     db.run('UPDATE room_schedule_owner SET last_decision_ms=? WHERE singleton=1',[c.now])
-    db.run("UPDATE room_triggers SET state='suppressed',reason='policy_changed' WHERE room_id=? AND state='armed' AND (policy_hash<>? OR account_key<>? OR transport_id<>?)",[c.roomId,policy.policyHash,c.accountKey??'',c.transportId??''])
+    db.run("UPDATE room_triggers SET state='suppressed',reason='policy_changed' WHERE room_id=? AND account_key=? AND state='armed' AND (policy_hash<>? OR transport_id<>?)",[c.roomId,account,policy.policyHash,c.transportId??''])
     const validArms=arms.filter(a=>!!db.get("SELECT 1 FROM room_triggers WHERE room_id=? AND room_seq=? AND state='armed'",[c.roomId!,a.room_seq]))
     if(!validArms.length)return {status:'empty'}
     const due=Math.min(validArms[0].created_ms+policy.merge.maxWaitMs,validArms.reduce((last,a)=>Math.max(last,a.last_arrival_ms),0)+policy.merge.quietMs)
     if(c.now<due)return {status:'collecting',due}
     if(Number(db.get<{n:number}>("SELECT COUNT(*) AS n FROM room_batches WHERE state='queued'")!.n)>=50) {
       const overflow=validArms.some(a=>a.overflowed===0)
-      db.run("UPDATE room_triggers SET overflowed=1 WHERE room_id=? AND state='armed'",[c.roomId])
+      db.run("UPDATE room_triggers SET overflowed=1 WHERE room_id=? AND account_key=? AND state='armed'",[c.roomId,account])
       return {status:'overflow',counted:overflow}
     }
-    if(typeof c.provider!=='string'||!c.provider||typeof c.model!=='string'||!c.model||!c.accountKey||c.transportId!=='qq-onebot')throw invalid('GROUP_ROUTE_INVALID')
+    if(typeof c.provider!=='string'||!c.provider||typeof c.model!=='string'||!c.model||!c.accountKey||!isQqGroupTransportId(c.transportId))throw invalid('GROUP_ROUTE_INVALID')
     const candidates:GroupMember[]=[]
     const aliases=new Map<string,string>()
     const project=(row:GroupMember)=> {
@@ -133,22 +165,27 @@ export function applyGroupCommand(db:Db,c:GroupCommand,proof:Readonly<GroupProof
     }
     const query=`SELECT m.room_seq,m.source_id,COALESCE(m.event_id,(SELECT e.event_id FROM event_sources es JOIN events e ON e.event_id=es.event_id WHERE es.source_id=m.source_id AND e.room_id=m.room_id ORDER BY e.rowid LIMIT 1)) AS event_id,s.text,s.sender_contact_id
       FROM room_message_seq m JOIN sources s ON s.source_id=m.source_id WHERE m.room_id=? AND m.room_seq>?
+      AND ${receiptAccountSql(db, 'm')}
+      AND ${andExternalSourceActive('s')}
+      AND NOT EXISTS (SELECT 1 FROM quarantined_sources q WHERE q.source_id=s.source_id)
       AND NOT EXISTS(SELECT 1 FROM room_seq_confirmations x WHERE x.room_id=m.room_id AND x.room_seq=m.room_seq)
       AND NOT EXISTS(SELECT 1 FROM room_batch_members x WHERE x.room_id=m.room_id AND x.room_seq=m.room_seq AND released_ms IS NULL)`
     const fits=(m:GroupMember)=>[...groupProjection([...candidates,m].sort((a,b)=>a.room_seq-b.room_seq))].length<=policy.merge.maxChars
     let validEvidence=false
     for(const a of validArms) {
-      const row=db.get<GroupMember>(query+' AND m.room_seq=?',[c.roomId,0,a.room_seq])
+      const row=db.get<GroupMember>(query+' AND m.room_seq=?',[c.roomId,0,account,a.room_seq])
       if(!row||!row.text||!row.event_id||!sourceValid(db,c.roomId,row.source_id,row.event_id))continue
       validEvidence=true
       const m=project({...row,is_trigger:1})
       if(fits(m)){candidates.push(m);break}
     }
     if(!candidates.length)return suppress(validEvidence?'oversize':'invalid_evidence')
-    const snapshotLastSeq=db.get<{last_seq:number}>('SELECT last_seq FROM room_participation_state WHERE room_id=?',[c.roomId])!.last_seq
+    const snapshotLastSeq = usesGroupAccountReceipts(db)
+      ? db.get<{ last_seq: number }>('SELECT MAX(room_seq) AS last_seq FROM room_message_seq WHERE room_id=? AND account_key=?',[c.roomId,account])!.last_seq
+      : db.get<{ last_seq: number }>('SELECT last_seq FROM room_participation_state WHERE room_id=?',[c.roomId])!.last_seq
     let cursor=0
     while(candidates.length<policy.merge.maxMessages) {
-      const rows=db.all<GroupMember>(query+' AND m.room_seq<=? ORDER BY m.room_seq LIMIT 200',[c.roomId,cursor,snapshotLastSeq])
+      const rows=db.all<GroupMember>(query+' AND m.room_seq<=? ORDER BY m.room_seq LIMIT 200',[c.roomId,cursor,account,snapshotLastSeq])
       if(!rows.length)break
       for(const row of rows) {
         cursor=row.room_seq
@@ -161,8 +198,16 @@ export function applyGroupCommand(db:Db,c:GroupCommand,proof:Readonly<GroupProof
     }
     candidates.sort((a,b)=>a.room_seq-b.room_seq)
     const batchId=`gb_${randomUUID()}`,messageId=`msg_group_${randomUUID()}`
+    let sessionId = `qq-group-${policy.externalRoomId}`
+    if (usesGroupAccountReceipts(db)) {
+      const source = db.get<{ session_ref: string | null; metadata: string | null }>(
+        'SELECT session_ref, metadata FROM sources WHERE source_id=?', [candidates[0].source_id],
+      )
+      if (!source?.session_ref || groupReceiptAccount(source, policy.externalRoomId) !== account) return suppress('invalid_evidence')
+      sessionId = source.session_ref
+    }
     db.run(`INSERT INTO room_batches(batch_id,room_id,epoch,account_key,transport_id,policy_hash,policy_json,provider,model,snapshot_last_seq,projection_hash,member_count,session_id,message_id,state,created_ms,updated_ms)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)`,[batchId,c.roomId,c.epoch!,c.accountKey,c.transportId,policy.policyHash,groupCanonical(policy),c.provider,c.model,snapshotLastSeq,groupProjectionHash(groupProjection(candidates)),candidates.length,`qq-group-${policy.externalRoomId}`,messageId,c.now,c.now])
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)`,[batchId,c.roomId,c.epoch!,c.accountKey,c.transportId,policy.policyHash,groupCanonical(policy),c.provider,c.model,snapshotLastSeq,groupProjectionHash(groupProjection(candidates)),candidates.length,sessionId,messageId,c.now,c.now])
     for(const m of candidates) {
       db.run(`INSERT INTO room_batch_members(batch_id,room_id,room_seq,source_id,event_id,source_hash,projection_hash,chars,sender_alias,is_trigger) VALUES(?,?,?,?,?,?,?,?,?,?)`,[batchId,c.roomId,m.room_seq,m.source_id,m.event_id,m.source_hash,m.projection_hash,m.chars,m.sender_alias,m.is_trigger])
       if(m.is_trigger)db.run("UPDATE room_triggers SET state='claimed' WHERE room_id=? AND room_seq=?",[c.roomId,m.room_seq])
@@ -215,7 +260,7 @@ export function applyGroupCommand(db:Db,c:GroupCommand,proof:Readonly<GroupProof
     const inputProof=inputReceipt?JSON.parse(inputReceipt.receipt_json) as GroupProofData:null
     if(!final||!inputProof||inputProof.requestHash!==proof.requestHash||inputProof.step!==proof.step||inputProof.turn!==proof.turn)throw invalid('GROUP_COMPLETION_MISSING_INPUT')
     for(const m of readGroupBatch(db,b.batch_id).members)db.run("INSERT OR IGNORE INTO room_seq_confirmations(room_id,room_seq,disposition,batch_id,receipt_id,confirmed_ms) VALUES(?,?,'model_processed',?,?,?)",[b.room_id,m.room_seq,b.batch_id,receiptId,c.now])
-    omittedAndAdvance(db,b.room_id,c.now)
+    omittedAndAdvance(db,b.room_id,c.now,b.account_key)
     const status=c.kind==='reconcile'?'completed':'finalizing'
     db.run('UPDATE room_batches SET state=?,updated_ms=? WHERE batch_id=?',[status,c.now,b.batch_id])
     if(c.kind==='reconcile')db.run("UPDATE room_participation_state SET participation_state='idle' WHERE room_id=? AND NOT EXISTS(SELECT 1 FROM room_batches WHERE room_id=? AND state IN ('submitting','running','finalizing'))",[b.room_id,b.room_id])

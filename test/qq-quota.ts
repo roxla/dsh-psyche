@@ -698,6 +698,41 @@ check('A-39 找不到投递身份时不写任何行', () => {
   assert.equal(ruled.reservationId, null)
 })
 
+check('A-40 按提醒号找回候选：唯一时命中、两个账号时算歧义', () => {
+  const target: QqQuotaTarget = { accountId, scope: 'private', objectId: '40**11' }
+  const limits = hours(10)
+  const key = `${accountId}|private|40**11|inreminder:rm_40|reminder|s0`
+  const only = ledger.reserve({ target, deliveryKey: key, limits, purpose: 'reminder' })
+  assert.equal(only.ok, true)
+  const candidates = ledger.findReminderCandidates('40**11', 'rm_40')
+  assert.equal(candidates.length, 1)
+  assert.equal(candidates[0]?.reservationId, only.ok ? only.reservationId : '')
+  assert.equal(candidates[0]?.accountId, accountId)
+
+  // 另一个登录账号上的同一个提醒号：不能再当成同一笔。
+  const second = ledger.reserve({ target: { ...target, accountId: 'qq_20002' }, deliveryKey: `${'qq_20002'}|private|40**11|inreminder:rm_40|reminder|s0`, limits, purpose: 'reminder' })
+  assert.equal(second.ok, true)
+  assert.equal(ledger.findReminderCandidates('40**11', 'rm_40').length, 2)
+  // 别的对端号不受影响。
+  assert.equal(ledger.findReminderCandidates('41**11', 'rm_40').length, 0)
+})
+
+check('A-41 事务内收敛：只有 unknown 能被写中一次', () => {
+  const target: QqQuotaTarget = { accountId, scope: 'private', objectId: '42**11' }
+  const limits = hours(10)
+  const reserved = ledger.reserve({ target, deliveryKey: 'settle-in-tx', limits, purpose: 'reply' })
+  assert.equal(reserved.ok, true)
+  if (!reserved.ok) return
+  // reserved 不是 unknown：事务内收敛必须拒绝。
+  assert.equal(ledger.settleUnknownInTx(reserved.reservationId, 'sent', 'owner-received'), false)
+  db.run(`UPDATE qq_quota_reservations SET state = 'unknown' WHERE reservation_id = ?`, [reserved.reservationId])
+  assert.equal(ledger.settleUnknownInTx(reserved.reservationId, 'sent', 'owner-received'), true)
+  assert.equal(stateOf(reserved.reservationId).state, 'sent')
+  // 第二次已经不在 unknown：CAS 落空。
+  assert.equal(ledger.settleUnknownInTx(reserved.reservationId, 'released', 'owner-not-received'), false)
+  assert.equal(stateOf(reserved.reservationId).state, 'sent')
+})
+
 await opened.close?.()
 try {
   rmSync(dir, { recursive: true, force: true })

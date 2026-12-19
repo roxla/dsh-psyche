@@ -88,15 +88,15 @@ async function confirmed(token) {
 }
 
 function usage() {
-  console.log(`灵伴主动联系（本机人工 CLI，需先 npm run build）
+  console.log(`心灵主动联系（本机人工 CLI，需先 npm run build）
 consent --data <目录> --recipient <收件QQ>                         只读同意状态
 status --data <目录> [--outbox <ID>]                              只读状态，不显示正文
 approve --data <目录> --snowluma <目录> --sender <发送QQ> --recipient <收件QQ> --text-file <UTF8文件>
 approve-send <同 approve 参数>                                  预览/确认后只发送本次审批
 send --data <目录> --snowluma <目录> --sender <发送QQ> --outbox <ID>  显式派发已审批任务一次
 resolve --data <目录> --outbox <ID> --verdict received|not-received 人工核验，不重发
-同意指令：同意灵伴主动测试至 <带时区ISO时间>；时区 <IANA>
-撤回指令：撤回灵伴主动测试
+同意指令：同意心灵主动测试至 <带时区ISO时间>；时区 <IANA>
+撤回指令：撤回心灵主动测试
 无 --owner/--decidedBy/--yes。Worker 不随宿主启动。`)
 }
 

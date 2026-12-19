@@ -31,6 +31,7 @@ export interface QqWorkspaceAttachInput {
   insertSessionBefore?: (request: { workspaceId: string; sessionId: string }) => Promise<unknown>
   /** 目标工作区目录，用来解析工作区实体。 */
   cwd: string
+  assertAccess?: () => void
 }
 
 export type QqWorkspaceAttachStage = 'workspace' | 'registry' | 'attach' | 'order'
@@ -66,6 +67,7 @@ export async function attachQqSessionToWorkspace(
   if (entity.attachSession === undefined) {
     return { status: 'failed', stage: 'attach', error: '工作区实体没有 attachSession，无法补挂账外会话' }
   }
+  input.assertAccess?.()
   try {
     await entity.attachSession(input.sessionId)
   } catch (error) {
@@ -73,6 +75,7 @@ export async function attachQqSessionToWorkspace(
     // 这时不要退到 insertSessionBefore——它只会以 not-accounted 再失败一次。
     return { status: 'failed', stage: 'attach', error: String(error) }
   }
+  input.assertAccess?.()
   if (input.insertSessionBefore === undefined) return { status: 'attached', ordered: false }
   try {
     await input.insertSessionBefore({ workspaceId: input.workspaceId, sessionId: input.sessionId })

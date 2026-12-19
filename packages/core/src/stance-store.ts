@@ -7,6 +7,7 @@
 //
 // 为什么读侧单独成文件：它可以脱离 Core 单测（给定库内容，断言读出来的快照形状），
 // 也让 store.ts 不必再堆 200 行 SQL。
+import { andHeadEvidenceSourcesActive, revisionHasDeletedExternalSource } from './external-source.js'
 import type { SqlParam } from './adapter.js'
 import type { Db } from './adapter.js'
 import {
@@ -61,7 +62,7 @@ export function loadStanceBeliefs(db: Db, key: string): StanceBeliefInput[] {
        JOIN artifact_revisions r ON r.artifact_id = a.artifact_id
       WHERE a.kind = 'belief'
         AND r.revision = (SELECT max(revision) FROM artifact_revisions WHERE artifact_id = a.artifact_id)
-        AND r.state = 'active'`,
+        AND r.state = 'active' AND ${andHeadEvidenceSourcesActive()}`,
     [] as SqlParam[],
   )
   const beliefs: StanceBeliefInput[] = []
@@ -117,7 +118,7 @@ export function loadExistingStance(db: Db, key: string): ExistingStanceInput | n
       WHERE artifact_id = ? ORDER BY revision DESC LIMIT 1`,
     [artifact.artifact_id],
   )
-  if (!head) return null
+  if (!head || revisionHasDeletedExternalSource(db, artifact.artifact_id, head.revision)) return null
   const basis = db
     .all<{ from_artifact_id: string; from_revision: number | null }>(
       `SELECT from_artifact_id, from_revision FROM artifact_lineage

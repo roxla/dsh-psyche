@@ -12,7 +12,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openDatabase, migrate } from '../dist/lib/adapter.js'
-import { buildSeaScene, resolveSeaWindow } from '../dist/lib/sea.js'
+import { buildSeaScene, buildSeaSceneV4, seaLayout, resolveSeaWindow } from '../dist/lib/sea.js'
 import { buildNodeDetail } from '../dist/lib/node-detail.js'
 
 const tag = 'sea'
@@ -79,7 +79,7 @@ try {
     [
       'art_a', '用户喜欢猫猫', '["user"]', '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z',
       'art_b', '用户最近在学做饭', '["user"]', '2026-06-01T00:00:00.000Z', '2026-06-01T00:00:00.000Z',
-      'art_c', '猫猫是很好的谈资', '["topic:猫"]', '2026-11-02T00:00:00.000Z', '2026-11-02T00:00:00.000Z',
+      'art_c', '猫猫是很好的谈资', '["topic:猫猫笔记","topic:猫","contact:withheld"]', '2026-11-02T00:00:00.000Z', '2026-11-02T00:00:00.000Z',
       'art_d', '用户说话很直接', '[]', '2026-11-03T00:00:00.000Z', '2026-11-03T00:00:00.000Z',
     ],
   )
@@ -116,7 +116,8 @@ try {
   eq('art_a 的簇名显示为「用户」', byId.get('art_a')?.clusterName, '用户')
   eq('art_c 用 topic:猫 建簇', byId.get('art_c')?.cluster, 'topic:猫')
   eq('art_c 的簇名去掉 topic: 前缀', byId.get('art_c')?.clusterName, '猫')
-  eq('art_d 无 subject 回退到 impression', byId.get('art_d')?.cluster, 'impression')
+  eq('主海域确定性选取，保留其余获准主题', byId.get('art_c')?.subjects, ['topic:猫', 'topic:猫猫笔记'])
+  eq('art_d 无 subject 进入未分类海域', byId.get('art_d')?.cluster, 'unclassified')
   eq('事件落在 user 簇（事件也认 subject）', byId.get('evt_1')?.cluster, 'user')
   ok('stats 里带 byCluster 计数', (scene.stats.byCluster?.user ?? 0) >= 2, JSON.stringify(scene.stats.byCluster))
 
@@ -133,6 +134,13 @@ try {
   eq('窗口只留 11 月 1–2 日的两条结论', windowed.stats.artifacts, 2)
   ok('窗口排除 6 月的旧结论', !windowed.nodes.some((node: any) => node.id === 'art_b'))
   eq('窗口内总数按窗口统计', windowed.stats.totalArtifacts, 2)
+  eq('观察窗口不改海域和节点坐标', windowed.nodes.map((node) => [node.id, node.x, node.y, node.z]),
+    scene.nodes.filter((node) => windowed.nodes.some((current) => current.id === node.id)).map((node) => [node.id, node.x, node.y, node.z]))
+  eq('窗口查询保留同一潮汐范围', windowed.bounds, scene.bounds)
+  ok('结论浮于水面，经历沉入水下', (byId.get('art_a')?.y ?? 0) > 0 && (byId.get('evt_1')?.y ?? 0) < 0)
+  ok('经历使用类型标签并隐藏原文', byId.get('evt_1')?.label === '交流' && !JSON.stringify(scene).includes('用户说喜欢猫'))
+  eq('证据数量以现存独立支持为准', byId.get('art_d')?.weight, 0)
+  eq('来源筛选只收到渠道元数据', byId.get('evt_1')?.channels, ['desktop'])
   eq('空窗口参数视为未提供', resolveSeaWindow(new URLSearchParams()), {})
   eq(
     '合法窗口原样返回',
@@ -140,6 +148,8 @@ try {
     { from: '2026-10-31T00:00:00.000Z', to: '2026-11-02T12:00:00.000Z' },
   )
   throws('非法 from 抛错', () => resolveSeaWindow(new URLSearchParams('from=not-a-date')))
+  throws('非法日历值抛错', () => resolveSeaWindow(new URLSearchParams({ from: '2026-02-30T00:00:00Z' })))
+  throws('没有显式时区抛错', () => resolveSeaWindow(new URLSearchParams({ from: '2026-11-01T00:00:00' })))
   throws('from 晚于 to 抛错', () =>
     resolveSeaWindow(new URLSearchParams('from=2026-11-03T00%3A00%3A00.000Z&to=2026-11-02T00%3A00%3A00.000Z')),
   )
@@ -226,7 +236,88 @@ try {
     tie.nodes.map((node: any) => node.id),
     ['art_tie_a', 'art_tie_b'],
   )
+  const expanded = buildSeaScene(db)
+  eq('旧布局默认兼容，V4 需显式协商', ['', 'layout=3', 'layout=4'].map(q => seaLayout(new URLSearchParams(q))), [3, 3, 4])
+  throws('未知布局拒绝', () => seaLayout(new URLSearchParams('layout=5')))
+  throws('重复布局拒绝', () => seaLayout(new URLSearchParams('layout=3&layout=4')))
+  const current = buildSeaSceneV4(db, { now }, 'one')
+  const limited = buildSeaSceneV4(db, { now, artifactLimit: 2 }, 'one')
+  eq('同一授权集合含修订与可见边', current.nodes.map(n => n.id), expanded.nodes.map(n => n.id))
+  // V5.5 changes topic eligibility only. Check every structural edge and the other stats independently.
+  eq('结构关系方向与标签兼容 V3', current.edges.filter(e => e.kind !== 'topic').map(({ why, ...e }) => e),
+    expanded.edges.filter(e => e.kind !== 'topic'))
+  eq('V4 独立统计实际可见边，其他统计不变', current.stats, { ...expanded.stats, edges: current.edges.length })
+  eq('V4 单一共享词不连边', current.edges.some(e => e.kind === 'topic'), false)
+  eq('触发事件与结论版本绑定', current.edges.find(e => e.kind === 'trigger')?.why, { aRevision: null, bRevision: 1 })
+  ok('仅 V4 具备意识簇与结构化修订', current.layout === 4 && !('islands' in current)
+    && current.nodes.every(n => n.kind === 'event' ? n.revision === null : Number.isInteger(n.revision)))
+  ok('未分类簇避开中心', current.clusters.some(c => c.key === 'unclassified' && Math.hypot(c.x, c.z) > 200))
+  eq('截断保持锚点', limited.nodes, current.nodes.filter(n => limited.nodes.some(item => item.id === n.id)))
+  ok('指纹绑定布局与人格', !!current.fingerprint && current.fingerprint.startsWith('sea-v4:')
+    && current.fingerprint !== buildSeaSceneV4(db, {}, 'two').fingerprint && limited.fingerprint === current.fingerprint)
+  const times = [...new Set(current.nodes.map(node => node.at).filter((at): at is string => !!at))].sort()
+  const cursor = times[1]!
+  const frame = buildSeaSceneV4(db, { from: cursor, to: cursor }, 'one')
+  eq('回溯只有该时刻已授权的记录', frame.nodes.map(node => node.id),
+    current.nodes.filter(node => node.at === cursor).map(node => node.id))
+  eq('单步前后时刻按当前披露范围计算', frame.adjacent, { previous: times[0], next: times[2] })
+  eq('全域无需重查时间邻点', current.adjacent, null)
+  eq('人格状态未知时无差异基线', buildSeaSceneV4(db, {}, null).fingerprint, null)
+  eq('新增节点不重排旧海域', expanded.islands.filter((island) => scene.islands.some((old) => old.key === island.key))
+    .map(({ key, x, z }) => [key, x, z]).sort(),
+  scene.islands.map(({ key, x, z }) => [key, x, z]).sort())
+  const T = '2026-11-05T01:00:00.000Z'
+  for (const [id, kind, state, stanceKey] of [
+    ['art_lighthouse', 'stance', 'active', 'stable-stance'], ['art_beacon', 'fact', 'active', null],
+    ['art_duplicate', 'stance', 'active', 'duplicate-evidence'], ['art_disputed', 'stance', 'challenged', 'challenged'],
+  ]) {
+    db.run("INSERT INTO artifacts (artifact_id, persona_id, kind, created_at, updated_at, stance_key) VALUES (?,'main',?,?,?,?)", [id, kind, T, T, stanceKey])
+    db.run("INSERT INTO artifact_revisions (artifact_id,revision,state,statement,confidence,disclosure,created_at,updated_at) VALUES (?,1,?,'测试记忆','high','public',?,?)", [id, state, T, T])
+    for (const j of [0, 1, 2]) {
+      const source = id + '_source_' + j
+      db.run("INSERT INTO sources (source_id,persona_id,platform,channel,origin,kind,captured_at,created_at) VALUES (?,'main','dsh-session','desktop','user','message',?,?)", [source, T, T])
+      db.run("INSERT INTO artifact_evidence (artifact_id,revision,source_id,relation,independence_key,created_at) VALUES (?,1,?,'supports',?,?)", [id, source, id === 'art_duplicate' ? 'same' : source, T])
+    }
+  }
+  const markers = new Map(buildSeaScene(db).nodes.map((node) => [node.id, node]))
+  eq('可信生效的立场带灯塔及三条支持证据', [markers.get('art_lighthouse')?.marker, markers.get('art_lighthouse')?.weight], ['lighthouse', 3])
+  eq('有三条独立支持的普通结论带信标', markers.get('art_beacon')?.marker, 'beacon')
+  eq('重复来源键只能支持一次', [markers.get('art_duplicate')?.marker, markers.get('art_duplicate')?.weight], ['memory', 1])
+  eq('争议立场不会获得灯塔', [markers.get('art_disputed')?.marker, markers.get('art_disputed')?.disputed], ['memory', true])
 
+  db.exec(`
+    INSERT INTO sources(source_id,persona_id,platform,channel,origin,kind,text,quoted_source_refs,captured_at,created_at)
+      VALUES ('src_private','main','qq','private','user','message','hidden','[]','${T}','${T}'),
+             ('src_quoted','main','dsh-session','desktop','user','message','quoted','["src_private"]','${T}','${T}');
+    INSERT INTO events(event_id,persona_id,kind,type,at,text,created_at)
+      VALUES ('evt_quote','main','interaction','conversation','${T}','引用','${T}'),
+             ('evt_blocked','main','interaction','conversation','${T}','触发','${T}');
+    INSERT INTO event_sources VALUES ('evt_quote','src_quoted'),('evt_blocked','src_1');
+    INSERT INTO artifact_evidence(artifact_id,revision,source_id,relation,independence_key,created_at)
+      VALUES ('art_b',1,'src_quoted','supports','quoted','${T}');
+    INSERT INTO artifact_trigger_events VALUES ('art_b',1,'evt_blocked');
+  `)
+  const guarded = buildSeaScene(db, { now })
+  for (const id of ['art_b', 'evt_quote', 'evt_blocked']) {
+    eq('引用私聊及受限结论关联事件从场景排除 ' + id, guarded.nodes.some(node => node.id === id), false)
+    eq('深潜同步排除 ' + id, buildNodeDetail(db, id), null)
+  }
+  for (const [id, text, disclosure] of [
+    ['primary', '核桃 花生 2026', 'public'], ['second', '花生 核桃 2026', 'public'],
+    ['repeated', '核桃 核桃 2026', 'public'], ['secret', '核桃 花生 2026', 'restricted'],
+    ['single', '图书馆', 'public'], ['single2', '图书馆', 'public'],
+  ]) {
+    db.run("INSERT INTO artifacts (artifact_id,persona_id,kind,created_at,updated_at) VALUES (?,'main','fact',?,?)",
+      [id, T, T])
+    db.run("INSERT INTO artifact_revisions (artifact_id,revision,state,statement,subject_refs,disclosure,created_at,updated_at) VALUES (?,1,'active',?,?,?,?,?)",
+      [id, text, JSON.stringify(['topic:' + id]), disclosure, T, T])
+  }
+  const topics = buildSeaSceneV4(db, { now }, 'one').edges.filter(e => e.kind === 'topic')
+  const related = topics.filter(e => ['primary', 'second', 'repeated', 'secret'].includes(e.a) ||
+    ['primary', 'second', 'repeated', 'secret'].includes(e.b))
+  eq('仅两个共同实词形成弱关联，过滤数字、重复与受限节点', related.map(e => [e.a, e.b].sort()), [['primary', 'second']])
+  eq('理由可定位两个端点的修订', related[0]?.why, { aRevision: 1, bRevision: 1, terms: ['花生', '核桃'] })
+  eq('中文单词不能按相邻双字窗凑两次', topics.some(e => [e.a, e.b].includes('single')), false)
   eq('未知 id 返回 null（路由转 404）', buildNodeDetail(db, 'art_missing'), null)
   eq('空 id 返回 null', buildNodeDetail(db, ''), null)
 } catch (error) {

@@ -148,6 +148,7 @@ function depsFor(service: PersonaInitService | null, options: { unavailable?: st
     ready: Promise.resolve(),
     service: () => service,
     unavailable: () => options.unavailable ?? null,
+    authorizeWrite: () => true,
     onSnapshot: (snap) => seen.push(snap),
     presets: () => options.presets ?? presetRows,
     logger: {},
@@ -160,11 +161,11 @@ function depsFor(service: PersonaInitService | null, options: { unavailable?: st
 async function main(): Promise<void> {
   // ── 1. 路由形状 ─────────────────────────────────────────────────────
   const shape = buildInitRoutes(depsFor(makeFakeService()))
-  check('四条路由', shape.length === 4, shape.map((route) => route.path))
+  check('六条路由', shape.length === 6, shape.map((route) => route.path))
   check(
     '路由路径',
     shape.map((route) => route.path).join(',') ===
-      '/api/psyche/init,/api/psyche/init/preset,/api/psyche/init/custom,/api/psyche/init/accept-drift',
+      '/api/psyche/init,/api/psyche/init/preset,/api/psyche/init/custom,/api/psyche/init/accept-drift,/api/psyche/init/adopt-existing,/api/psyche/init/finish',
     shape.map((route) => route.path),
   )
 
@@ -361,6 +362,22 @@ async function main(): Promise<void> {
   }
 
   // ── 7. 错误码映射表 ─────────────────────────────────────────────────
+  {
+    const service = makeFakeService()
+    const deps = depsFor(service)
+    deps.authorizeWrite = (_request, response) => {
+      deps.send(response, 403, { ok: false })
+      return false
+    }
+    const mutations = buildInitRoutes(deps).slice(1)
+    for (const route of mutations) {
+      const response = makeResponse()
+      await route.handler(makeRequest('POST') as never, response as never)
+      check(`${route.path} 拒绝未授权写入`, response.statusCode === 403)
+    }
+    check('拒绝时人格服务与快照均未写入', service.calls.length === 0 && deps.seen.length === 0)
+  }
+
   check('E_PRESET_UNKNOWN → 400', initErrorStatus('E_PRESET_UNKNOWN') === 400)
   check('E_VALIDATION → 400', initErrorStatus('E_VALIDATION') === 400)
   check('E_INIT_RACE → 409', initErrorStatus('E_INIT_RACE') === 409)

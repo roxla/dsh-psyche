@@ -5,20 +5,22 @@
  * - 只读已有 events/event_sources/sources/mood/affect/intentions；不写 Source/Event/Artifact/Growth。
  * - 不调模型、不发送、不建 Draft/Approval/Outbox、不改 identity。
  * - 状态物化与 intention_events 追加在 reconcileIntentions 的同一事务内完成。
- * - P6-3 接入四类：未完成承诺、反复主题、空闲时段、情绪/关系偏离；
- *   open-plan 没有可靠数据源，保持 PARTIAL，不伪造。
+ * - 计划来自当前受信项目的 Owner 手动 Checkpoint。其余信号仍从现有账本派生。
  */
 import type { Db } from 'dsh-psyche-core'
 import {
   buildIntentionCandidates,
   chooseIntentions,
+  deriveIntentionId,
   evidenceKeyOf,
   listIntentions,
   reconcileIntentions,
+  semanticKeyOf,
   scanAttention,
   type PriorIntentionDecision,
 } from 'dsh-psyche-core'
 import { collectAttentionSignals } from './intention-providers.js'
+import { readOpenProjectPlans, retireSupersededPlans, type ProjectPlanAccess } from './project-plan-intention.js'
 
 export interface IntentionTickInput {
   db: Db
@@ -26,6 +28,7 @@ export interface IntentionTickInput {
   personaId: string
   /** 关闭时只做 TTL 过期，不产生新候选。 */
   enabled?: boolean
+  project?: ProjectPlanAccess
 }
 
 export interface IntentionTickResult {
@@ -39,11 +42,11 @@ export interface IntentionTickResult {
   error?: string
 }
 
-function priorDecisions(db: Db, personaId: string): PriorIntentionDecision[] {
+function priorDecisions(db: Db, personaId: string, now: number): PriorIntentionDecision[] {
   return listIntentions(db, { personaId })
-    .filter((row) => row.status === 'internal' || row.status === 'deferred')
+    .filter((row) => row.expiresAt > now && (row.status === 'internal' || row.status === 'deferred'))
     .map((row) => ({
-      intentionId: row.intentionId,
+      intentionId: deriveIntentionId(personaId, row.attentionId),
       choice: row.status === 'internal' ? ('internal' as const) : ('defer' as const),
       evidenceKey: evidenceKeyOf(row.evidenceIds),
     }))
@@ -67,80 +70,60 @@ export function runIntentionTick(input: IntentionTickInput): IntentionTickResult
   if (!Number.isFinite(nowMs) || input.personaId.trim().length === 0) return empty
 
   try {
-    if (!enabled) {
-      const expired = reconcileIntentions(input.db, {
-        now: input.now,
-        personaId: input.personaId,
-        candidates: [],
-        decisions: [],
-      })
-      return { ...empty, expired: expired.expired }
-    }
-
-    let skippedCommitments = 0
-    const signals = collectAttentionSignals(input.db, input.personaId, input.now, () => {
-      skippedCommitments += 1
-    })
-    const hasSignal =
-      signals.commitments.length > 0 ||
-      signals.themes.length > 0 ||
-      signals.mood.length > 0 ||
-      signals.affect.length > 0 ||
-      signals.activity !== undefined
-    if (!hasSignal) {
-      const expired = reconcileIntentions(input.db, {
-        now: input.now,
-        personaId: input.personaId,
-        candidates: [],
-        decisions: [],
-      })
-      return { ...empty, expired: expired.expired, skipped: skippedCommitments }
-    }
-
-    const attention = scanAttention({
-      now: input.now,
-      commitments: signals.commitments,
-      themes: signals.themes,
-      activity: signals.activity,
-      mood: signals.mood,
-      affect: signals.affect,
-    })
-    const candidates = buildIntentionCandidates({
-      now: input.now,
-      personaId: input.personaId,
-      attention: attention.items,
-    })
-    if (candidates.candidates.length === 0) {
-      return {
-        ...empty,
-        attention: attention.items.length,
-        skipped: skippedCommitments + attention.skipped.length,
-      }
-    }
-
-    const choice = chooseIntentions({
-      now: input.now,
-      personaId: input.personaId,
-      candidates: candidates.candidates,
-      prior: priorDecisions(input.db, input.personaId),
-    })
-    const result = reconcileIntentions(input.db, {
-      now: input.now,
-      personaId: input.personaId,
-      candidates: candidates.candidates,
-      decisions: choice.decisions,
-    })
-    return {
-      enabled,
-      attention: attention.items.length,
-      candidates: candidates.candidates.length,
-      created: result.created,
-      updated: result.updated,
-      expired: result.expired,
-      skipped: result.skipped + skippedCommitments + attention.skipped.length + candidates.skipped.length,
-    }
+    return input.db.transaction(() => evaluateIntentionTick(input, empty))
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     return { ...empty, error: message.slice(0, 200) }
+  }
+}
+
+function evaluateIntentionTick(input: IntentionTickInput, empty: IntentionTickResult): IntentionTickResult {
+  const enabled = empty.enabled
+  if (!enabled) {
+    const expired = reconcileIntentions(input.db, {
+      now: input.now,
+      personaId: input.personaId,
+      candidates: [],
+      decisions: [],
+    })
+    return { ...empty, expired: expired.expired }
+  }
+
+  if (input.personaId === 'main') retireSupersededPlans(input.db, input.now)
+  let skippedCommitments = 0
+  const signals = collectAttentionSignals(input.db, input.personaId, input.now, () => {
+    skippedCommitments += 1
+  })
+  const plans = input.project && input.personaId === 'main' ? readOpenProjectPlans(input.db, input.project) : []
+  const attention = scanAttention({ now: input.now, ...signals, plans })
+  const candidates = buildIntentionCandidates({ now: input.now, personaId: input.personaId, attention: attention.items })
+  const now = Date.parse(input.now)
+  const paused = new Set(listIntentions(input.db, { personaId: input.personaId, statuses: ['deferred'] })
+    .filter(row => row.reasonCode === 'owner-deferred' && row.expiresAt > now && (row.reevaluateAt ?? 0) > now)
+    .map(row => row.semanticKey))
+  const projectCurrent = input.project?.isCurrent() !== false
+  const eligible = candidates.candidates.filter(candidate =>
+    (projectCurrent || candidate.scope.kind !== 'project') &&
+    !paused.has(semanticKeyOf(input.personaId, candidate.kind, candidate.title, candidate.scope)))
+  const choice = chooseIntentions({
+    now: input.now,
+    personaId: input.personaId,
+    candidates: eligible,
+    prior: eligible.length > 0 ? priorDecisions(input.db, input.personaId, Date.parse(input.now)) : [],
+  })
+  const result = reconcileIntentions(input.db, {
+    now: input.now,
+    personaId: input.personaId,
+    candidates: eligible,
+    decisions: choice.decisions,
+  })
+  return {
+    enabled,
+    attention: attention.items.length,
+    candidates: eligible.length,
+    created: result.created,
+    updated: result.updated,
+    expired: result.expired,
+    skipped: result.skipped + skippedCommitments + attention.skipped.length + candidates.skipped.length,
   }
 }

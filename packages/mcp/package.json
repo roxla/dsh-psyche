@@ -1,0 +1,12 @@
+{
+  "name": "dsh-psyche-mcp",
+  "version": "0.1.3",
+  "type": "module",
+  "description": "Scoped project memory and governed checkpoint drafts for Psyche.",
+  "license": "MIT",
+  "files": ["dist", "README.md"],
+  "bin": { "psyche-mcp": "./dist/cli.js" },
+  "scripts": { "build": "tsc -p tsconfig.json", "typecheck": "tsc -p tsconfig.json --noEmit", "test": "tsc -p tsconfig.json --noEmit" },
+  "engines": { "node": ">=24.9.0" },
+  "dependencies": { "@modelcontextprotocol/sdk": "1.31.0" }
+}

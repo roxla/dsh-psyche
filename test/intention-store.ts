@@ -70,11 +70,11 @@ function choose(intentionId: string, choice: ChoiceDecision['choice'] = 'interna
   return { intentionId, choice, reason: choice === 'abandon' ? 'missing-evidence' : choice === 'defer' ? 'lower-priority' : 'selected' }
 }
 
-await test('Schema v36 建出两张意愿表', async () => {
+await test('当前 Schema 保留两张意愿表', async () => {
   const f = await setup()
   try {
-    assert.equal(SCHEMA_VERSION, 48)
-    assert.equal(EXPECTED_TABLE_COUNT, 85)
+    assert.equal(SCHEMA_VERSION, 66)
+    assert.equal(f.db.tableCount(), EXPECTED_TABLE_COUNT)
     const names = f.db
       .all<{ name: string }>(`SELECT name FROM sqlite_master WHERE type='table' AND name IN ('intentions','intention_events')`)
       .map((row) => row.name)
@@ -222,6 +222,34 @@ await test('TTL 到期只改状态，不物理删除', async () => {
     const row = getIntention(f.db, c.intentionId)
     assert.equal(row?.status, 'expired')
     assert.equal(listIntentionEvents(f.db, c.intentionId).at(-1)?.action, 'expired')
+  } finally {
+    f.close()
+  }
+})
+
+await test('同一关注冷却后产生独立意愿，旧终态和审批归属保留', async () => {
+  const f = await setup()
+  try {
+    const first = candidate(9)
+    const submit = (ms: number, evidenceIds = first.evidenceIds) => {
+      const now = new Date(ms).toISOString()
+      const item = { ...first, evidenceIds, createdAt: now, expiresAt: new Date(ms + INTENTION_TTL_MS).toISOString() }
+      return reconcileIntentions(f.db, { now, personaId: 'main', candidates: [item], decisions: [choose(item.intentionId)] })
+    }
+    assert.equal(submit(NOW_MS).created, 1)
+    const expiredAt = NOW_MS + INTENTION_TTL_MS
+    assert.equal(submit(expiredAt).expired, 1)
+    assert.equal(submit(expiredAt + 1).created, 0)
+    assert.equal(submit(expiredAt + 2, ['src_changed']).created, 1)
+    assert.equal(submit(expiredAt + INTENTION_TTL_MS + 3).created, 0)
+    const renewedAt = expiredAt + INTENTION_REVIVAL_WINDOW_MS + 1
+    assert.equal(submit(renewedAt).created, 1)
+    assert.equal(submit(renewedAt + 1).created, 0)
+    const active = listIntentions(f.db, { personaId: 'main', statuses: ['internal'] })
+    assert.equal(active.length, 1)
+    assert.notEqual(active[0]?.intentionId, first.intentionId)
+    assert.equal(active[0]?.expiresAt, renewedAt + INTENTION_TTL_MS)
+    assert.equal(getIntention(f.db, first.intentionId)?.status, 'expired')
   } finally {
     f.close()
   }

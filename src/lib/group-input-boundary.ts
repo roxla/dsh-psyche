@@ -4,7 +4,7 @@ import {createGroupProofAuthority,groupCanonical,groupHash,type Core,type GroupP
 type Snapshot=ReturnType<Core['readGroupBatch']>
 type Options={sessionId?:string;provider:string;model:string;purpose?:string;messages:unknown[];system?:unknown;tools?:unknown[];[key:string]:unknown}
 type Chunk={type:string;reason?:{kind?:string};[key:string]:unknown}
-type Entry={snapshot:Snapshot;turn:number;step:number;active():boolean;record(token:object):Promise<void>}
+type Entry={snapshot:Snapshot;turn:number;step:number;active():boolean;record(token:object):Promise<void>;modelText?:string}
 const channels=new WeakSet<object>()
 function freeze(value:unknown):void {
   if(!value||typeof value!=='object'||Object.isFrozen(value))return
@@ -14,13 +14,21 @@ function freeze(value:unknown):void {
 export class GroupInputBoundary {
   readonly provider:string
   readonly model:string
+  /**
+   * 第 223 轮①：本边界能否按「投影 + 注入正文」放行。
+   *
+   * 群聊黑话只拼进本轮模型输入、不改 `snapshot.projection`，所以证明必须能认第二种
+   * 合法正文；旧实例（或别的 Host 提供的实现没有这个标记）只认投影原文，调用方据此
+   * 关掉注入——宁可这轮不带黑话，也不让模型正文与证明对不上。
+   */
+  readonly acceptsModelText:boolean=true
   readonly #authority=createGroupProofAuthority()
   readonly #expected=new Map<string,Entry>()
   readonly #latest=new Map<string,GroupProofData>()
   #disposed=false
   constructor(provider:string,model:string) {this.provider=provider;this.model=model;channels.add(this)}
-  bind(snapshot:Snapshot,turn:number,step:number,active:()=>boolean,record:(token:object)=>Promise<void>):()=>void {
-    const entry={snapshot,turn,step,active,record},id=snapshot.batch.session_id
+  bind(snapshot:Snapshot,turn:number,step:number,active:()=>boolean,record:(token:object)=>Promise<void>,modelText?:string):()=>void {
+    const entry:Entry={snapshot,turn,step,active,record,...(typeof modelText==='string'&&modelText.length>0&&modelText!==snapshot.projection?{modelText}:{})},id=snapshot.batch.session_id
     this.#expected.set(id,entry)
     return ()=>{if(this.#expected.get(id)===entry)this.#expected.delete(id)}
   }
@@ -63,14 +71,18 @@ export class GroupInputBoundary {
     const messages=structuredClone(options.messages)
     freeze(messages)
     const expected=messages.filter((m:any)=>m?.id===b.message_id)
-    const full=expected.length===1&&(expected[0] as any).role==='user'&&(expected[0] as any).source?.kind==='user'&&Array.isArray((expected[0] as any).content)&&
-      (expected[0] as any).content.length===1&&(expected[0] as any).content[0]?.type==='text'&&(expected[0] as any).content[0].text===entry.snapshot.projection
+    const content=(expected[0] as any)?.content
+    const text=Array.isArray(content)&&content.length===1&&content[0]?.type==='text'?content[0].text:null
+    const single=expected.length===1&&(expected[0] as any).role==='user'&&(expected[0] as any).source?.kind==='user'&&Array.isArray(content)&&content.length===1
+    // 只接受两种正文：投影原文，或本轮绑定时登记过的「投影 + 注入」正文。
+    const injected=entry.modelText!==undefined&&typeof text==='string'&&text===entry.modelText
+    const full=single&&typeof text==='string'&&(text===entry.snapshot.projection||injected)
     if(!entry.active()||options.provider!==this.provider||options.model!==this.model||!full)throw new Error('GROUP_INPUT_PROOF_MISMATCH')
     // No platform send, shell, delegation or memory-write tool can enter this group request.
     if(options.tools?.some((t:any)=>t?.name!=='psyche_recall'))throw new Error('GROUP_TOOL_SURFACE_UNAVAILABLE')
     const system=options.system===undefined?undefined:structuredClone(options.system);freeze(system)
     const requestHash=groupHash(groupCanonical(JSON.parse(JSON.stringify({version:1,messages,system:system??null}))))
-    const proof:GroupProofData={kind:'input',batchId:b.batch_id,epoch:b.epoch,sessionId:b.session_id,messageId:b.message_id,turn:entry.turn,step:entry.step,attemptId:`ga_${randomUUID()}`,provider:options.provider,model:options.model,requestHash,projectionHash:b.projection_hash,full:true}
+    const proof:GroupProofData={kind:'input',batchId:b.batch_id,epoch:b.epoch,sessionId:b.session_id,messageId:b.message_id,turn:entry.turn,step:entry.step,attemptId:`ga_${randomUUID()}`,provider:options.provider,model:options.model,requestHash,projectionHash:b.projection_hash,full:true,...(injected?{modelTextHash:groupHash(entry.modelText as string)}:{})}
     await entry.record(this.#authority.issue(proof))
     return {proof,messages,system}
   }

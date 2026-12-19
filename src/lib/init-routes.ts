@@ -5,12 +5,13 @@
 //   - 不碰 claim 文件、不写 identity.md / persona.json、不写数据库快照；
 //   - 不判断人格状态（状态由服务返回的快照决定）；
 //   - 不替调用方选默认预设——缺 presetId 就直接 400。
-// 边界：这些路由只挂在本机 Web 服务上，不做独立身份认证；访问控制依赖宿主 webServer 的
-//   监听地址与来源限制。面板按钮隐藏只是体验优化，真正的保护在 Core（状态门/锁归属/文件权威）。
+// 写入沿用本机管理会话鉴权。初始化状态、锁归属与文件权威由 Core 复核。
 // 调用方：src/index.ts 的 webServer inject；测试：test/init-routes.ts（用假 request/response）。
 import type { HttpRequest, HttpRoute, HttpResponse } from '@deepseek-ai/cordis'
 import type { InitSnapshot } from './persona-init.js'
 import type { PersonaInitService } from './persona-init-service.js'
+
+export type InitWriteAction = 'preset' | 'custom' | 'accept-drift' | 'adopt-existing' | 'finish'
 
 /** 预设展示行：只带选择需要的字段，不含人格正文。 */
 export interface InitPresetRow {
@@ -30,6 +31,8 @@ export interface InitRouteDeps {
   service: () => PersonaInitService | null
   /** 服务不可用时的原因（给 503 的 error 文案用）。 */
   unavailable: () => string | null
+  authorizeWrite: (request: HttpRequest, response: HttpResponse) => boolean
+  validateWrite?: (body: Record<string, unknown>, action: InitWriteAction) => void
   /** 成功写入后把新快照回填给 runtime，让下一次轮询看到服务端结果。 */
   onSnapshot: (snapshot: InitSnapshot) => void
   /** 预设列表（读失败返回空数组，由前端提示）。 */
@@ -61,7 +64,7 @@ function errorTextOf(error: unknown): string {
 }
 
 /**
- * 构建三条路由。返回数组顺序固定：GET /init、POST /init/preset、POST /init/accept-drift。
+ * 路由顺序为 /init、/init/preset、/init/custom、/init/accept-drift。
  * 纯装配：不读文件、不碰数据库，所有副作用都在 service 里。
  */
 export function buildInitRoutes(deps: InitRouteDeps): HttpRoute[] {
@@ -77,7 +80,7 @@ export function buildInitRoutes(deps: InitRouteDeps): HttpRoute[] {
       deps.send(response, 405, { ok: false, error: '只接受 POST' })
       return false
     }
-    return true
+    return deps.authorizeWrite(request, response)
   }
 
   return [
@@ -99,7 +102,7 @@ export function buildInitRoutes(deps: InitRouteDeps): HttpRoute[] {
           presets: deps.presets(),
           boundary: {
             kind: 'owner-local',
-            note: '仅本机管理面板可达；不做独立身份认证，依赖宿主 webServer 的监听与来源限制。',
+            note: '人格写操作需要有效的本机管理会话。',
           },
         })
       },
@@ -129,6 +132,8 @@ export function buildInitRoutes(deps: InitRouteDeps): HttpRoute[] {
           return
         }
         try {
+          deps.validateWrite?.(body, 'preset')
+          if (!deps.authorizeWrite(request, response)) return
           const result = await service.start(presetId)
           deps.onSnapshot(result.snapshot)
           deps.sendJson(response, {
@@ -176,6 +181,8 @@ export function buildInitRoutes(deps: InitRouteDeps): HttpRoute[] {
         }
         const name = typeof body.name === 'string' ? body.name : undefined
         try {
+          deps.validateWrite?.(body, 'custom')
+          if (!deps.authorizeWrite(request, response)) return
           const result = await service.startCustom({ identity, name })
           deps.onSnapshot(result.snapshot)
           deps.sendJson(response, {
@@ -210,12 +217,57 @@ export function buildInitRoutes(deps: InitRouteDeps): HttpRoute[] {
           return
         }
         try {
+          deps.validateWrite?.({}, 'accept-drift')
+          if (!deps.authorizeWrite(request, response)) return
           const { snapshot } = service.acceptDrift()
           deps.onSnapshot(snapshot)
           deps.sendJson(response, { ok: true, snapshot })
         } catch (error) {
           fail(response, error)
         }
+      },
+    },
+    {
+      kind: 'exact', path: '/api/psyche/init/adopt-existing',
+      handler: async (request, response) => {
+        if (!requirePost(request, response)) return
+        await deps.ready
+        const service = deps.service()
+        if (!service) { unavailable(response); return }
+        try {
+          const body = await deps.readJsonBody(request)
+          if (body.confirmExisting !== true) {
+            deps.send(response, 400, { ok: false, error: '请确认锁定现有人格原文' })
+            return
+          }
+          deps.validateWrite?.(body, 'adopt-existing')
+          if (!deps.authorizeWrite(request, response)) return
+          const { snapshot } = service.adoptExistingIdentity()
+          deps.onSnapshot(snapshot)
+          deps.sendJson(response, { ok: true, snapshot })
+        } catch (error) { fail(response, error) }
+      },
+    },
+    {
+      kind: 'exact', path: '/api/psyche/init/finish',
+      handler: async (request, response) => {
+        if (!requirePost(request, response)) return
+        await deps.ready
+        const service = deps.service()
+        if (!service) { unavailable(response); return }
+        try {
+          const body = await deps.readJsonBody(request)
+          deps.validateWrite?.(body, 'finish')
+          if (!deps.authorizeWrite(request, response)) return
+          const state = service.status().snapshot
+          if (!state.actions.includes('finish') || state.claim?.ownerAlive !== false) {
+            deps.send(response, 409, { ok: false, error: '当前初始化尚不能继续' })
+            return
+          }
+          const { snapshot } = service.finish()
+          deps.onSnapshot(snapshot)
+          deps.sendJson(response, { ok: true, snapshot })
+        } catch (error) { fail(response, error) }
       },
     },
   ]

@@ -10,11 +10,14 @@
  * - 主题：artifact 最新 active revision，≥3 个独立 independence_key 的 Source（14 天），
  *   逐条复核 Source 有效性与 Disclosure。
  * - 空闲：lastActivity=max(Source.captured_at, Event.at)，要求 ≥12h；没有 Source 证据就跳过。
- * - open-plan：本阶段没有可靠数据源，保持 PARTIAL（本文件不产出）。
+ * - 项目未完成计划在 project-plan-intention 中读回，仅限当前绑定项目。
  */
+import { verifiedWebImport } from './web-import-source.js'
+import { seaSourceVisible } from './sea-visibility.js'
 import type { Db } from 'dsh-psyche-core'
 import {
   MOOD_DIMENSIONS,
+  derivedArtifactVisible,
   type ActivitySignal,
   type AffectSignal,
   type MoodSignal,
@@ -74,8 +77,19 @@ interface ClosureRow {
   text: string
 }
 
+interface TopicSignal extends ThemeSignal {
+  revision: number
+  decisionId: number
+  stopped: boolean
+  update?: { sourceId: string; digest: string; url: string; title: string; at: string }
+}
+
 interface ThemeRow {
+  following: number | null
+  decision_id: number | null
+  followed_at: number | null
   artifact_id: string
+  revision: number
   statement: string
   payload: string
   independent: number
@@ -287,32 +301,64 @@ export function affectEpisodes(db: Db, personaId: string, nowIso: string): Affec
 /**
  * 主题：最新 active revision 且 ≥3 个独立 Source；逐条 Source 复核存在与 secret Disclosure。
  */
-export function recurringThemes(db: Db, personaId: string, nowIso: string): ThemeSignal[] {
+/** Only newly captured imports from a followed page qualify. A change is a reason to review, never a supporting fact. */
+function latestTopicUpdate(db: Db, sources: string[], since: number, now: number): TopicSignal['update'] {
+  const pages = new Set<string>()
+  for (const sourceId of sources) {
+    const page = verifiedWebImport(db, sourceId)
+    if (page?.kind === 'web' && page.meta.url === page.url) pages.add(page.url)
+  }
+  if (!pages.size) return
+  const latest = db.get<{ sourceId: string; at: string }>(
+    `SELECT s.source_id AS sourceId, s.captured_at AS at FROM external_sources x
+       JOIN sources s ON x.source_id=s.source_id
+      WHERE x.kind='web' AND x.provenance IN (SELECT value FROM json_each(?))
+        AND x.created_at BETWEEN ? AND ? AND s.captured_at > ? AND s.captured_at <= ?
+        AND s.platform='web' AND s.session_ref='psyche:web-import' AND s.kind='web'
+        AND s.source_id NOT IN (SELECT value FROM json_each(?)) AND ${seaSourceVisible('s')}
+      ORDER BY s.captured_at DESC, x.created_at DESC, s.source_id LIMIT 1`,
+    [JSON.stringify([...pages]), since, now, new Date(since).toISOString(), new Date(now).toISOString(), JSON.stringify(sources)])
+  if (!latest) return
+  const page = verifiedWebImport(db, latest.sourceId)
+  if (!page || !pages.has(page.url) || page.meta.url !== page.url) return
+  return { ...latest, digest: page.digest, url: page.url, title: page.title }
+}
+
+export function recurringThemes(db: Db, personaId: string, nowIso: string): TopicSignal[] {
   const nowMs = Date.parse(nowIso)
   if (!Number.isFinite(nowMs)) return []
   const since = new Date(nowMs - THEME_LOOKBACK_MS).toISOString()
+  const access = derivedArtifactVisible('ar.artifact_id', 'ar.revision', { surface: 'personal' })
   const rows = db.all<ThemeRow>(
-    `SELECT ar.artifact_id, ar.statement, ar.payload,
+    `SELECT ar.artifact_id, ar.revision, ar.statement, ar.payload, f.id AS decision_id, f.following, f.recorded_at AS followed_at,
             COUNT(DISTINCT ae.independence_key) AS independent,
-            GROUP_CONCAT(DISTINCT ae.source_id) AS sources,
+            json_group_array(DISTINCT ae.source_id ORDER BY ae.source_id) AS sources,
             MAX(s.captured_at) AS last_seen
        FROM artifact_revisions ar
        JOIN artifacts a ON a.artifact_id = ar.artifact_id
        JOIN artifact_evidence ae ON ae.artifact_id = ar.artifact_id AND ae.revision = ar.revision
        JOIN sources s ON s.source_id = ae.source_id
+       LEFT JOIN topic_follow_events f ON f.id=(
+         SELECT id FROM topic_follow_events WHERE artifact_id=ar.artifact_id AND revision=ar.revision ORDER BY id DESC LIMIT 1)
       WHERE a.persona_id = ?
         AND ar.revision = (SELECT MAX(r.revision) FROM artifact_revisions r WHERE r.artifact_id = ar.artifact_id)
         AND ar.state = 'active'
-        AND s.captured_at >= ?
+        AND s.captured_at BETWEEN CASE WHEN f.following=1
+          THEN strftime('%Y-%m-%dT%H:%M:%fZ', (f.recorded_at - ?) / 1000.0, 'unixepoch')
+          ELSE ? END AND ? AND ae.relation='supports' AND trim(ae.independence_key)<>''
+        AND (${access.sql})
       GROUP BY ar.artifact_id, ar.revision
      HAVING COUNT(DISTINCT ae.independence_key) >= ?
-      ORDER BY last_seen DESC
-      LIMIT 20`,
-    [personaId, since, MIN_THEME_INDEPENDENT],
+      ORDER BY coalesce(f.following,0) DESC, last_seen DESC, ar.artifact_id
+      LIMIT 20 + (SELECT count(*) FROM topic_follow_events t WHERE t.following=1 AND t.id=(
+        SELECT max(id) FROM topic_follow_events WHERE artifact_id=t.artifact_id AND revision=t.revision))`,
+    [personaId, THEME_LOOKBACK_MS, since, nowIso, ...access.params, MIN_THEME_INDEPENDENT],
   )
 
-  const themes: ThemeSignal[] = []
+  const themes: TopicSignal[] = []
+  let recent = 0
   for (const row of rows) {
+    if (row.following !== 1 && recent >= 20) break
     if (row.statement.trim().length === 0) continue
     let payload: Record<string, unknown> = {}
     try {
@@ -327,7 +373,7 @@ export function recurringThemes(db: Db, personaId: string, nowIso: string): Them
       const kind = typeof scope === 'object' && scope !== null ? (scope as Record<string, unknown>).kind : undefined
       if (kind !== 'personal') continue
     }
-    const evidenceIds = evidenceIdsOf(row.sources, 6)
+    const evidenceIds = (JSON.parse(row.sources ?? '[]') as string[]).slice(0, 6)
     if (evidenceIds.length < MIN_THEME_INDEPENDENT) continue
     let valid = true
     for (const sourceId of evidenceIds) {
@@ -349,12 +395,20 @@ export function recurringThemes(db: Db, personaId: string, nowIso: string): Them
       }
     }
     if (!valid) continue
+    const update = row.following === 1 && row.followed_at !== null
+      ? latestTopicUpdate(db, evidenceIds, row.followed_at, nowMs) : undefined
+    if (row.following !== 1) recent++
     themes.push({
       key: row.artifact_id,
+      revision: row.revision,
+      decisionId: row.decision_id ?? 0,
+      followed: row.following === 1,
+      stopped: row.following === 0,
+      update,
       statement: row.statement,
       count: row.independent,
       lastSeenAt: row.last_seen,
-      evidenceIds,
+      evidenceIds: [`theme:${row.revision}:${row.artifact_id}`, ...evidenceIds, ...(update ? [update.sourceId] : [])],
     })
   }
   return themes
@@ -408,7 +462,7 @@ export function collectAttentionSignals(
 ): AttentionSignals {
   return {
     commitments: openCommitments(db, personaId, nowIso, onSkipCommitment),
-    themes: recurringThemes(db, personaId, nowIso),
+    themes: recurringThemes(db, personaId, nowIso).filter(theme => !theme.stopped),
     activity: idleWindow(db, personaId, nowIso),
     mood: moodEpisodes(db, personaId, nowIso),
     affect: affectEpisodes(db, personaId, nowIso),

@@ -3,6 +3,7 @@
 // 与 qq-logs-view.mjs 同一套假 React 装置，只驱动 dist/client/index.js。
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
+import { openRunningQqPanel } from './helpers/running-panel.mjs'
 
 let passed = 0
 const failures = []
@@ -46,7 +47,7 @@ const byId = (tree, id) => find(tree, n => n.props?.id === id)
 const WORKSPACE = {
   ok: true, state: 'registered', label: '已登记',
   cwd: 'D:\\ws\\psyche', cwdSource: 'config',
-  expectedTitle: '灵伴工作区', actualTitle: '灵伴工作区', memberCount: 2,
+  expectedTitle: '心灵工作区', actualTitle: '心灵工作区', memberCount: 2,
   targetSessionId: 'sess-abc', attempt: { ok: true, step: 'append', at: '2026-11-29T04:00:00.000Z' },
   memberVerify: 'contains', readAt: null, checkedAt: '2026-11-29T04:00:02.000Z', reason: null,
 }
@@ -80,6 +81,7 @@ const answerDiagnostics = url => {
   return { ok: true, available: true, items, matched: items.length, nextBefore: null }
 }
 
+let channelState = {}
 const baseAnswer = url => {
   if (url.includes('/qq/admin/session')) return { ok: true, token: 'x'.repeat(64) }
   if (url.includes('/qq/admin/reply-schedules')) return SCHEDULES
@@ -88,10 +90,10 @@ const baseAnswer = url => {
   if (url.includes('/qq/admin/access')) return { ok: true, available: true, revision: 1, owner: '10001', extra: [], groups: [], source: 'host', hasOverride: false }
   if (url.includes('/qq/admin/blocked')) return { ok: true, available: true, counts: { private: 0, groups: 0 }, items: [] }
   if (url.includes('/diagnostics')) return answerDiagnostics(url)
-  if (url.includes('/qq/workspace')) return WORKSPACE
+  if (url.includes('/qq/workspace') || url.includes('/qq/admin/workspace')) return WORKSPACE
   if (url.includes('/api/psyche/qq')) {
     return {
-      ok: true, enabled: true, connection: 'connected',
+      ok: true, enabled: true, connection: 'connected', ...channelState,
       account: { uinMasked: '1****', nickname: 'x', online: true },
       allowFrom: { ownerConfigured: true, ownerMasked: '1****', extraCount: 1, extraMasked: ['17**22'], groupsCount: 0, groupsMasked: [] },
       counts: { received: 12, delivered: 7, sendErrors: 3, rejected: 2, rejectReplies: 0, rateLimitedDrops: 0, rejectSendErrors: 0, outOfScopeDrops: 0, contactSuppressed: 0 },
@@ -120,7 +122,8 @@ function createPage() {
   }
   vm.runInNewContext(readFileSync('dist/client/index.js', 'utf8'), context)
   plugin.apply({ slots: { inject(_name, cb) { return cb() }, register(meta, component) { if (meta.name === 'main') Page = component; return () => {} } } })
-  const child = Page({}).props.children[0]
+  const unwrapHost = el => { let node = el; while (node && node.type?.prototype?.render) node = Array.isArray(node.props.children) ? node.props.children[0] : node.props.children; return node }
+  const child = unwrapHost(Page({}).props.children[0])
   const page = mount(child.type)
   const open = id => { find(page.render(), n => n.props?.id === 'lb-tab-' + id).props.onClick(); page.render() }
   const settle = async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); page.render() }
@@ -130,7 +133,7 @@ function createPage() {
 
 const harness = async () => {
   const p = createPage()
-  p.open('qq')
+  await openRunningQqPanel(p)
   const node = find(p.page.render(), n => n.type?.name === 'QqAdminTab')
   if (!node) throw new Error('QqAdminTab not mounted')
   const qq = mount(node.type, node.props)
@@ -148,7 +151,17 @@ const harness = async () => {
   return { qq, settleAll, p }
 }
 
+channelState = { enabled: false, blockedReason: 'participant-unavailable', connection: 'unknown',
+  channel: { source: 'plugin', status: 'missing', version: null, available: false } }
+const unavailable = await harness()
+const unavailableTree = unavailable.qq.render()
+ok('独立 QQ 组件未注册时给出启用提示', deepText(unavailableTree).includes('未检测到独立 QQ 插件'))
+ok('未注册时禁用桥接连接', find(unavailableTree, n => n.type === 'button' && n.props?.key === 'connect')?.props.disabled === true)
+channelState = { channel: { source: 'plugin', status: 'active', version: '0.0.15', available: true },
+  protocol: {profile:'snowluma-compat', accountVerification:'legacy', receiptMode:'legacy-isolated', pendingSends:2} }
 const { qq, settleAll, p } = await harness()
+ok('回执关联规则及等待数', deepText(qq.render()).includes('每次独立连接，兼容无标识回执 · 等待 2 笔'))
+ok('实际可用的独立组件显示版本与授权', deepText(qq.render()).includes('独立 QQ 插件 · 0.0.15 · 已授权'))
 const tree = () => qq.render()
 const TAB = { ops: '运行管理', contacts: '联系人策略', model: '模型与推理', events: '诊断事件', logs: '运行日志' }
 const navTab = id => find(tree(), n => n.type === 'button' && n.props?.['aria-label'] === TAB[id])
@@ -243,7 +256,7 @@ const diagRows = () => findAll(tree(), n => typeof n.props?.id === 'string' && n
 //    提醒侧从待投递提醒读出「已延后」与下一次时间。对象面板本身是 3b 已冻结的覆盖，这里只验贯通落点。
 {
   openTab('ops')
-  if (byId(tree(), 'lb-ws-four') === null) {
+  if (find(tree(), n => n.type === 'button' && n.props?.['aria-label'] === '高级诊断')?.props?.['aria-expanded'] === 'false') {
     const toggle = find(tree(), n => n.type === 'button' && n.props?.['aria-label'] === '高级诊断')
     if (toggle) toggle.props.onClick()
     tree()

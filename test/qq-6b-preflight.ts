@@ -25,6 +25,7 @@ function sliceBetween(source: string, start: string, end: string): string {
 
 const index = read('src/index.ts')
 const qqPage = read('src/client/tabs/qq.ts')
+const routes = read('packages/qq/src/business/qq-admin-routes.ts')
 
 let passed = 0
 let failed = 0
@@ -81,17 +82,18 @@ ok('源码里不再有旧控制中心的一次性令牌头', () => {
 // ── 二、能力没有净损失：对照表里的原生落点必须都在 ──────────────────
 
 ok('对照表的 10 个原生管理路由全部还在', () => {
+  assert.ok(index.includes('...createQqAdminRoutes<HttpRequest, HttpResponse>'), '宿主没注册独立包路由')
   for (const path of NATIVE_ROUTES) {
-    assert.ok(index.includes(`path: '${path}'`), `原生侧没有 ${path}（对照表里的落点）`)
+    assert.ok(routes.includes(`route('${path.replace('/api/psyche/qq/admin/', '')}',`), `原生侧没有 ${path}（对照表里的落点）`)
   }
 })
 
 ok('原生管理路由仍只做「闸门 + 形状转换」，保存/校验都在共享服务里', () => {
   for (const path of NATIVE_ROUTES) {
-    const start = index.indexOf(`path: '${path}'`)
-    const end = index.indexOf('\n      },', start)
-    const body = index.slice(start, end > 0 ? end : start + 4000)
-    assert.ok(body.includes('ensureQqAdmin()'), `${path} 没走共享 admin 服务`)
+    const start = routes.indexOf(`route('${path.replace('/api/psyche/qq/admin/', '')}',`)
+    const end = routes.indexOf('\n    route(', start + 1)
+    const body = routes.slice(start, end > 0 ? end : undefined)
+    assert.ok(body.includes('withService(') && index.includes('return ensureQqAdmin()'), `${path} 没走共享 admin 服务`)
     assert.ok(!body.includes('.prepare('), `${path} 自己写了 SQL`)
   }
 })
@@ -124,9 +126,9 @@ ok('管理令牌仍只在内存里，不落盘', () => {
 // ── 三、共享能力与替代物都还在 ─────────────────────────────────────
 
 ok('CAS 仍只有一处，原生写入口仍经 overlay', () => {
-  const overlay = read('src/lib/qq-settings-overlay.ts')
+  const overlay = read('packages/qq/src/business/qq-settings-overlay.ts')
   assert.equal(overlay.match(/expectedRevision !== raw\.revision/g)?.length, 1, 'CAS 判断被复制成两份')
-  const service = read('src/lib/qq-admin-service.ts')
+  const service = read('packages/qq/src/business/qq-admin-service.ts')
   assert.ok(service.includes('await settings.overlay.saveAccess('), 'admin 服务没经 overlay 写访问控制')
 })
 
@@ -137,16 +139,11 @@ ok('「最近动作」的替代物仍在（持久化审计 + 运行日志）', (
 })
 
 ok('每个原生管理路由都过 guardAdmin（授权仍是一道闸门）', () => {
-  const adminStart = index.indexOf("path: '/api/psyche/qq/admin/access'")
-  assert.ok(adminStart > 0, '找不到第一个原生管理路由')
-  const rest = index.slice(adminStart)
-  const missing = NATIVE_ROUTES.filter((path) => {
-    const start = rest.indexOf(`path: '${path}'`)
-    if (start < 0) return true
-    const end = rest.indexOf('\n      },', start)
-    return !rest.slice(start, end > 0 ? end : start + 4000).includes('guardAdmin(')
-  })
-  assert.deepEqual(missing, [], `这些路由没过 guardAdmin：${missing.join(', ')}`)
+  const admin = sliceBetween(index, '...createQqAdminRoutes<HttpRequest, HttpResponse>', 'readBody: readJsonBody')
+  assert.match(admin, /if \(!guardAdmin\(request, response, \{ method \}\)\) return null/u)
+  assert.ok(admin.includes('authenticatedOwner(request)'))
+  assert.match(routes, /options\.owner\(request, response, method\)\s+if \(!owner\) return/u)
+  assert.ok(NATIVE_ROUTES.every(path => routes.includes(`route('${path.replace('/api/psyche/qq/admin/', '')}',`)))
 })
 
 console.log(`\n[qq-6b-preflight] ${passed} 通过 / ${failed} 失败`)

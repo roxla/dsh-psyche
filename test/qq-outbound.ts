@@ -153,7 +153,7 @@ console.log('[P4-B-2] QQ outbound quote and multiline')
   eq('C6 降级后仍只发纯文本', socket.sent.at(-1).params.message, [{ type: 'text', data: { text: '再来一条' } }])
 
   const other = message('10002')
-  h.agents.set('qq-private-10002', h.agent)
+  h.agents.set('qq-private-99999-10002', h.agent)
   socket.message(other)
   await flush()
   const r3 = await sendAndAck(h.bridge, socket, { kind: 'private', userId: '10001' }, '跨人引用', other.message_id)
@@ -190,7 +190,7 @@ console.log('[P4-B-2] QQ outbound quote and multiline')
   const before = socket.sent.length
   // P0-A：出站只认「这一轮的准入快照」，所以要按宿主真实顺序把一轮跑全：
   // turn/start 开窗 → 带平台消息 id 的 user/message 绑定 → assistant/message 带 turn。
-  const emitHost = (event: unknown) => { for (const listener of h.listeners) listener({ id: 'qq-private-10001' }, event) }
+  const emitHost = (event: unknown) => { for (const listener of h.listeners) listener({ id: 'qq-private-99999-10001' }, event) }
   emitHost({ type: 'turn/start', data: { turn: 1 } })
   emitHost({
     type: 'user/message',

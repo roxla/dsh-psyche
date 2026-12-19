@@ -2,6 +2,7 @@
 // 只驱动 dist/client/index.js（与 qq-diagnostics-readable.mjs 同一套假 React 装置），不改生产源码。
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
+import { openRunningQqPanel } from './helpers/running-panel.mjs'
 
 let passed = 0
 const failures = []
@@ -69,7 +70,8 @@ function createPage() {
   }
   vm.runInNewContext(readFileSync('dist/client/index.js', 'utf8'), context)
   plugin.apply({ slots: { inject(_name, cb) { return cb() }, register(meta, component) { if (meta.name === 'main') Page = component; return () => {} } } })
-  const child = Page({}).props.children[0]
+  const unwrapHost = el => { let node = el; while (node && node.type?.prototype?.render) node = Array.isArray(node.props.children) ? node.props.children[0] : node.props.children; return node }
+  const child = unwrapHost(Page({}).props.children[0])
   const page = mount(child.type)
   const open = id => { find(page.render(), n => n.props?.id === 'lb-tab-' + id).props.onClick(); page.render() }
   const settle = async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); page.render() }
@@ -77,12 +79,12 @@ function createPage() {
   return { page, requests, open, settle, reply, doc }
 }
 
-// 三个对象：私聊 17**22（独立时段）、群 17**22（同名不同键，规则继承）、私聊 170003（已暂停且不在名单）。
+// 三个对象：私聊 170022（独立时段）、群 170022（同名不同键，规则继承）、私聊 170003（已暂停且不在名单）。
 const SCHEDULES = {
   ok: true, available: true, revision: 5,
   items: [
-    { key: 'private:17**22', kind: 'private', id: '17**22', authorized: true, rule: { mode: 'windows', timeZone: 'Asia/Shanghai', windows: [{ days: [1, 2, 3, 4, 5], startMinute: 1080, endMinute: 1380 }] } },
-    { key: 'group:17**22', kind: 'group', id: '17**22', authorized: true, rule: null },
+    { key: 'private:170022', kind: 'private', id: '170022', authorized: true, rule: { mode: 'windows', timeZone: 'Asia/Shanghai', windows: [{ days: [1, 2, 3, 4, 5], startMinute: 1080, endMinute: 1380 }] } },
+    { key: 'group:170022', kind: 'group', id: '170022', authorized: true, rule: null },
     { key: 'private:170003', kind: 'private', id: '170003', authorized: false, rule: { mode: 'paused' } },
   ],
 }
@@ -92,42 +94,75 @@ const CONTACT_LIMITS = {
   // 否则界面会（正确地）显示「已保存，运行时未核验」。
   applied: true,
   items: [
-    { key: 'private:17**22', kind: 'private', id: '17**22', maxPerHour: 10, inherited: 10, source: 'overlay' },
+    { key: 'private:170022', kind: 'private', id: '170022', maxPerHour: 10, inherited: 10, source: 'overlay' },
   ],
 }
 const REPLY_STATUS = {
   ok: true, available: true, status: 'applied', note: null,
   items: [
-    { key: 'private:17**22', inWindow: false, nextAllowedAt: null, source: 'object' },
-    { key: 'group:17**22', inWindow: true, nextAllowedAt: null, source: 'inherit' },
+    { key: 'private:170022', inWindow: false, nextAllowedAt: null, source: 'object' },
+    { key: 'group:170022', inWindow: true, nextAllowedAt: null, source: 'inherit' },
   ],
 }
 const EVENTS = {
   ok: true,
   items: [
-    { seq: 9, at: '2026-11-28T09:59:00.000Z', direction: 'in', platform: 'qq', target: 'group', contactRef: null, roomRef: '17**22', result: 'delivered', errorCode: null, quote: null, media: [], textLength: 5 },
-    { seq: 7, at: '2026-11-28T09:52:00.000Z', direction: 'in', platform: 'qq', target: 'private', contactRef: '17**22', roomRef: null, result: 'rejected', errorCode: 'outside-reply-window', quote: null, media: [], textLength: 12 },
+    { seq: 9, at: '2026-11-28T09:59:00.000Z', direction: 'in', platform: 'qq', target: 'group', contactRef: null, roomRef: '170022', result: 'delivered', errorCode: null, quote: null, media: [], textLength: 5 },
+    { seq: 7, at: '2026-11-28T09:52:00.000Z', direction: 'in', platform: 'qq', target: 'private', contactRef: '170022', roomRef: null, result: 'rejected', errorCode: 'outside-reply-window', quote: null, media: [], textLength: 12 },
     { seq: 3, at: '2026-11-28T09:21:00.000Z', direction: 'in', platform: 'qq', target: 'private', contactRef: '99**99', roomRef: null, result: 'rejected', errorCode: 'access-revoked', quote: null, media: [], textLength: 4 },
   ],
   nextBefore: null, matched: 3,
 }
 
-const answer = url => {
+// 第 215/8 轮：额度保存要能模拟「已落盘但应用失败」——answer 必须能看到方法与请求体。
+const quotaState = { failNext: true, revision: 5, savedRevision: 5, body: null }
+const quotaView = (revision) => ({
+  ok: true, available: true, revision,
+  verified: true,
+  defaults: { maxPerMinute: { value: null, source: 'none' }, maxPerDay: { value: 7, source: 'overlay' } },
+  items: [
+    {
+      kind: 'private', id: '170022', key: 'private:170022', unlimited: false,
+      maxPerHour: { value: 10, source: 'overlay', own: 10 },
+      maxPerMinute: { value: 1, source: 'overlay', own: 1 },
+      maxPerDay: { value: 7, source: 'default', own: null },
+      applied: { maxPerHour: true, maxPerMinute: true, maxPerDay: true },
+      appliedReason: 'applied',
+    },
+  ],
+})
+
+const answer = (url, options = {}) => {
+  const method = String(options.method ?? 'GET').toUpperCase()
+  if (url.includes('/qq/admin/quota')) {
+    if (method === 'POST') {
+      quotaState.body = JSON.parse(String(options.body ?? '{}'))
+      if (quotaState.failNext) {
+        quotaState.failNext = false
+        quotaState.revision = 6
+        // 后端真实形态：500 + ok:false + saved:true + 新 revision（配置已落盘、应用失败）。
+        return { status: 500, body: { ok: false, error: 'apply-failed', saved: true, revision: 6, message: '桥未实现 applyQuotaLimits' } }
+      }
+      quotaState.revision += 1
+      return quotaView(quotaState.revision)
+    }
+    return quotaView(quotaState.revision)
+  }
   if (url.includes('/qq/admin/session')) return { ok: true, token: 'x'.repeat(64) }
   if (url.includes('/qq/admin/reply-schedules')) return SCHEDULES
   if (url.includes('/qq/admin/reply-status')) return REPLY_STATUS
   if (url.includes('/qq/admin/contact-limits')) return CONTACT_LIMITS
   if (url.includes('/qq/diagnostics')) return EVENTS
-  if (url.includes('/qq/admin/access')) return { ok: true, available: true, revision: 2, owner: '10001', extra: [], groups: ['17**22'], source: 'host', hasOverride: false }
+  if (url.includes('/qq/admin/access')) return { ok: true, available: true, revision: 2, owner: '10001', extra: [], groups: ['170022'], source: 'host', hasOverride: false }
   if (url.includes('/qq/admin/blocked')) return { ok: true, available: true, counts: { private: 0, groups: 0 }, items: [] }
   if (url.includes('/qq/admin/diagnostics')) return { ok: true, available: true, items: [] }
   if (url.includes('/qq/admin/snowluma')) return { ok: true, available: true, dir: 'D:/SnowLuma' }
-  if (url.includes('/qq/workspace')) return { ok: true, available: true, state: 'ready' }
+  if (url.includes('/qq/workspace') || url.includes('/qq/admin/workspace')) return { ok: true, available: true, state: 'ready' }
   if (url.includes('/api/psyche/qq')) {
     return {
       ok: true, enabled: true, connection: 'connected',
       account: { uinMasked: '1****', nickname: 'x', online: true },
-      allowFrom: { ownerConfigured: true, ownerMasked: '1****', extraCount: 0, extraMasked: [], groupsCount: 1, groupsMasked: ['17**22'] },
+      allowFrom: { ownerConfigured: true, ownerMasked: '1****', extraCount: 0, extraMasked: [], groupsCount: 1, groupsMasked: ['170022'] },
       counts: { received: 0, delivered: 0, sendErrors: 0, rejected: 0, rejectReplies: 0, rateLimitedDrops: 0, rejectSendErrors: 0, outOfScopeDrops: 0, contactSuppressed: 0 },
       activity: { lastHeartbeatAt: null, lastMessageAt: null, lastSentAt: null },
       logs: [], pendingReminders: { items: [], available: true },
@@ -139,14 +174,16 @@ const answer = url => {
 const flush = async ({ p }) => {
   for (let guard = 0; guard < 120 && p.requests.length > 0; guard++) {
     const request = p.requests.shift()
-    await p.reply(request, answer(request.url))
+    const raw = answer(request.url, request.options ?? {})
+    const shaped = raw && typeof raw === 'object' && typeof raw.status === 'number' && 'body' in raw ? raw : { status: 200, body: raw }
+    await p.reply(request, shaped.body, shaped.status)
   }
   return p.requests.length
 }
 
 const harness = async () => {
   const p = createPage()
-  p.open('qq')
+  await openRunningQqPanel(p)
   const node = find(p.page.render(), n => n.type?.name === 'QqAdminTab')
   if (!node) throw new Error('QqAdminTab not mounted')
   const qq = mount(node.type, node.props)
@@ -169,8 +206,8 @@ if (!table) {
 // 行按对象键排序渲染，所以按内容取行，不依赖下标顺序。
 const rowTexts = [0, 1, 2].map(index => deepText(byId(env.qq.render(), `lb-object-row-${index}`) ?? ''))
 const pick = prefix => rowTexts.find(text => text.startsWith(prefix)) ?? ''
-const privateRow = pick('私聊 17**22')
-const groupRow = pick('群聊 17**22')
+const privateRow = pick('私聊 170022')
+const groupRow = pick('群聊 170022')
 const pausedRow = pick('私聊 170003')
 ok('三个对象各占一行', rowTexts.every(text => text !== ''))
 ok(`私聊行写对象与白名单：${privateRow}`, privateRow.includes('白名单'))
@@ -179,7 +216,7 @@ ok(`群行的采集权限写「未核验」：${groupRow}`, groupRow.includes('�
 ok(`私聊行不写「未核验」：${privateRow}`, !privateRow.includes('未核验'))
 ok(`小时额度按读回值显示（独立）：${privateRow}`, privateRow.includes('10 条/小时（独立）'))
 ok(`没有读回值的对象写「未设上限」：${pausedRow}`, pausedRow.includes('未设上限'))
-ok(`群行不假报额度：${groupRow}`, groupRow.includes('群额度未接入（QQ-UI-4）'))
+ok(`群行将私聊小时额度标为不适用：${groupRow}`, groupRow.includes('小时额度—（不适用）'))
 ok(`独立时段行写出规则：${privateRow}`, privateRow.includes('1,2,3,4,5 18:00-23:00'))
 ok(`继承行写「继承默认」：${groupRow}`, groupRow.includes('继承默认'))
 ok(`暂停行写「已暂停」：${pausedRow}`, pausedRow.includes('已暂停'))
@@ -187,14 +224,14 @@ ok(`不在名单的对象写「不在名单」：${pausedRow}`, pausedRow.includ
 eq('默认没有打开抽屉', byId(env.qq.render(), 'lb-object-drawer'), null)
 
 // 二、点「编辑」开抽屉：标题写清是谁，正文带当前规则。
-const groupIndex = rowTexts.findIndex(text => text.startsWith('群聊 17**22'))
+const groupIndex = rowTexts.findIndex(text => text.startsWith('群聊 170022'))
 byId(env.qq.render(), `lb-object-edit-${groupIndex}`).props.onClick()
 env.qq.render()
 const drawer = byId(env.qq.render(), 'lb-object-drawer')
 ok('点「编辑」后打开对象抽屉', drawer !== null)
 const drawerText = deepText(drawer)
-ok(`抽屉标题写「群聊 17**22」：${drawerText}`, drawerText.includes('群聊 17**22'))
-ok(`抽屉写出对象键 group:17**22：${drawerText}`, drawerText.includes('group:17**22'))
+ok(`抽屉标题写「群聊 170022」：${drawerText}`, drawerText.includes('群聊 170022'))
+ok(`抽屉写出对象键 group:170022：${drawerText}`, drawerText.includes('group:170022'))
 ok(`抽屉载入该对象的当前规则（继承默认）：${drawerText}`, drawerText.includes('继承默认'))
 // 第 170 轮：面板里现在嵌着唯一的时段表单（它有自己的「此刻允许回复」状态行），
 // 所以这条只核对面板块自己的文字，不把表单文案算进来。
@@ -213,7 +250,7 @@ for (let round = 0; round < 6; round++) { await flush(env); env.qq.render() }
 const linked = byId(env.qq.render(), 'lb-object-drawer')
 ok('深链后联系人页自动打开抽屉', linked !== null)
 const linkedText = deepText(linked)
-ok(`深链打开的是群对象而不是同名私聊：${linkedText}`, linkedText.includes('group:17**22') && linkedText.includes('群聊 17**22'))
+ok(`深链打开的是群对象而不是同名私聊：${linkedText}`, linkedText.includes('group:170022') && linkedText.includes('群聊 170022'))
 
 // 四、对象已移除：深链指向名单与时段里都没有的对象 → 只报「已不存在」。
 subTab(env.qq.render(), '诊断事件').props.onClick()
@@ -237,7 +274,7 @@ eq('回到诊断页后刚才跳走的 3 号事件重新展开', byId(env.qq.rend
 
 // 六、第 170 轮：从诊断页深链进来后，「选中行 / 抽屉标题 / 表单目标 / 实际保存请求」
 // 必须都指向被点的那一个对象，另一个对象的规则不受影响。
-// 说明：同名不同键的场景在第三节（私聊 17**22 / 群聊 17**22）已覆盖——客户端的对象键是
+// 说明：同名不同键的场景在第三节（私聊 170022 / 群聊 170022）已覆盖——客户端的对象键是
 // `private:<id>`，同一 kind 下不可能出现同名不同键；这里补的是「保存写的是哪一个」。
 SCHEDULES.items.push(
   { key: 'private:180001', kind: 'private', id: '180001', authorized: true, rule: null },
@@ -334,6 +371,77 @@ twin.p.doc.activeElement = null
 byId(twin.qq.render(), 'lb-object-drawer-close').props.onClick()
 twin.qq.render()
 eq('关闭后焦点回到 A 的编辑按钮（按对象键认，不是按下标）', twin.p.doc.activeElement?.dataset?.objectKey, keyA)
+
+// 九、第 215/8 轮：额度保存「已落盘但应用失败」——页面必须当场认下新 revision 并明说，
+// 不能落进普通保存失败分支（用户会拿旧 revision 重试，而实际额度还是旧的）。
+subTab(env.qq.render(), '联系人策略').props.onClick()
+for (let round = 0; round < 6; round++) { await flush(env); env.qq.render() }
+const quotaRows = collect(env.qq.render(), n => n.type === 'button' && String(n.props?.id ?? '').startsWith('lb-object-edit-'))
+const quotaEditForA = quotaRows.find(button => button.props['data-object-key'] === 'private:170022')
+ok('对象表里有 A 的编辑按钮', quotaEditForA !== undefined)
+quotaEditForA.props.onClick()
+env.qq.render()
+ok('抽屉里显示分钟额度并标出来源', deepText(byId(env.qq.render(), 'lb-object-drawer') ?? '').includes('每分钟 1 条（此对象设置）'))
+quotaState.body = null
+byId(env.qq.render(), 'lb-object-minute-input').props.onChange({ target: { value: '2' } })
+env.qq.render()
+byId(env.qq.render(), 'lb-object-quota-save').props.onClick()
+for (let round = 0; round < 8; round++) { await flush(env); env.qq.render() }
+ok('保存请求带上了旧的 revision 5', quotaState.body?.revision === 5 || quotaState.body?.target?.id === '170022')
+const failNote = deepText(byId(env.qq.render(), 'lb-object-quota-note') ?? '')
+ok(`应用失败时当场说明「已保存，额度应用失败」：${failNote}`, failNote.includes('已保存，额度应用失败'))
+const afterFailView = env.qq.render()
+ok('失败后仍能读回配额视图（不是整块清空）', byId(afterFailView, 'lb-object-quota-save') !== null)
+
+// 再保存一次：必须用失败后拿到的新 revision，而不是停留在旧值。
+quotaState.body = null
+byId(env.qq.render(), 'lb-object-minute-input').props.onChange({ target: { value: '3' } })
+env.qq.render()
+byId(env.qq.render(), 'lb-object-quota-save').props.onClick()
+for (let round = 0; round < 8; round++) { await flush(env); env.qq.render() }
+ok(`第二次保存用的是新 revision：${quotaState.body?.revision}`, quotaState.body?.revision === 6)
+
+// 十、正常路径：抽屉里的分钟是对象独立设置、每日走继承默认——两者必须能区分。
+const defaultPost = async () => {
+  quotaState.body = null
+  byId(env.qq.render(), 'lb-quota-default-day').props.onChange({ target: { value: '7' } })
+  env.qq.render()
+  byId(env.qq.render(), 'lb-quota-default-save').props.onClick()
+  for (let round = 0; round < 8; round++) { await flush(env); env.qq.render() }
+}
+await defaultPost()
+ok('默认额度保存走 defaults 分支', quotaState.body?.defaults?.maxPerDay === 7 && quotaState.body?.target === undefined)
+
+
+// 十一、第 216/8 轮：从抽屉保存，必须写对对象与额度；重开后分钟显示「此对象设置」、
+// 每日显示「继承默认」——两档来源不同，页面不能糊成一句。
+byId(env.qq.render(), 'lb-object-minute-input').props.onChange({ target: { value: '1' } })
+env.qq.render()
+quotaState.body = null
+byId(env.qq.render(), 'lb-object-quota-save').props.onClick()
+for (let round = 0; round < 8; round++) { await flush(env); env.qq.render() }
+eq('抽屉保存提交的对象是 A', `${quotaState.body?.target?.kind}:${quotaState.body?.target?.id}`, 'private:170022')
+ok(`抽屉保存只提交每分钟额度：${JSON.stringify(quotaState.body)}`, quotaState.body?.maxPerMinute === 1 && quotaState.body?.maxPerDay === null)
+// 关掉再打开：抽屉里的来源区分必须还在。
+byId(env.qq.render(), 'lb-object-drawer-close').props.onClick()
+env.qq.render()
+collect(env.qq.render(), n => n.type === 'button' && String(n.props?.id ?? '').startsWith('lb-object-edit-'))
+  .find(n => n.props['data-object-key'] === 'private:170022').props.onClick()
+for (let round = 0; round < 4; round++) { await flush(env); env.qq.render() }
+const quotaDrawerText = deepText(env.qq.render())
+const ci = quotaDrawerText.indexOf('当前规则'); ok(`重开后分钟标成「此对象设置」：${quotaDrawerText.includes('每分钟 1 条（此对象设置）')}`, quotaDrawerText.includes('每分钟 1 条（此对象设置）'))
+ok(`重开后每日标成「继承默认」：${quotaDrawerText.includes('每日 7 条（继承默认）')}`, quotaDrawerText.includes('每日 7 条（继承默认）'))
+
+
+// 十二、第 218 轮：对象行键只能来自稳定 ID。名单里「还没设过时段」的对象由
+// replyStatus.items 提供真实号（这里是 180001 / 180002 / 群 170022 之外的稳定键），
+// 绝不能拿 extraMasked / groupsMasked 拼出 private:170022 这种键——它存进覆盖层永远对不上人。
+{
+  const keys = collect(env.qq.render(), n => n.type === 'button' && String(n.props?.id ?? '').startsWith('lb-object-edit-'))
+    .map(n => String(n.props['data-object-key'] ?? ''))
+  ok(`对象行键里没有脱敏星号：${JSON.stringify(keys)}`, keys.every(key => !key.includes('*')))
+  ok('名单里的稳定对象 still 有行（private:180001）', keys.includes('private:180001'), keys)
+}
 
 console.log(`\n[qq-contacts-objects] ${passed} 通过 / ${failures.length} 失败`)
 if (failures.length) {

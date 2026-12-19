@@ -3,6 +3,7 @@ import type { ChatTransport } from 'dsh-psyche-core'
 import { createHash } from 'node:crypto'
 import { QqBridge } from './qq-bridge.js'
 import { createQqTransport } from './qq-transport.js'
+import { transportCapabilities } from './qq-capabilities.js'
 
 export interface OwnerQqConnectionOptions {
   readonly wsUrl: string
@@ -20,6 +21,7 @@ export function createOwnerQqConnection(options: OwnerQqConnectionOptions): {
   let verified = false
   const bridge = new QqBridge({
     enabled: true, wsUrl: options.wsUrl, accessToken: options.token,
+    connectionProvider: 'snowluma', expectedAccountId: options.senderAccount, singleConnection: true,
     provider: '', model: '', receiveMessages: false, sendTimeoutMs: options.sendTimeoutMs,
     allowFrom: { owner: options.senderAccount, extra: [] },
   }, {
@@ -30,9 +32,10 @@ export function createOwnerQqConnection(options: OwnerQqConnectionOptions): {
     clearTimeout: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
   })
   const transport = createQqTransport({
-    sendText: (target, text) => bridge.sendOutgoingText(target, text, { strictAck: true }),
+    sendText: (target, text, _quote, isActive) => bridge.sendOutgoingText(target, text, { strictAck: true, isActive }),
     status: () => bridge.transportStatus(),
     waitConnected: (ms) => bridge.transportWaitConnected(ms),
+    capabilities: () => transportCapabilities(bridge.capabilities()),
   }, { purpose: 'proactive', id: `qq-onebot-owner:${createHash('sha256').update(options.senderAccount).digest('hex').slice(0, 16)}` })
   const close = async () => {
     if (closed) return

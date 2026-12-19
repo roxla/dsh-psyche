@@ -9,15 +9,20 @@
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import assert from 'node:assert/strict'
+import { fork } from 'node:child_process'
+import { once } from 'node:events'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 import { openDatabase } from '../dist/lib/adapter.js'
+import { appendSkillReview, readSkillReview, recordExternalSource, requestExternalSourceDeletion, requestErase, eraseSourceContent, eraseStatusOf, completeErase, eraseProofDigest } from '../packages/core/dist/index.js'
 import { Core } from '../dist/lib/store.js'
-import { SCHEMA_VERSION } from '../dist/lib/schema.js'
-import { createArchive, verifyArchive } from '../dist/lib/archive.js'
+import { MIGRATIONS, SCHEMA_VERSION } from '../dist/lib/schema.js'
+import { applyRestore, createArchive, prepareRestore, verifyArchive } from '../dist/lib/archive.js'
 import {
   applyPendingRestore,
+  cancelRestore,
   confirmRestore,
   inspectTargetMemory,
   prepareRestorePackage,
@@ -50,6 +55,27 @@ function grab(action: () => unknown): Error | null {
   }
 }
 
+async function interruptRestore(dir: string, point: 'old' | 'installed' | 'validated'): Promise<void> {
+  const child = fork(new URL('./helpers/restore-interrupt-child.mjs', import.meta.url), [dir, point])
+  const exit = once(child, 'exit')
+  const timer = setTimeout(() => child.kill('SIGKILL'), 15000)
+  try {
+    const [where] = await Promise.race([once(child, 'message'), exit])
+    assert.equal(where, point)
+    assert.ok(child.kill('SIGKILL'))
+    await exit
+    const journal = readRestoreJournal(dir)!
+    assert.equal(journal.phase, { old: 'pending', installed: 'old_moved', validated: 'validated' }[point])
+    assert.ok(existsSync(journal.oldPath))
+    assert.equal(existsSync(journal.targetPath), point !== 'old')
+    assert.equal(existsSync(journal.stagingPath), point === 'old')
+  } finally {
+    clearTimeout(timer)
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    await exit
+  }
+}
+
 const sandbox = mkdtempSync(join(tmpdir(), 'psyche-restore-'))
 
 /** 造一个真库（走生产同一条 openDatabase，migrate 自动建表）。 */
@@ -72,7 +98,7 @@ async function makePackage(name: string): Promise<string> {
     sessionRef: 'sess-restore-src',
     origin: 'user',
   })
-  writeFileSync(join(dir, 'identity.md'), '# 灵伴\n\n她是深海里的鲸。\n', 'utf8')
+  writeFileSync(join(dir, 'identity.md'), '# 心灵\n\n她是深海里的鲸。\n', 'utf8')
   const archive = createArchive({
     db,
     dataDir: dir,
@@ -237,6 +263,386 @@ async function main(): Promise<void> {
     check('旧数据目录仍保留', applied.keptDir !== null && existsSync(applied.keptDir), applied.keptDir)
   }
 
+  {
+    const { dir, db } = await makeDataDir('topic-withdrawal')
+    const core = new Core({ db, config: {}, dataDir: dir })
+    const source = await core.capture({ origin: 'user', channel: 'desktop', sessionRef: 'test', text: '本地主题' })
+    const fact = await core.remember({ kind: 'fact', statement: '本地主题', sourceIds: [source.sourceId] })
+    const follow = (value: number) => db.run(`INSERT INTO topic_follow_events
+      (artifact_id,revision,owner_id,following,recorded_at) VALUES (?,1,'os:fixture',?,?)`, [fact.artifactId, value, Date.now()])
+    follow(1)
+    const archive = createArchive({ db, dataDir: dir, version: 'test', schemaVersion: SCHEMA_VERSION,
+      algorithmVersion: 'grow-1', counts: { events: 1, sources: 1 } })
+    follow(0)
+    const view = prepareRestorePackage({ dataDir: dir, file: archive.file, schemaVersion: SCHEMA_VERSION, db })
+    check('恢复旧包时显示已停止的主题数', view.privacyImpact?.stoppedTopics === 1)
+    check('影响记录不含主题标识', !JSON.stringify(view.privacyImpact).includes(fact.artifactId!))
+    const options = { dataDir: dir, db, restoreId: view.restoreId, confirmation: view.packageId, version: 'test',
+      schemaVersion: SCHEMA_VERSION, algorithmVersion: 'grow-1' }
+    check('仅确认包名不能恢复已停止的主题', (grab(() => confirmRestore(options)) as any)?.code === 'E_VALIDATION')
+    follow(1)
+    check('再次关注后拒绝旧影响确认', !!grab(() => confirmRestore({ ...options, privacyConfirmation: view.privacyImpact!.fingerprint })))
+    cancelRestore({ dataDir: dir })
+    const fresh = prepareRestorePackage({ dataDir: dir, file: archive.file, schemaVersion: SCHEMA_VERSION, db })
+    check('最新决定优先于早期停止事件', !fresh.privacyImpact)
+    confirmRestore({ ...options, restoreId: fresh.restoreId })
+    follow(0)
+    db.close()
+    const error = grab(() => applyPendingRestore({ dataDir: dir }))
+    check('重启前新停止的主题阻止覆盖', (error as any)?.code === 'E_RESTORE_RECOVERY_REQUIRED', error?.message)
+  }
+
+  {
+    const { dir, db } = await makeDataDir('grant-lifetime')
+    const core = new Core({ db, config: {}, dataDir: dir })
+    await core.capture({ origin: 'user', channel: 'desktop', sessionRef: 'test', text: '授权续期' })
+    const issue = (statement: string) => core.grantDisclosure({ statement, grantedBy: 'os:fixture', ttlMs: 60_000 })
+    const prior = await issue('已撤销')
+    await core.revokeDisclosureGrant({ grantId: prior.grantId, revokedBy: 'os:fixture' })
+    const active = await issue('原库仍有效')
+    const late = await issue('在备份后撤销')
+    const archive = createArchive({ db, dataDir: dir, version: 'test', schemaVersion: SCHEMA_VERSION,
+      algorithmVersion: 'grow-1', counts: { events: 0, sources: 1 } })
+    await core.revokeDisclosureGrant({ grantId: late.grantId, revokedBy: 'os:fixture' })
+    const view = prepareRestorePackage({ dataDir: dir, file: archive.file, schemaVersion: SCHEMA_VERSION, db })
+    confirmRestore({ dataDir: dir, db, restoreId: view.restoreId, confirmation: view.packageId, version: 'test',
+      schemaVersion: SCHEMA_VERSION, algorithmVersion: 'grow-1' })
+    db.close()
+    const result = applyPendingRestore({ dataDir: dir })
+    check('新库应用后保留恢复前目录', result.applied && !!result.keptDir)
+    const restored = new DatabaseSync(join(dir, 'memory.sqlite3'), { readOnly: true })
+    const old = new DatabaseSync(join(result.keptDir!, 'memory.sqlite3'), { readOnly: true })
+    try {
+      const revokedBy = (database: DatabaseSync, grantId: string) => database.prepare(
+        'SELECT revoked_by FROM disclosure_grants WHERE grant_id=?').get(grantId)?.revoked_by
+      check('恢复后未使用的授权失效', revokedBy(restored, active.grantId) === 'system:restore')
+      check('备份之后已撤销的授权不能复活', revokedBy(restored, late.grantId) === 'system:restore')
+      check('保留备份中已撤销的原审计人', revokedBy(restored, prior.grantId) === 'os:fixture')
+      check('原目录授权状态未被改写', revokedBy(old, active.grantId) === null && revokedBy(old, late.grantId) === 'os:fixture')
+    } finally { old.close(); restored.close() }
+  }
+
+  {
+    const sourceDir = join(sandbox, 'legacy-v7')
+    mkdirSync(sourceDir)
+    const db = new DatabaseSync(join(sourceDir, 'memory.sqlite3'))
+    const at = '2025-01-01T00:00:00.000Z'
+    const seed = { run: (sql, params = []) => db.prepare(sql).run(...params) }
+    for (const migration of MIGRATIONS) {
+      if (migration.version > 7) break
+      db.exec(migration.sql)
+      migration.seed?.(seed, at)
+      db.prepare('INSERT INTO schema_migrations(version,name,applied_at) VALUES(?,?,?)').run(migration.version, migration.name, at)
+    }
+    db.exec('PRAGMA user_version=7')
+    db.prepare(`INSERT INTO disclosure_grants(grant_id,persona_id,content_hash,granted_by,
+      before_disclosure,after_disclosure,created_at) VALUES ('v7','main',?,'os:test','restricted','public',?)`).run('a'.repeat(64), at)
+    const archive = createArchive({ db, dataDir: sourceDir, version: 'test', schemaVersion: 7,
+      algorithmVersion: 'grow-1', counts: { events: 0, sources: 0 } })
+    db.close()
+    const target = await makeDataDir('adopt-v7')
+    const view = prepareRestorePackage({ dataDir: target.dir, file: archive.file, schemaVersion: SCHEMA_VERSION, db: target.db })
+    confirmRestore({ dataDir: target.dir, restoreId: view.restoreId, db: target.db, version: 'test',
+      schemaVersion: SCHEMA_VERSION, algorithmVersion: 'grow-1' })
+    target.db.close()
+    check('导入真实 v7 迁移包', applyPendingRestore({ dataDir: target.dir }).applied)
+    const upgraded = await openDatabase({ file: join(target.dir, 'memory.sqlite3') })
+    try {
+      const grant = upgraded.db.get("SELECT expires_at,revoked_at FROM disclosure_grants WHERE grant_id='v7'")
+      check('历史授权随恢复过期', grant?.expires_at === new Date(0).toISOString() && grant.revoked_at === null)
+      check('真实 v7 恢复后可升级至当前 Schema', upgraded.db.userVersion() === SCHEMA_VERSION)
+    } finally { upgraded.db.close() }
+  }
+
+  {
+    const candidate = await makeDataDir('restore-grant-write-failure')
+    const core = new Core({ db: candidate.db, config: {}, dataDir: candidate.dir })
+    await core.grantDisclosure({ statement: '恢复失败试验', grantedBy: 'os:fixture', ttlMs: 60_000 })
+    candidate.db.exec(`CREATE TRIGGER fail_restore_grant BEFORE UPDATE ON disclosure_grants
+      BEGIN SELECT RAISE(ABORT, 'restore grant fault'); END`)
+    const archive = createArchive({ db: candidate.db, dataDir: candidate.dir, version: 'test', schemaVersion: SCHEMA_VERSION,
+      algorithmVersion: 'grow-1', counts: { events: 0, sources: 0 } })
+    candidate.db.close()
+    const target = await makeDataDir('restore-grant-rollback')
+    const old = new Core({ db: target.db, config: {}, dataDir: target.dir })
+    await old.capture({ origin: 'user', channel: 'desktop', sessionRef: 'old', text: '原目录内容' })
+    const view = prepareRestorePackage({ dataDir: target.dir, file: archive.file, schemaVersion: SCHEMA_VERSION, db: target.db })
+    const confirm = () => confirmRestore({ dataDir: target.dir, db: target.db, restoreId: view.restoreId,
+      confirmation: view.packageId, version: 'test', schemaVersion: SCHEMA_VERSION, algorithmVersion: 'grow-1' })
+    check('授权退役失败在确认阶段拒绝', (grab(confirm) as any)?.code === 'E_VALIDATION')
+    check('原库保留且任务可取消', countSources(target.dir) === 1 && readRestoreJournal(target.dir)?.phase === 'prepared')
+    // Earlier journals predate the member digest and retire grants on installation.
+    const legacy = readRestoreJournal(target.dir)!
+    delete legacy.stagedFiles
+    writeRestoreJournal(target.dir, legacy)
+    confirm()
+    target.db.close()
+    const failure = grab(() => applyPendingRestore({ dataDir: target.dir }))
+    check('失效授权事务故障时拒绝新库', failure?.message.includes('restore grant fault') === true, failure?.message)
+    check('恢复旧库并保留失败状态', countSources(target.dir) === 1 && readRestoreJournal(target.dir)?.phase === 'recovery_required')
+  }
+
+  {
+    const { dir, db } = await makeDataDir('delivery-archive')
+    const core = new Core({ db, config: {}, dataDir: dir })
+    const grant = await core.grantDisclosure({ statement: '导入前授权', grantedBy: 'os:fixture', ttlMs: 60_000 })
+    const at = '2026-01-01T00:00:00Z'
+    db.run(`INSERT INTO contacts(contact_id,persona_id,platform,stable_user_id,created_at,updated_at)
+      VALUES('peer','main','qq','10001',?,?)`, [at, at])
+    for (const channel of ['qq', 'desktop']) {
+      db.run(`INSERT INTO reminders(reminder_id,persona_id,channel,contact_id,due_at,timezone,text,request_id,created_at,updated_at)
+        VALUES (?, 'main', ?, 'peer', ?, 'Asia/Shanghai', '提醒', ?, ?, ?)`, [channel, channel, at, channel, at, at])
+    }
+    for (const [index, status] of ['pending', 'dispatching', 'sent'].entries()) {
+      db.run(`INSERT INTO qq_reply_outbox(reply_id,persona_id,contact_id,platform,stable_user_id,session_id,session_seq,
+        transport_id,target_kind,payload_text,text_hash,status,created_at,expires_at,updated_at,reminder_id)
+        VALUES (?,'main','peer','qq','10001','session',?,'qq','private','回复','hash',?,?,?,?,?)`,
+        [status, index + 1, status, at, at, at, index === 0 ? 'qq' : null])
+      db.run(`INSERT INTO proactive_outbox(outbox_id,approval_id,draft_id,draft_revision,draft_hash,contact_id,platform,
+        stable_user_id,transport_id,target_kind,payload_text,text_hash,status,decided_by,approval_decided_at,created_at,expires_at,updated_at)
+        VALUES (?,?,'draft',1,'hash','peer','qq','10001','qq','private','主动消息','hash',?,'os:test',?,?,?,?)`,
+        [status, status, status, at, at, at, at])
+      db.run(`INSERT INTO qq_quota_reservations(reservation_id,account_id,scope,object_id,delivery_key,state,charged_at)
+        VALUES (?,'20001','private','10001',?,?,?)`, [status, status, index ? status : 'reserved', Date.parse(at)])
+    }
+    const archive = createArchive({ db, dataDir: dir, version: 'test', schemaVersion: SCHEMA_VERSION,
+      algorithmVersion: 'grow-1', counts: { events: 0, sources: 0 } })
+    db.close()
+    const direct = await makeDataDir('direct-deliveries')
+    direct.db.close()
+    const plan = prepareRestore({ dataDir: direct.dir, file: archive.file, schemaVersion: SCHEMA_VERSION })
+    assert.ok(plan.ok)
+    assert.throws(() => applyRestore({ dataDir: plan.stagedDir, stagedDir: plan.stagedDir }), /独立的恢复暂存库/)
+    applyRestore({ dataDir: direct.dir, stagedDir: plan.stagedDir })
+    const snapshot = new DatabaseSync(join(direct.dir, 'memory.sqlite3'), { readOnly: true })
+    try {
+      check('直接导入也须退役旧授权', snapshot.prepare('SELECT revoked_by FROM disclosure_grants WHERE grant_id=?')
+        .get(grant.grantId)?.revoked_by === 'system:restore')
+      for (const table of ['qq_reply_outbox', 'proactive_outbox']) {
+        check('直接导入未决投递须为 unknown ' + table,
+          snapshot.prepare(`SELECT count(*) n FROM ${table} WHERE status='unknown'`).get()?.n === 2)
+      }
+    } finally { snapshot.close() }
+
+    const target = await makeDataDir('restored-deliveries')
+    const view = prepareRestorePackage({ dataDir: target.dir, file: archive.file, schemaVersion: SCHEMA_VERSION, db: target.db })
+    confirmRestore({ dataDir: target.dir, db: target.db, restoreId: view.restoreId, version: 'test',
+      schemaVersion: SCHEMA_VERSION, algorithmVersion: 'grow-1' })
+    target.db.close()
+    check('安装包含待投递记录的备份', applyPendingRestore({ dataDir: target.dir }).applied)
+    const installed = new DatabaseSync(join(target.dir, 'memory.sqlite3'), { readOnly: true })
+    try {
+      for (const table of ['qq_reply_outbox', 'proactive_outbox']) {
+        check(`${table} 未决投递均为 unknown`, installed.prepare(
+          `SELECT count(*) n FROM ${table} WHERE status='unknown' AND last_error_code='backup_restore'`).get()?.n === 2)
+        check(`${table} 已发送状态保留`, installed.prepare(`SELECT count(*) n FROM ${table} WHERE status='sent'`).get()?.n === 1)
+      }
+      check('恢复后 QQ 提醒保留为未决', installed.prepare("SELECT delivery_state FROM reminders WHERE channel='qq'").get()?.delivery_state === 'unknown')
+      check('桌面提醒独立保留', installed.prepare("SELECT delivery_state FROM reminders WHERE channel='desktop'").get()?.delivery_state === 'unsupported')
+      check('未决额度不被退回', installed.prepare("SELECT count(*) n FROM qq_quota_reservations WHERE state='unknown'").get()?.n === 2)
+    } finally { installed.close() }
+  }
+
+  {
+    const { dir, db } = await makeDataDir('skill-source')
+    const review = { instanceId: 'previous', generation: 2, component: 'example.skill', version: '1.0.0',
+      declarationHash: 'a'.repeat(64), ownerId: 'host:owner:' + 'b'.repeat(64) }
+    let eventId = 0
+    for (const kind of ['testing', 'passed', 'approved'] as const) {
+      eventId = appendSkillReview(db, review, eventId, kind, () => true)
+    }
+    const archive = createArchive({ db, dataDir: dir, version: 'test', schemaVersion: SCHEMA_VERSION,
+      algorithmVersion: 'grow-1', counts: { events: 0, sources: 0 } })
+    db.close()
+    const target = await makeDataDir('skill-target')
+    const view = prepareRestorePackage({ dataDir: target.dir, file: archive.file, schemaVersion: SCHEMA_VERSION, db: target.db })
+    confirmRestore({ dataDir: target.dir, db: target.db, restoreId: view.restoreId, version: 'test',
+      schemaVersion: SCHEMA_VERSION, algorithmVersion: 'grow-1' })
+    target.db.close()
+    applyPendingRestore({ dataDir: target.dir })
+    const restored = await makeDataDir('skill-target')
+    try {
+      const next = { ...review, instanceId: 'replacement' }
+      const status = readSkillReview(restored.db, next)
+      check('技能审批仅为历史', status.state === 'candidate' && status.history.length === 3 &&
+        status.history.every(event => !event.current))
+      check('新实例需重新审批', grab(() => appendSkillReview(restored.db, next, 0, 'running', () => true))
+        ?.message === 'ECOSYSTEM_SKILL_REVIEW_REQUIRED')
+      for (const changed of [{ version: '2.0.0' }, { component: 'example.other' }]) {
+        const other = { ...review, ...changed }
+        check('跨版本或组件拒用原授权', readSkillReview(restored.db, other).state === 'expired' &&
+          grab(() => appendSkillReview(restored.db, other, eventId, 'running', () => true))
+            ?.message === 'ECOSYSTEM_SKILL_REVIEW_REQUIRED')
+      }
+    } finally { restored.db.close() }
+  }
+
+  for (const state of ['scheduled', 'waiting', 'running', 'completed']) {
+    const { dir, db } = await makeDataDir('schedule-archive-' + state)
+    db.run(`INSERT INTO web_activity_schedule(slot,schedule_id,consent,version,occurrence,due_at,wake_at,state)
+      VALUES (1,'old','fixture',3,1,100,200,?)`, [state])
+    for (const phase of ['reserved', 'dispatched']) {
+      db.run(`INSERT INTO activity_budget_runs(run_id,category,action,process_id,reserved_at,dispatched_at,state,reservation)
+        VALUES (?, 'web','read-public-page',?,100,?,?,'{}')`, [phase, process.pid, phase === 'reserved' ? null : 110, phase])
+    }
+    const archive = createArchive({ db, dataDir: dir, version: 'test', schemaVersion: SCHEMA_VERSION,
+      algorithmVersion: 'grow-1', counts: { events: 0, sources: 0 } })
+    db.close()
+    const target = await makeDataDir('schedule-import-' + state)
+    const view = prepareRestorePackage({ dataDir: target.dir, file: archive.file, schemaVersion: SCHEMA_VERSION, db: target.db })
+    confirmRestore({ dataDir: target.dir, db: target.db, restoreId: view.restoreId, version: 'test',
+      schemaVersion: SCHEMA_VERSION, algorithmVersion: 'grow-1' })
+    target.db.close()
+    applyPendingRestore({ dataDir: target.dir })
+    const restored = new DatabaseSync(join(target.dir, 'memory.sqlite3'), { readOnly: true })
+    try {
+      const row = restored.prepare('SELECT state,version,reason FROM web_activity_schedule').get()
+      const next = state === 'completed' ? 'completed' : state === 'running' ? 'unknown' : 'cancelled'
+      check(`恢复预约 ${state} 转入 ${next}`, row?.state === next && (state === 'completed' ? row.version === 3 :
+        row.version === 4 && row.reason === 'ECOSYSTEM_ACTIVITY_BACKUP_RESTORED'))
+      check('保留已派发额度，退回未派发预约', restored.prepare(`SELECT count(*) n FROM activity_budget_runs WHERE
+        (run_id='reserved' AND state='refunded') OR (run_id='dispatched' AND state='unknown' AND consumption=reservation)`).get()?.n === 2)
+    } finally { restored.close() }
+  }
+
+  {
+    const { dir, db } = await makeDataDir('participant-withdrawal')
+    const core = new Core({ db, config: {}, dataDir: dir })
+    const item = { provider: 'a'.repeat(64), component: 'fixture.notes', source: 'board', version: '1',
+      text: '仅在个人插件最新版本中可见的文本', createdBy: 'os:fixture' }
+    const authorize = () => {}
+    const saved = await core.importParticipantSource(item, authorize)
+    const duplicate = await core.importParticipantSource({ ...item, version: '2' }, authorize)
+    check('同来源换版重投相同正文沿用原始证据', !duplicate.imported && duplicate.sourceId === saved.sourceId)
+    const updated = await core.importParticipantSource({ ...item, version: '3', text: '有更新的版本' }, authorize)
+    check('同来源正文变化形成新版本', updated.imported && updated.sourceId !== saved.sourceId)
+    const archive = createArchive({ db, dataDir: dir, version: 'test', schemaVersion: SCHEMA_VERSION,
+      algorithmVersion: 'grow-1', counts: { events: 0, sources: 2 } })
+    const entries = core.participantSources().items
+    const withdraw = async (id: string) => {
+      const entry = entries.find(row => row.sourceId === id)!
+      await core.withdrawParticipantSource(id, entry.digest, item.createdBy, authorize)
+    }
+    await withdraw(saved.sourceId)
+    const view = prepareRestorePackage({ dataDir: dir, file: archive.file, schemaVersion: SCHEMA_VERSION, db })
+    check('插件来源撤回进入恢复预览', view.privacyImpact?.withdrawn === 1)
+    const stagedDir = readRestoreJournal(dir)!.stagingPath
+    check('直接换目录入口拒绝覆盖本机撤回', grab(() => applyRestore({ dataDir: dir, stagedDir }))?.message.includes('隐私记录') === true)
+    check('恢复记录不含插件来源正文', !JSON.stringify(readRestoreJournal(dir)).includes(item.text))
+    const options = { dataDir: dir, db, restoreId: view.restoreId, confirmation: view.packageId, version: 'test',
+      schemaVersion: SCHEMA_VERSION, algorithmVersion: 'grow-1' }
+    check('恢复插件来源需要明确核对撤回影响', (grab(() => confirmRestore(options)) as any)?.code === 'E_VALIDATION')
+    confirmRestore({ ...options, privacyConfirmation: view.privacyImpact!.fingerprint })
+    const candidate = new DatabaseSync(join(stagedDir, 'memory.sqlite3'), { readOnly: true })
+    try {
+      check('仅撤回来源也在候选库中下线', candidate.prepare('SELECT source_id FROM external_source_deletion_events').get()?.source_id === saved.sourceId)
+    } finally { candidate.close() }
+    await withdraw(updated.sourceId)
+    db.close()
+    check('确认后新增插件撤回阻止旧包覆盖', (grab(() => applyPendingRestore({ dataDir: dir })) as any)?.code === 'E_RESTORE_RECOVERY_REQUIRED')
+    const current = new DatabaseSync(join(dir, 'memory.sqlite3'), { readOnly: true })
+    try {
+      check('保留两个来源版本的撤回记录', current.prepare('SELECT COUNT(*) n FROM external_source_deletion_events').get()?.n === 2)
+    } finally { current.close() }
+  }
+
+  // 包内有原文，目标机后来遗忘、撤回并请求擦除。
+  for (const scenario of ['pending', 'completed', 'interrupted', 'changed', 'kill-old', 'kill-installed', 'kill-rollback', 'kill-validated', 'kill-validated-changed']) {
+    const { dir, db } = await makeDataDir('privacy-impact-' + scenario)
+    const core = new Core({ db, config: {}, dataDir: dir })
+    const grant = await core.grantDisclosure({ statement: '恢复时失效的测试授权', grantedBy: 'os:fixture', ttlMs: 60_000 })
+    const text = '应当避免在恢复日志中留下的资料'
+    const source = await core.capture({ origin: 'external', channel: 'web', sessionRef: 'test', text })
+    const owner = 'os:fixture'
+    recordExternalSource(db, { sourceId: source.sourceId, kind: 'web', provenance: 'test://restore',
+      content: text, scope: 'personal', disclosure: 'public', createdBy: owner })
+    const fact = await core.remember({ kind: 'fact', statement: text, sourceIds: [source.sourceId] })
+    const archive = createArchive({ db, dataDir: dir, version: 'test', schemaVersion: SCHEMA_VERSION,
+      algorithmVersion: 'grow-1', counts: { events: 1, sources: 1 } })
+    await core.forget({ artifactId: fact.artifactId! })
+    requestExternalSourceDeletion(db, { sourceId: source.sourceId, by: owner, reason: 'test' })
+    const deletion = { sourceId: source.sourceId, by: owner }
+    requestErase(db, deletion)
+    if (scenario !== 'pending') {
+      const proof = eraseSourceContent(db, deletion)
+      completeErase(db, { ...deletion, proofDigest: eraseProofDigest(proof) })
+    }
+    const view = prepareRestorePackage({ dataDir: dir, file: archive.file, schemaVersion: SCHEMA_VERSION, db })
+    const impact = view.privacyImpact
+    check('旧包预览显示三类记录的影响', impact?.forgotten === 1 && impact.withdrawn === 1 && impact.erasures === 1, impact)
+    check('确认记录不含原文', !JSON.stringify(readRestoreJournal(dir)).includes(text))
+    const options = { dataDir: dir, db, restoreId: view.restoreId, confirmation: view.packageId, version: 'test',
+      schemaVersion: SCHEMA_VERSION, algorithmVersion: 'grow-1' }
+    for (const privacyConfirmation of [undefined, 'previous']) {
+      const error = grab(() => confirmRestore({ ...options, privacyConfirmation }))
+      check('仅确认包 ID 或旧确认码不能覆盖新的隐私记录', (error as any)?.code === 'E_VALIDATION')
+      check('拒绝后保留原任务与数据', readRestoreJournal(dir)?.phase === 'prepared' && countSources(dir) === 1)
+    }
+    confirmRestore({ ...options, privacyConfirmation: impact!.fingerprint })
+    const journal = readRestoreJournal(dir)!
+    check('确认后保留预恢复归档和暂存校验值', existsSync(journal.preRestoreArchive) && !!journal.privacyReplay)
+    db.close()
+    if (scenario === 'interrupted' || scenario === 'changed') {
+      renameSync(dir, journal.oldPath)
+      renameSync(journal.stagingPath, dir)
+    }
+    if (scenario.startsWith('kill-validated')) await interruptRestore(dir, 'validated')
+    else if (scenario.startsWith('kill-')) await interruptRestore(dir, scenario === 'kill-old' ? 'old' : 'installed')
+    if (scenario === 'kill-old') {
+      const cancel = grab(() => cancelRestore({ dataDir: dir, restoreId: view.restoreId }))
+      check('改名后日志仍在 pending 时取消不得删除续接文件',
+        (cancel as any)?.code === 'E_RESTORE_RECOVERY_REQUIRED' && existsSync(journal.stagingPath))
+    }
+    const rollback = scenario.endsWith('changed') || scenario === 'kill-rollback'
+    if (rollback) {
+      const changed = new DatabaseSync(join(dir, 'memory.sqlite3'))
+      changed.exec('CREATE TABLE unexpected(id INTEGER)')
+      changed.close()
+      check('操作中断且暂存库变化，回退原目录', (grab(() => applyPendingRestore({ dataDir: dir })) as any)?.code === 'E_RESTORE_RECOVERY_REQUIRED')
+      check('异常现场隔离', readRestoreJournal(dir)?.phase === 'recovery_required' && !existsSync(journal.oldPath))
+    } else {
+      check('确认后启动恢复通过', applyPendingRestore({ dataDir: dir }).applied)
+    }
+    if (scenario.startsWith('kill-')) {
+      const again = applyPendingRestore({ dataDir: dir })
+      check('强杀后再启动只读回已完成或回滚状态 ' + scenario, !again.applied &&
+        (rollback ? !again.ok && again.reason === 'recovery-required' : again.ok && again.reason === 'completed'))
+    }
+    const { db: restored } = await openDatabase({ file: join(dir, 'memory.sqlite3'), driverPreference: 'auto' })
+    try {
+      const reopened = new Core({ db: restored, config: {}, dataDir: dir })
+      check('成功恢复退役授权，回滚保留原库授权 ' + scenario,
+        restored.get('SELECT revoked_by FROM disclosure_grants WHERE grant_id=?', [grant.grantId])?.revoked_by ===
+          (rollback ? null : 'system:restore'))
+      check('保留来源撤回及真实擦除完成状态', eraseStatusOf(restored, source.sourceId) === 'erased')
+      check('旧包的原文和历史修订已清理', restored.get('SELECT text FROM sources')?.text === '[erased]' &&
+        !restored.get("SELECT 1 FROM artifact_revisions WHERE statement<>''") &&
+        !restored.get("SELECT 1 FROM fts_index WHERE raw_text<>'' OR bigram_text<>''"))
+      check('最新修订仍为遗忘', restored.get('SELECT state FROM artifact_revisions ORDER BY revision DESC')?.state === 'forgotten')
+      check('重开后召回无命中', !(await reopened.recall({ text }, { surface: 'personal' })).results.length)
+    } finally { restored.close() }
+  }
+
+  {
+    const { dir, db } = await makeDataDir('late-withdrawal')
+    const core = new Core({ db, config: {}, dataDir: dir })
+    const text = '确认覆盖后发生撤回'
+    const source = await core.capture({ origin: 'external', channel: 'web', sessionRef: 'late', text })
+    recordExternalSource(db, { sourceId: source.sourceId, kind: 'web', provenance: 'test://late',
+      content: text, scope: 'personal', disclosure: 'public', createdBy: 'os:fixture' })
+    const view = prepareRestorePackage({ dataDir: dir, file: pkg, schemaVersion: SCHEMA_VERSION, db })
+    confirmRestore({ dataDir: dir, db, restoreId: view.restoreId, confirmation: view.packageId, version: 'test',
+      schemaVersion: SCHEMA_VERSION, algorithmVersion: 'grow-1' })
+    requestExternalSourceDeletion(db, { sourceId: source.sourceId, by: 'os:fixture', reason: 'late' })
+    db.close()
+    const error = grab(() => applyPendingRestore({ dataDir: dir }))
+    check('排队后撤回来源阻止覆盖', (error as any)?.code === 'E_RESTORE_RECOVERY_REQUIRED', error?.message)
+    const current = new DatabaseSync(join(dir, 'memory.sqlite3'), { readOnly: true })
+    try {
+      check('重启拒绝时保留新撤回记录', !!current.prepare('SELECT 1 FROM external_source_deletion_events WHERE source_id=?').get(source.sourceId))
+    } finally { current.close() }
+  }
+
   // ── 4. 验收 4：预恢复包生成失败 → 不留有效待恢复任务 ─────────────────────
   {
     const target = await makeDataDir('prefail')
@@ -275,6 +681,65 @@ async function main(): Promise<void> {
     check('失败后仍是 prepared（不是 pending）', journal?.phase === 'prepared', journal?.phase)
     check('失败后没记预恢复包路径', (journal?.preRestoreArchive ?? '') === '')
     target.db.close()
+  }
+
+  {
+    const target = await makeDataDir('legacy-restore-path')
+    prepareAndConfirm(target.dir, pkg, target.db)
+    target.db.close()
+    const journal = readRestoreJournal(target.dir)!
+    const previous = join(dirname(target.dir), '.psyche-restore-1700000000000')
+    renameSync(journal.stagingPath, previous)
+    journal.restoreId = journal.restoreId.slice(0, 'restore-20260101-000000'.length)
+    journal.stagingPath = previous
+    delete journal.stagedFiles
+    writeRestoreJournal(target.dir, journal)
+    check('旧时间戳任务仍可续接', applyPendingRestore({ dataDir: target.dir }).applied)
+  }
+
+  {
+    const target = await makeDataDir('mismatched-staging')
+    const other = await makeDataDir('other-staging')
+    const one = prepareRestorePackage({ dataDir: target.dir, file: pkg, schemaVersion: SCHEMA_VERSION, db: target.db })
+    const two = prepareRestorePackage({ dataDir: other.dir, file: pkg, schemaVersion: SCHEMA_VERSION, db: other.db })
+    const journal = readRestoreJournal(target.dir)!
+    writeRestoreJournal(target.dir, { ...journal, stagingPath: two.stagedDir })
+    const failure = grab(() => cancelRestore({ dataDir: target.dir, restoreId: one.restoreId }))
+    check('暂存目录与任务编号不符时保留双方文件', (failure as any)?.code === 'E_RESTORE_RECOVERY_REQUIRED' &&
+      existsSync(one.stagedDir) && existsSync(two.stagedDir))
+    target.db.close()
+    other.db.close()
+  }
+
+  for (const change of ['preview', 'persona', 'database', 'extra', 'removed', 'installed']) {
+    const target = await makeDataDir('staged-' + change)
+    const view = prepareRestorePackage({ dataDir: target.dir, file: pkg, schemaVersion: SCHEMA_VERSION, db: target.db })
+    const confirm = () => confirmRestore({ dataDir: target.dir, db: target.db, restoreId: view.restoreId,
+      version: 'test', schemaVersion: SCHEMA_VERSION, algorithmVersion: 'grow-1' })
+    const identity = join(view.stagedDir, 'identity.md')
+    if (change === 'preview') {
+      writeFileSync(identity, '已更改')
+      check('确认拒绝预览后被修改的人格', (grab(confirm) as any)?.code === 'E_VALIDATION')
+      check('保留可取消的预览', readRestoreJournal(target.dir)?.phase === 'prepared')
+      target.db.close()
+      cancelRestore({ dataDir: target.dir })
+      continue
+    }
+    confirm()
+    target.db.close()
+    if (change === 'installed') {
+      await interruptRestore(target.dir, 'installed')
+      writeFileSync(join(target.dir, 'identity.md'), '已更改')
+    } else if (change === 'database') {
+      const altered = new DatabaseSync(join(view.stagedDir, 'memory.sqlite3'))
+      altered.exec('CREATE TABLE extra_table(id INTEGER)')
+      altered.close()
+    } else if (change === 'extra') writeFileSync(join(view.stagedDir, 'config.json'), '{}')
+    else if (change === 'removed') rmSync(identity)
+    else writeFileSync(identity, '已更改')
+    const failure = grab(() => applyPendingRestore({ dataDir: target.dir }))
+    check('拒绝确认后内容变化 ' + change, (failure as any)?.code === 'E_RESTORE_RECOVERY_REQUIRED')
+    check('原库仍可用 ' + change, countSources(target.dir) === 0)
   }
 
   // ── 5. 验收 6：旧目录已改名后崩溃 → 下次启动继续 ─────────────────────────

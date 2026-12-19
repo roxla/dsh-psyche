@@ -132,12 +132,29 @@ export interface StancesQuery {
   limit?: number
 }
 
+export interface RecallHistoryQuery {
+  /** Supply an ID or explicitly opt into browsing, never both. */
+  artifactId?: string
+  browse?: true
+  /** UTC or offset-bearing ISO instant. Pick the revision known by this time. */
+  knownAt?: string
+  /** Test the known revision against its explicitly recorded validity interval. */
+  validAt?: string
+}
+
 export interface RecallQuery {
   text?: string
   query?: string
   kind?: string
   subject?: string
   limit?: number
+  /** Opt in to bounded lexical diversity after visibility checks. */
+  ranking?: 'diverse'
+  /** Use configured aliases, optionally expanding under-covered multi-part questions. */
+  matching?: 'expanded' | 'adaptive'
+  /** Include a bounded number of currently visible related memories. */
+  related?: boolean
+  history?: RecallHistoryQuery
   eventLimit?: number
   includeEvents?: boolean
 }

@@ -4,6 +4,7 @@
 // 抽屉的键盘出口、焦点回归与底栏保存都是代码行为，用与 qq-ops-overview.mjs 同一套假 React 装置驱动真产物。
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
+import { openRunningQqPanel } from './helpers/running-panel.mjs'
 
 let passed = 0
 const failures = []
@@ -48,7 +49,7 @@ const byId = (tree, id) => find(tree, n => n.props?.id === id)
 
 // ── 一、折列：三层容器查询（三列 → 两列 → 单列），逐条对着 dist 的样式文本查 ──────────
 {
-  const base = clientSource.includes('.lb-obj-row { display:grid; grid-template-columns:1.3fr 0.8fr 1.5fr 1fr 1fr 0.6fr')
+  const base = /\.lb-obj-head,\.lb-obj-row \{ display:grid; grid-template-columns:(?:minmax\([^)]*\) ){5}76px;/.test(clientSource)
   ok('对象表基础态是六列网格', base)
   ok('列名在宽屏默认隐藏（靠表头）', /\.lb-obj-cell-label \{ display:none/.test(clientSource))
 
@@ -89,7 +90,7 @@ const baseAnswer = url => {
   if (url.includes('/qq/admin/access')) return { ok: true, available: true, revision: 1, owner: '10001', extra: [], groups: [], source: 'host', hasOverride: false }
   if (url.includes('/qq/admin/blocked')) return { ok: true, available: true, counts: { private: 0, groups: 0 }, items: [] }
   if (url.includes('/diagnostics')) return { ok: true, available: true, items: [], matched: 0, nextBefore: null }
-  if (url.includes('/qq/workspace')) return { ok: true, state: 'registered', label: '已登记', memberCount: 1, targetSessionId: 'sess-abc', memberVerify: 'contains', readAt: '2026-11-29T04:00:02.000Z', checkedAt: '2026-11-29T04:00:02.000Z' }
+  if (url.includes('/qq/workspace') || url.includes('/qq/admin/workspace')) return { ok: true, state: 'registered', label: '已登记', memberCount: 1, targetSessionId: 'sess-abc', memberVerify: 'contains', readAt: '2026-11-29T04:00:02.000Z', checkedAt: '2026-11-29T04:00:02.000Z' }
   if (url.includes('/api/psyche/qq')) {
     return {
       ok: true, enabled: true, connection: 'connected',
@@ -133,7 +134,8 @@ function createPage() {
   }
   vm.runInNewContext(clientSource, context)
   plugin.apply({ slots: { inject(_name, cb) { return cb() }, register(meta, component) { if (meta.name === 'main') Page = component; return () => {} } } })
-  const child = Page({}).props.children[0]
+  const unwrapHost = el => { let node = el; while (node && node.type?.prototype?.render) node = Array.isArray(node.props.children) ? node.props.children[0] : node.props.children; return node }
+  const child = unwrapHost(Page({}).props.children[0])
   const page = mount(child.type)
   const open = id => { find(page.render(), n => n.props?.id === 'lb-tab-' + id).props.onClick(); page.render() }
   const reply = async (request, body) => {
@@ -146,7 +148,7 @@ function createPage() {
 }
 
 const p = createPage()
-p.open('qq')
+await openRunningQqPanel(p)
 const node = find(p.page.render(), n => n.type?.name === 'QqAdminTab')
 if (!node) throw new Error('QqAdminTab not mounted')
 const qq = mount(node.type, node.props)

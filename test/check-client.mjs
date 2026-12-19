@@ -21,9 +21,9 @@ const marks = {
   // 花费页（参考 dsh-qq-main 控制台）：区间标签与走势图标题必须在，否则等于页签是空的
   spendTab: text.includes('消耗走势'),
   spendRange: text.includes('30 天'),
-  // 口径必须是「灵伴自己花的钱」：空态卡与「不含对话」的说明是这条口径的可见证据
-  spendSelfScope: text.includes('不含对话本身的消耗'),
-  spendSelfEmpty: text.includes('还没有灵伴自己的消耗'),
+  // V5-U 的请求归属、独立分类、筛选和未知价格状态都要在客户端可见。
+  spendAttributedScope: text.includes('归属于心灵的模型调用') && text.includes('按调用分类') && text.includes('QQ 账号标识'),
+  spendSelfEmpty: text.includes('还没有心灵自己的消耗'),
   // C2-D：每轮末尾的记忆标签必须注册到 turnTail，并只读 injection 回执接口
   memoryChip: text.includes('conversation.chat.turnTail'),
   memoryChipLabel: text.includes('记忆上下文'),
@@ -112,7 +112,7 @@ const marks = {
     text.includes('closeObjectDrawer') && text.includes("event?.key ?? ''") &&
     // 用户 m16579：白名单吃逗号、时段可直接按对象新增、这一页不再有黑名单写入口。
     text.includes('lb-sched-pick') && text.includes('splitAccessList') &&
-    text.includes('逗号或换行分隔') && text.includes('把号码从白名单里移出就等于拉黑它') &&
+    text.includes('逗号或换行分隔') && text.includes('把号码从白名单里移出会撤销该对象的白名单访问') &&
     text.includes('lb-blocked') === false &&
     text.includes('lb-object-drawer-save') && text.includes('保存时段') &&
     text.includes('data-object-row-key') && text.includes('button[data-object-key=') &&
@@ -121,6 +121,36 @@ const marks = {
     text.includes("getAttribute?.('data-object-key') === key") &&
     text.includes("getElementById('lb-qq-tab-contacts')") &&
     text.includes("gridTemplateColumns: '1.3fr 0.8fr 1.5fr 1fr 1fr 0.6fr'") === false,
+  // QQ-UI-6c 第 1 项：工作区目录可保存（覆盖文件，下次启动生效），页面上同时有
+  // 「已保存、待重启」这一行与「旧会话不搬家」的说明。
+  ui6cWorkspaceDir: text.includes('lb-ws-dir-input') && text.includes('lb-ws-dir-save') &&
+    text.includes('已保存、待重启') && text.includes("action: 'dir'") &&
+    text.includes('既有会话仍从原目录打开'),
+  // QQ-UI-6c 第 2 项：白名单对象逐个可点开——没会话显示「创建并打开」，有的显示「打开会话」，
+  // 令牌只回传不展示（完整号不出插件）。
+  ui6cWorkspaceObjects: text.includes('lb-obj-row-') && text.includes('lb-obj-open-') &&
+    text.includes('创建并打开') && text.includes('打开会话') && text.includes('openObjectSession') &&
+    text.includes("action: 'open'") && text.includes('尚未创建'),
+  // UI-6c 第 ③ 项：原生选择器只回填、保存仍走「保存目录」；取消/超时保留原值。
+  ui6cDirPicker: text.includes('lb-snowluma-pick') && text.includes('选择目录…') &&
+    text.includes("action: 'pick-start'") && text.includes("action: 'pick-poll'") &&
+    text.includes('lb-snowluma-pick-note') && text.includes('点「保存目录」才生效') &&
+    text.includes('输入框保持原值'),
+  // QQ-UI-4 C1：分钟/每日额度的两个入口（默认卡 + 抽屉）与四种状态文案都必须在客户端里接上，
+  // 否则后端再对、页面上也看不见。
+  ui4cQuota: text.includes('lb-quota-default-minute') && text.includes('lb-quota-default-day') &&
+    text.includes('lb-quota-default-save') && text.includes('lb-object-minute-input') &&
+    text.includes('lb-object-day-input') && text.includes('lb-object-quota-save') &&
+    text.includes('lb-object-quota-inherit') && text.includes('/api/psyche/qq/admin/quota') &&
+    text.includes('已保存，当前桥不支持应用此配置') && text.includes('已保存，运行时额度与配置不一致') &&
+    text.includes('运行时未核验'),
+  // 第 216 轮 C2：自然日时区要有输入与提示。
+  ui4cTimeZone: text.includes('lb-quota-default-zone') && text.includes('自然日时区'),
+  // QQ-UI-5：黑话词库卡（对象 + 搜索 + 新建 + 确认/停用/归档 + 提示位）。
+  ui5Slang: text.includes('lb-slang-object') && text.includes('lb-slang-load') && text.includes('lb-slang-search') &&
+    text.includes('lb-slang-term') && text.includes('lb-slang-meaning') && text.includes('lb-slang-add') &&
+    text.includes('lb-slang-note') && text.includes('/api/psyche/qq/admin/slang') &&
+    text.includes('确认后才会用进回复'),
   ui1aTabs: (() => {
     const wanted = ['概览', '记忆', '情绪', '花费', 'QQ', '设置']
     let from = 0

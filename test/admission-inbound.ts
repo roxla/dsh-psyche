@@ -105,7 +105,7 @@ async function ack(socket: InstanceType<typeof Socket>, id: string) {
 
 console.log('[P0-A] admission snapshot per inbound message')
 
-const SESSION = 'qq-private-10001'
+const SESSION = 'qq-private-99999-10001'
 
 // A. M2 准入后撤权再加回，M3 以新代次准入；M2 的迟到回复必须带旧代次、被复核拦下。
 {
@@ -283,9 +283,8 @@ const SESSION = 'qq-private-10001'
   await h.bridge.stop()
 }
 
-// H. 同一个平台消息 id 出现在第二个会话：入口的重复投递去重会拦掉它，
-//    所以它既不会生成第二份准入快照，也不会覆盖第一个会话那一份。
-//    （会话维度的键仍是必要的防御层：`#seen` 只覆盖私聊，将来放开群回复或换去重口径时它会生效。）
+// H. 准入快照按账号和对端隔离。相同平台 ID 在另一会话需要自己真实的入站，
+//    原会话快照不能作为另一个会话的授权。每个对端自己的重放仍然去重。
 {
   const h = harness()
   h.bridge.start()
@@ -296,18 +295,15 @@ const SESSION = 'qq-private-10001'
   const first = messageWith('10001', sharedId)
   await deliver(h, socket, first)
 
-  // 同一 id 换个联系人再投一次：应当被去重表拦下，不产生第二份准入。
-  const second = messageWith('10002', sharedId)
-  await deliver(h, socket, second)
-
-  const OTHER = 'qq-private-10002'
+  const OTHER = 'qq-private-99999-10002'
   emitHost(h, OTHER, { type: 'turn/start', data: { turn: 21 } })
   emitHost(h, OTHER, userMessage(`msg_qq_${sharedId}`))
   const beforeOther = socket.sent.length
   emitHost(h, OTHER, assistantMessage(21))
   await flush()
   await ack(socket, 'cross-other')
-  eq('H1 重复投递的会话没有准入快照，零发送', socket.sent.length - beforeOther, 0)
+  eq('H1 其他会话不能借用相同平台 ID 的准入快照', socket.sent.length - beforeOther, 0)
+  emitHost(h, OTHER, { type: 'turn/end', data: { turn: 21, reason: 'done' } })
 
   emitHost(h, SESSION, { type: 'turn/start', data: { turn: 20 } })
   emitHost(h, SESSION, userMessage(`msg_qq_${sharedId}`))
@@ -317,6 +313,20 @@ const SESSION = 'qq-private-10001'
   await ack(socket, 'cross-own')
   eq('H2 原会话仍用自己的快照正常回复', socket.sent.length - beforeOwn, 1)
   eq('H3 引用仍是自己那条入站', socket.sent.at(-1)?.params.message?.[0], { type: 'reply', data: { id: sharedId } })
+
+  const second = messageWith('10002', sharedId)
+  const previousFollowups = h.calls.followup.length
+  await deliver(h, socket, second)
+  await deliver(h, socket, second)
+  eq('H4 同对端重放只投递一次', h.calls.followup.length - previousFollowups, 1)
+  emitHost(h, OTHER, { type: 'turn/start', data: { turn: 22 } })
+  emitHost(h, OTHER, userMessage(`msg_qq_${sharedId}`))
+  const beforeSecond = socket.sent.length
+  emitHost(h, OTHER, assistantMessage(22))
+  await flush()
+  await ack(socket, 'independent-other')
+  eq('H5 另一对端的独立入站正常回复', socket.sent.length - beforeSecond, 1)
+  eq('H6 同 ID 的回复仍发往本轮真实对端', socket.sent.at(-1)?.params.user_id, 10002)
 
   await h.bridge.stop()
 }

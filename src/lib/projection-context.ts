@@ -14,8 +14,11 @@
  *   文本回调是同步的，本进程内不会出现「回调执行中跨卸载」；Host 异步组装若迟到取文本，
  *   只会拿到空串，不会产出旧内容。
  */
-import { composeProjections, type ProjectionBudget, type ProjectionInput } from './projection-composer.js'
+import { composeProjections, PROJECTION_MAX_CHARS, PROJECTION_MAX_TOKENS, type ProjectionBudget, type ProjectionInput } from './projection-composer.js'
 import type { AssemblyReceiptStore, AssemblyReceiver } from './assembly-receipt.js'
+import type { SlangProjectionBudgetStore } from './slang-projection-budget.js'
+import { projectionSnapshotView, type ProjectionSnapshot } from './projection-snapshot.js'
+import type { Db } from 'dsh-psyche-core'
 
 export const PROJECTION_CONTEXT_NAME = 'psyche-projections'
 export const PROJECTION_CONTEXT_ORDER = 60
@@ -32,11 +35,12 @@ export interface ProjectionContextApi {
 export interface ProjectionContextSources {
   discipline: () => string
   persona: (assembly?: ProjectionAssembly) => string
-  growth: () => string
+  growth: (assembly?: ProjectionAssembly) => string
   mood: (assembly?: ProjectionAssembly) => string
   relationship: (assembly?: ProjectionAssembly) => string
   /** P6-1：可选意愿分段；未提供或返回空串时整块省略。 */
   intention?: (assembly?: ProjectionAssembly) => string
+  wakeCard?: (assembly?: ProjectionAssembly) => string
   /**
    * G1-B：同一项目的只读 Brief。返回空串即整块省略——
    * 「这个会话没绑定项目」和「绑了但还没存过 Checkpoint」都走这条静默路径。
@@ -52,6 +56,7 @@ export interface ProjectionContextSources {
 
 export interface ProjectionAssembly {
   agent?: { id?: string; session?: { id?: string } }
+  snapshot?: ProjectionSnapshot
 }
 
 /**
@@ -78,10 +83,16 @@ export interface ProjectionControllerOptions {
   onError?: (error: unknown) => void
   /** P7-2：dominance 接管时由调用方扣掉人格/表达占用后的剩余预算。 */
   budget?: (assembly?: ProjectionAssembly) => ProjectionBudget | undefined
+  snapshot?: (assembly?: ProjectionAssembly) => ProjectionSnapshot | null
   /** 只读组装回执；不传就不记录（测试里默认不开）。 */
   receipts?: AssemblyReceiptStore
   /** 回执元数据；只有传了 `receipts` 才会被调用。 */
   receiptMeta?: (assembly?: ProjectionAssembly) => ProjectionReceiptMeta
+  /**
+   * UI-5（第 223 轮③）：把每轮组装后的**剩余字符/token**记下来，供词条注入把
+   * 「配置上限」压到「宿主剩余」以下。不传就不采样（测试与只读诊断默认不开）。
+   */
+  slangBudget?: SlangProjectionBudgetStore
 }
 
 /**
@@ -95,8 +106,10 @@ export class ProjectionController {
   #sources: ProjectionContextSources
   #onError?: (error: unknown) => void
   #budget?: (assembly?: ProjectionAssembly) => ProjectionBudget | undefined
+  #snapshot?: (assembly?: ProjectionAssembly) => ProjectionSnapshot | null
   #receipts?: AssemblyReceiptStore
   #receiptMeta?: (assembly?: ProjectionAssembly) => ProjectionReceiptMeta
+  #slangBudget?: SlangProjectionBudgetStore
   #dispose: (() => void) | null = null
   #disposed = false
   #active = 0
@@ -106,8 +119,10 @@ export class ProjectionController {
     this.#sources = options.sources
     this.#onError = options.onError
     this.#budget = options.budget
+    this.#snapshot = options.snapshot
     this.#receipts = options.receipts
     this.#receiptMeta = options.receiptMeta
+    this.#slangBudget = options.slangBudget
   }
 
   get disposed(): boolean {
@@ -152,7 +167,8 @@ export class ProjectionController {
     }
   }
 
-  #render(assembly?: ProjectionAssembly): string {    if (this.#disposed) return ''
+  #render(hostAssembly?: ProjectionAssembly): string {
+    if (this.#disposed) return ''
     this.#active += 1
     try {
       const safe = (read: () => string): string => {
@@ -164,30 +180,69 @@ export class ProjectionController {
           return ''
         }
       }
+      const memoryDiscipline = safe(this.#sources.discipline)
+      const disciplineOnly = () => composeProjections({ memoryDiscipline, persona: { text: '' } }).text
+      let snapshot: ProjectionSnapshot | undefined
+      try { snapshot = this.#snapshot?.(hostAssembly) ?? undefined } catch (error) {
+        this.#onError?.(error)
+        return disciplineOnly()
+      }
+      const assembly = hostAssembly || snapshot ? { ...hostAssembly, snapshot } : undefined
+      if (snapshot && !snapshot.isCurrent()) return disciplineOnly()
       const input: ProjectionInput = {
-        memoryDiscipline: safe(this.#sources.discipline),
+        memoryDiscipline,
         persona: { text: safe(() => this.#sources.persona(assembly)) },
+        wakeCard: this.#sources.wakeCard
+          ? { text: safe(() => this.#sources.wakeCard!(assembly)) }
+          : undefined,
         projectBrief: this.#sources.projectBrief
           ? { text: safe(() => this.#sources.projectBrief!(assembly)) }
           : undefined,
         conversationRecall: this.#sources.conversationRecall
           ? { text: safe(() => this.#sources.conversationRecall!(assembly)) }
           : undefined,
-        growth: { text: safe(this.#sources.growth) },
-        mood: { text: safe(() => this.#sources.mood(assembly)) },
+        growth: { text: safe(() => this.#sources.growth(assembly)) },
+        mood: { text: [safe(() => this.#sources.mood(assembly)), snapshot?.turnStyle].filter(Boolean).join('\n') },
         relationship: { text: safe(() => this.#sources.relationship(assembly)) },
         intention: this.#sources.intention
           ? { text: safe(() => this.#sources.intention!(assembly)) }
           : undefined,
       }
-      const result = composeProjections(input, this.#budget?.(assembly))
+      const budget = snapshot?.budget ?? this.#budget?.(assembly)
+      if (snapshot && !snapshot.isCurrent()) return disciplineOnly()
+      const result = composeProjections(input, budget)
       this.#recordReceipt(assembly, input, result)
+      this.#recordSlangBudget(assembly, result, budget)
       return result.text
     } catch (error) {
       this.#onError?.(error)
       return ''
     } finally {
       this.#active -= 1
+    }
+  }
+
+  /**
+   * UI-5（第 223 轮③）：记录这次组装之后还剩多少字符/token。
+   *
+   * 剩余 = 本轮预算 − 已用；沿用调用方给的 budget（dominance 已扣过），拿不到 budget
+   * 时按 Composer 的默认上限算。采样失败绝不反向影响投影文本。
+   */
+  #recordSlangBudget(
+    assembly: ProjectionAssembly | undefined,
+    result: { usedChars: number; usedTokens: number },
+    budget: ProjectionBudget | undefined,
+  ): void {
+    const store = this.#slangBudget
+    if (store === undefined) return
+    try {
+      store.record({
+        sessionId: assembly?.agent?.session?.id ?? null,
+        chars: (budget?.maxChars ?? PROJECTION_MAX_CHARS) - result.usedChars,
+        tokens: (budget?.maxTokens ?? PROJECTION_MAX_TOKENS) - result.usedTokens,
+      })
+    } catch {
+      // 预算信号只是优化项：记不下来就退化成「只受配置上限约束」。
     }
   }
 
@@ -216,6 +271,7 @@ export class ProjectionController {
       const inputs: Record<string, string | undefined> = {
         memoryDiscipline: input.memoryDiscipline,
         persona: input.persona?.text,
+        wakeCard: input.wakeCard?.text,
         projectBrief: input.projectBrief?.text,
         conversationRecall: input.conversationRecall?.text,
         growth: input.growth?.text,
@@ -229,7 +285,7 @@ export class ProjectionController {
           delegated: meta?.delegated ?? false,
           delegatedBy: meta?.delegatedBy ?? 'none',
           sessionId: assembly?.agent?.session?.id ?? null,
-          turnId: meta?.turnId ?? null,
+          turnId: assembly?.snapshot?.turnId ?? meta?.turnId ?? null,
         },
         inputs,
         kept: [...result.kept],
@@ -237,11 +293,15 @@ export class ProjectionController {
         warnings: [...result.warnings],
         usedChars: result.usedChars,
         usedTokens: result.usedTokens,
-        recallSourceIds: meta?.recallSourceIds,
-        recallSessionRef: meta?.recallSessionRef ?? null,
-        recallSkipped: meta?.recallSkipped ?? null,
-        projectCheckpointId: meta?.projectCheckpointId ?? null,
-        projectRevision: meta?.projectRevision ?? null,
+        recallSourceIds: assembly?.snapshot ? [...(assembly.snapshot.recall?.sourceIds ?? [])] : meta?.recallSourceIds,
+        recallSessionRef: assembly?.snapshot ? assembly.snapshot.recall?.sessionRef ?? null : meta?.recallSessionRef ?? null,
+        recallSkipped: assembly?.snapshot ? (assembly.snapshot.recall ? assembly.snapshot.recall.skipped : 'not-called')
+          : meta?.recallSkipped ?? null,
+        projectCheckpointId: result.kept.includes('projectBrief')
+          ? assembly?.snapshot?.project?.checkpointId ?? meta?.projectCheckpointId ?? null : null,
+        projectRevision: result.kept.includes('projectBrief')
+          ? assembly?.snapshot?.project?.revision ?? meta?.projectRevision ?? null : null,
+        snapshot: assembly?.snapshot ? projectionSnapshotView(assembly.snapshot) : undefined,
       })
     } catch (error) {
       // 回执是诊断设施，写失败不能影响正常的提示组装。
@@ -255,7 +315,7 @@ export class ProjectionController {
  * 缺库/缺行/非法值都返回空串，不阻断装配。
  */
 export function readPersistedGrowthLine(
-  db: { get?: <T>(sql: string, params?: unknown[]) => T | undefined } | null,
+  db: Partial<Pick<Db, 'get'>> | null,
   labels: Record<string, string>,
 ): string {
   if (db === null || typeof db.get !== 'function') return ''

@@ -59,8 +59,8 @@ export type QqWorkspaceState =
 export interface QqWorkspaceFacts {
   /** `qq.cwd` 实际生效的目录（留空时优先沿用磁盘上已有 QQ 会话的目录，没有才是 `<宿主工作目录>/QQ 聊天`）。 */
   cwd: string | null
-  /** 目录从哪来：配置文件里显式写了，还是按默认规则推出来的。 */
-  cwdSource: 'config' | 'default' | 'unknown'
+  /** 目录从哪来：管理页覆盖 / 配置文件里显式写了 / 按默认规则推出来的。 */
+  cwdSource: 'override' | 'config' | 'default' | 'unknown'
   /** 期望的工作区标题，目前固定「QQ 聊天」。 */
   expectedTitle: string
   /** 宿主有没有注入 `workspaceController`（没注入就完全没法登记）。 */
@@ -98,7 +98,7 @@ export interface QqWorkspaceCard {
   reason: string
   expectedTitle: string
   cwd: string | null
-  cwdSource: 'config' | 'default' | 'unknown'
+  cwdSource: 'override' | 'config' | 'default' | 'unknown'
   workspaceId: string | null
   actualTitle: string | null
   /** null 表示读不到成员数，界面显示「未知」。 */

@@ -52,6 +52,61 @@ const fact = await core.remember({
 })
 const factId = fact.artifactId
 
+const sports = await core.remember({
+  kind: 'fact', statement: '用户提过赛事录播。', disclosure: 'public',
+  sourceIds: [(await core.capture({
+    platform: 'dsh-session', sessionRef: 's-fallback-3', captureKey: '3',
+    origin: 'user', kind: 'message', text: '用户提过赛事录播。',
+  })).sourceId],
+})
+for (const statement of ['用户最喜欢去老茶馆。', '我喜欢喝茶饮料。', '用户平时读历史书。', '我看过赛事预告，明天有演唱会直播。']) {
+  const source = await core.capture({
+    platform: 'dsh-session', sessionRef: 's-fallback-more', captureKey: statement,
+    origin: 'user', kind: 'message', text: statement,
+  })
+  await core.remember({ kind: 'fact', statement, disclosure: 'public', sourceIds: [source.sourceId] })
+}
+eq(searchFts(opened.db, '小明平时喝什么茶？').length, 0, '不丢弃人物限定')
+eq(searchFts(opened.db, '我以前喜欢喝啥茶？').length, 0, '不丢弃时间限定')
+eq(searchFts(opened.db, '平时读啥书？').map(hit => hit.statement).join(), '用户平时读历史书。', '按动宾证据匹配其他单字')
+eq(searchFts(opened.db, '我提过不看赛事直播还是录播？').length, 0, '备选问句保留否定')
+const probes = [
+  ['那你平时喜欢喝啥茶？', factId], ['今天到底发生什么事？', null],
+  ['那平时喝啥茶？', factId], ['发生什么事？', null],
+  ['那你平时喝什么茶？', factId], ['我提过赛事直播还是录播？', sports.artifactId],
+] as const
+for (const [question, target] of probes) {
+  const hits = searchFts(opened.db, question)
+  eq(hits.map(hit => hit.artifactId).join(), target ?? '', '口语对照 ' + question)
+}
+eq(searchFts(opened.db, '喝啥茶').some(hit => hit.artifactId === factId), true, '短句保留具体目标')
+eq(searchFts(opened.db, '不喝啥茶').length, 0, '不把否定回退成肯定')
+eq(searchFts(opened.db, '喝啥茶', { exactOnly: true }).length, 0, '精确模式不放宽')
+eq(searchFts(opened.db, '喝啥茶', { scope: { surface: 'private', contactId: 'ct_nobody' } }).length, 0, '短句保留联系人隔离')
+eq(searchFts(opened.db, '事').some(hit => hit.artifactId === sports.artifactId), true, '直接单字搜索保留')
+eq(searchFts(opened.db, '我提过天气直播还是录播？').length, 0, '选项不能脱离问题主体')
+
+for (const statement of ['小李喜欢喝红茶。', '用户不爱喝绿茶。', '用户爱去茶馆。', '用户平时开越野车。']) {
+  const source = await core.capture({
+    platform: 'dsh-session', sessionRef: 's-target', captureKey: statement,
+    origin: 'user', kind: 'message', text: statement,
+  })
+  await core.remember({ kind: 'fact', statement, disclosure: 'public', sourceIds: [source.sourceId] })
+}
+for (const question of ['平时爱喝哪款茶？', '你爱喝哪款茶？', '平时喝哪款茶？', '平时喝茶吗？',
+  '爱喝茶吗？', '喝哪样茶？', '平时喝哪类茶？']) {
+  eq(searchFts(opened.db, question).map(hit => hit.artifactId).join(), factId, '限定饮用偏好 ' + question)
+}
+const drinks = searchFts(opened.db, '平时喜欢喝点什么？')
+eq(drinks.some(hit => hit.artifactId === factId), true, '宽泛饮用提问包含有品类证据的偏好')
+eq(drinks.filter(hit => hit.artifactId !== factId).map(hit => hit.statement).join(), '我喜欢喝茶饮料。', '同时保留明确饮用动作，排除否定、他人与场所')
+eq(searchFts(opened.db, '你平时开哪款车？').map(hit => hit.statement).join(), '用户平时开越野车。', '其他名词和量词')
+for (const question of ['你不喝茶吗？', '她爱喝哪款茶？', '以前开哪款车？', '我只喝茶吗？', '喜欢点什么？', '喝茶']) {
+  eq(fallbackLikeHints(analyzeFtsQuery(question)).length, 0, '保留限定或缺少目标 ' + question)
+}
+eq(searchFts(opened.db, '喝点什么？', { exactOnly: true }).length, 0, '精确模式禁用饮品推断')
+eq(searchFts(opened.db, '喝点什么？', { scope: { surface: 'group', roomId: 'unrelated' } }).length, 0, '饮品推断遵从群范围')
+
 const long = 'R6-3C 私聊联通测试第二轮，你还记得吗？'
 const longHits = searchFts(opened.db, long)
 eq(longHits.some((hit) => hit.artifactId === factId), true, '长句（含疑问尾）命中结论')
@@ -87,6 +142,11 @@ eq(scoped.length, 0, '回退不绕过 Scope（无匹配 Contact 不返回）')
 eq(fallbackFtsQueries(analyzeFtsQuery('嗯嗯，好的')).length, 0, '纯寒暄不产生回退候选')
 eq(fallbackFtsQueries(analyzeFtsQuery(long)).length > 0, true, '长句产生回退候选')
 eq(fallbackLikeHints(analyzeFtsQuery(filler)).includes('茶'), true, '疑问句的 LIKE 线索包含「茶」')
+
+eq(fallbackLikeHints(analyzeFtsQuery('完全不存在的关键词组合')).length, 0, '无匹配陈述不截尾')
+eq(fallbackLikeHints(analyzeFtsQuery('你还记得前些年我最喜欢什么茶吗')).length, 0, '长查询不降为单字')
+eq(fallbackLikeHints(analyzeFtsQuery('你喜欢什么茶叶？')).join(), '茶叶', '双字名词不再单字拆分')
+eq(searchFts(opened.db, '完全不存在的随机关键词茶').length, 0, '无关长句末字相同仍为空')
 
 opened.db.close()
 rmSync(dir, { recursive: true, force: true })

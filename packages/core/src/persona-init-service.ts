@@ -78,6 +78,10 @@ export class PersonaInitService {
     return initializePersona({ ...this.#deps(), custom: input })
   }
 
+  adoptExistingIdentity(): InitializeResult {
+    return initializePersona({ ...this.#deps(), adoptExistingIdentity: true })
+  }
+
   /** 收尾半成品：带 claimToken 时要求是这一轮的持有者（活着的持有者不能被抢）。 */
   finish(claimToken?: string): {
     alreadyLocked: boolean

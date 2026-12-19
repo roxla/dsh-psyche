@@ -15,6 +15,7 @@ import type { Core, GrowthPayload, StatePayload } from './store.js'
 import type { PanelPrefs } from './prefs.js'
 import type { ErrorPayload } from './errors.js'
 import { toErrorPayload } from './errors.js'
+import { seaEventVisible, seaSourceVisible } from './sea-visibility.js'
 import type { InitSnapshot } from './persona-init.js'
 import { deriveSalienceNow } from './cognition.js'
 import type { SalienceEntry } from './salience.js'
@@ -353,7 +354,7 @@ function settingsGroups(cfg: PanelConfig, prefs: PanelPrefs): SettingsGroup[] {
           kind: 'switch',
           apply: 'restart',
           value: cfg.persona?.expression !== false,
-          help: '仅在人格主导开启时追加 ≤120 字表达段',
+          help: '控制人格主导表达段和桌面会话的当轮表达调整。关闭后不追加这两类提示。',
         },
       ],
     },
@@ -457,7 +458,7 @@ function queryProposals(db: Db): ProposalRow[] {
  * 参数 db：已打开的库。返回已翻译 bandLabel 的行。
  * 副作用：只读。失败同样退化成 []，不阻塞面板其余部分。
  */
-function queryContacts(db: Db): ContactRow[] {
+export function queryContacts(db: Db, options: { personalOnly?: boolean } = {}): ContactRow[] {
   try {
     return db
       .all<{
@@ -474,6 +475,15 @@ function queryContacts(db: Db): ContactRow[] {
            LEFT JOIN relationship_affinity_state a
              ON a.contact_id = c.contact_id AND a.persona_id = c.persona_id
           WHERE c.persona_id = ?
+          ${options.personalOnly ? `AND c.platform IN ('desktop', 'web', 'system', 'dsh', 'dsh-session')
+            AND EXISTS (SELECT 1 FROM sources s WHERE s.sender_contact_id = c.contact_id AND ${seaSourceVisible('s')})
+            AND NOT EXISTS (
+              SELECT 1 FROM relationship_signals sig WHERE sig.contact_id = c.contact_id AND sig.persona_id = c.persona_id
+                AND (NOT EXISTS (SELECT 1 FROM sources s WHERE s.source_id = sig.source_id AND ${seaSourceVisible('s')})
+                  OR (sig.event_id IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM events e WHERE e.event_id = sig.event_id AND ${seaEventVisible('e')}
+                  )))
+            )` : ''}
           ORDER BY c.updated_at DESC LIMIT 50`,
         [PERSONA_ID],
       )
@@ -485,7 +495,8 @@ function queryContacts(db: Db): ContactRow[] {
         band: row.band,
         bandLabel: bandLabelOf(row.band),
       }))
-  } catch {
+  } catch (error) {
+    if (options.personalOnly) throw error
     return []
   }
 }

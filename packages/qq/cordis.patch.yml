@@ -1,0 +1,5 @@
+- insert:
+    - id: psyche-qq
+      name: dsh-psyche-qq/plugin
+      config:
+        enabled: true

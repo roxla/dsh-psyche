@@ -24,6 +24,7 @@ export async function acquireGroupLease(file:string):Promise<{release():Promise<
 export interface GroupSchedulerDeps {
   policies():ReadonlyMap<string,RoomPolicy>
   account():string|null
+  transportId?():string
   connected():boolean
   available?():boolean
   provider:string;model:string
@@ -100,7 +101,8 @@ export class GroupScheduler {
       const window=this.#window(room),mono=this.#clock.monotonic?.()??this.#clock.now()
       const monoDue=Math.min(window.firstMono+policy.merge.maxWaitMs,window.lastMono+policy.merge.quietMs)
       if(monoDue>mono){nextDelay=Math.min(nextDelay,monoDue-mono);continue}
-      const result=await this.core.groupSchedule({...base,kind:'seal',roomId:room.room_id,policy,accountKey:groupHash(account),transportId:'qq-onebot',provider:this.deps.provider,model:this.deps.model})
+      const result=await this.core.groupSchedule({...base,kind:'seal',roomId:room.room_id,policy,accountKey:groupHash(account),
+        transportId:this.deps.transportId?.()??'qq-onebot',provider:this.deps.provider,model:this.deps.model})
       if(result.status==='queued')this.counts.batchCreated++
       if(result.status==='overflow'&&result.counted){this.counts.queueOverflow++;this.deps.warn('GROUP_QUEUE_FULL')}
       if(result.status==='collecting')nextDelay=Math.min(nextDelay,Math.max(1,Number(result.due)-now))
@@ -108,13 +110,19 @@ export class GroupScheduler {
       if(result.reason==='clock_regression')this.deps.warn('GROUP_CLOCK_REGRESSION')
       if(result.reason==='invalid_evidence'){this.counts.invalidEvidence++;this.deps.warn('GROUP_EVIDENCE_INVALID')}
     }
-    const queue=this.core.readGroupSchedule().queued
+    const ownsRoute = (batch: GroupBatch): boolean => {
+      const account = this.deps.account()
+      return account !== null && groupHash(account) === batch.account_key &&
+        (this.deps.transportId?.() ?? 'qq-onebot') === batch.transport_id
+    }
+    const queue=this.core.readGroupSchedule().queued.filter(ownsRoute)
     const rooms=[...new Set(queue.map(b=>b.room_id))].sort()
     const ordered=[...rooms.filter(r=>r>this.#lastRoom),...rooms.filter(r=>r<=this.#lastRoom)]
     for(const roomId of ordered) {
       if(!this.#active||this.#running.size>=4)break
       if(this.#running.has(roomId))continue
       const b=queue.find(item=>item.room_id===roomId)!
+      if (!ownsRoute(b)) continue
       let snapshot:ReturnType<Core['readGroupBatch']>
       try {
         const policy=policies.get(JSON.parse(b.policy_json).externalRoomId)
@@ -131,7 +139,7 @@ export class GroupScheduler {
       const epoch=this.epoch
       const task=(async()=>{
         let quiescent=true
-        try {quiescent=await this.deps.run(snapshot,{epoch,ownerId:this.ownerId,isActive:()=>this.ready&&this.epoch===epoch})!==false}
+        try {quiescent=await this.deps.run(snapshot,{epoch,ownerId:this.ownerId,isActive:()=>this.ready&&this.epoch===epoch&&ownsRoute(b)})!==false}
         catch {this.counts.turnIncomplete++;this.deps.warn('GROUP_TURN_FAILED')}
         if(!quiescent){this.counts.lifecycleUnresolved++;this.deps.warn('GROUP_LIFECYCLE_UNRESOLVED');return}
         if(this.#active&&this.epoch===epoch) {

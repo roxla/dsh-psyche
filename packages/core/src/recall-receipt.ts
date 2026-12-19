@@ -35,7 +35,8 @@ export const SCOPE_HASH_DOMAIN = 'recall-scope:v1:'
 export const RECALL_RETENTION_DAYS = 30
 
 /** 一次召回的查询形态：主动 Recall 是 recall，自动注入是 pre-step，诊断类是 diagnostics。 */
-export type RecallQueryMode = 'recall' | 'pre-step' | 'diagnostics'
+export type RecallQueryMode = 'recall' | 'recall-mmr' | 'recall-expanded' | 'recall-expanded-mmr' |
+  'recall-time' | 'recall-related' | 'recall-adaptive' | 'pre-step' | 'diagnostics'
 
 /** 允许域类型：与 FtsScope.surface 对齐，另加 global（没有身份、只允许全局记忆）。 */
 export type RecallScopeType = 'personal' | 'private' | 'group' | 'global'
@@ -139,6 +140,15 @@ export function hashRecallScope(
  * 读取失败（ENOENT 除外）与长度不对都抛错——回执宁可没有，也不要一半哈希正确一半错。
  */
 export function loadOrCreateRecallKey(dataDir: string): RecallKey {
+  return loadRecallKey(dataDir, true)
+}
+
+/** Receipt display cannot provision keys or change the user's state. */
+export function readRecallKey(dataDir: string): RecallKey {
+  return loadRecallKey(dataDir, false)
+}
+
+function loadRecallKey(dataDir: string, create: boolean): RecallKey {
   const path = join(dataDir, RECALL_HMAC_KEY_PATH)
   const read = (): Buffer | null => {
     try {
@@ -151,6 +161,7 @@ export function loadOrCreateRecallKey(dataDir: string): RecallKey {
 
   let bytes = read()
   if (bytes === null) {
+    if (!create) throw invalid('回执密钥缺失')
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     const fresh = randomBytes(RECALL_HMAC_KEY_BYTES)
     try {
@@ -385,6 +396,7 @@ export interface RecallCompositionRow {
 
 /** R4-C：回填时可选更新的 run 计数（pending 阶段只知道候选数，完成时才知道选出几条）。 */
 export interface RecallCompositionCounts {
+  requestId?: string
   matchedCount?: number
   eligibleCount?: number
   returnedCount?: number
@@ -426,7 +438,7 @@ export function backfillRecallComposition(
     // COALESCE(?, 原值)：没传的计数保持 pending 阶段写下的值，避免回填把已知信息清零。
     db.run(
       `UPDATE recall_runs
-          SET composition_status = ?,
+          SET composition_status = ?, request_id = COALESCE(?, request_id),
               matched_count = COALESCE(?, matched_count),
               eligible_count = COALESCE(?, eligible_count),
               returned_count = COALESCE(?, returned_count),
@@ -434,6 +446,7 @@ export function backfillRecallComposition(
         WHERE run_id = ?`,
       [
         compositionStatus,
+        counts.requestId ?? null,
         counts.matchedCount ?? null,
         counts.eligibleCount ?? null,
         counts.returnedCount ?? null,

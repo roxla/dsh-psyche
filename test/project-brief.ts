@@ -10,6 +10,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { migrate, openDatabase } from '../dist/lib/adapter.js'
+import { quarantineSource } from '../packages/core/dist/index.js'
 import {
   bindSession,
   ensureProject,
@@ -49,11 +50,11 @@ async function setup(): Promise<Fixture> {
   }
 }
 
-function seedSource(db: Db, id: string, sessionRef: string): void {
+function seedSource(db: Db, id: string, sessionRef: string, at = NOW): void {
   db.run(
     'INSERT INTO sources (source_id, persona_id, platform, channel, origin, kind, text, session_ref, captured_at, created_at) ' +
       "VALUES (?, 'main', 'desktop', 'desktop', 'user', 'message', ?, ?, ?, ?)",
-    [id, `正文 ${id}`, sessionRef, NOW, NOW],
+    [id, `正文 ${id}`, sessionRef, at, at],
   )
 }
 
@@ -72,6 +73,7 @@ function seedProject(
     nextSteps?: string[]
     decisions?: string[]
     sourceIds?: string[]
+    digestSourceIds?: string[]
   },
 ): { checkpointId: string; revision: number } {
   ensureProject(db, {
@@ -97,7 +99,7 @@ function seedProject(
     fromSeq: 1,
     toSeq: 1,
     algorithmVersion: 'manual-v1',
-    digest: { bodyJson: JSON.stringify({ goal: options.currentGoal }) },
+    digest: { bodyJson: JSON.stringify({ goal: options.currentGoal }), sourceIds: options.digestSourceIds },
     revision: {
       currentGoal: options.currentGoal,
       completed: options.completed ?? [],
@@ -119,7 +121,7 @@ try {
   seedSource(db, 'src_p_1', 'sess-A')
   const savedA = seedProject(db, {
     projectId: 'proj-p',
-    canonicalName: '灵伴',
+    canonicalName: '心灵',
     workspaceKey: 'ws-p',
     sessionRef: 'sess-A',
     bindingId: 'bind-A',
@@ -167,7 +169,7 @@ try {
   seedSource(db, 'src_q_1', 'sess-C')
   const savedC = seedProject(db, {
     projectId: 'proj-q',
-    canonicalName: '灵伴',
+    canonicalName: '心灵',
     workspaceKey: 'ws-q',
     sessionRef: 'sess-C',
     bindingId: 'bind-C',
@@ -259,6 +261,17 @@ try {
     const narrow = buildProjectBrief({ db, sessionId: 'sess-F', softLimit: 200 })
     assert.ok(narrow.text !== null && wide.text !== null)
     assert.ok(narrow.text.length < wide.text.length, '窄预算必须真的更短')
+    assert.ok(narrow.text.length <= 200)
+    assert.match(narrow.text, /第 1 条冻结决策的描述文字/)
+    assert.match(narrow.text, /下一步也要尽量保留/)
+    assert.doesNotMatch(narrow.text, /：\n[^-]|：$/u)
+    const tiny = buildProjectBrief({ db, sessionId: 'sess-F', softLimit: 16 })
+    assert.equal(tiny.text, null)
+    assert.equal(tiny.skipped, 'empty')
+    for (const softLimit of [0, NaN, 90, 120, 149, 199, 500]) {
+      const result = buildProjectBrief({ db, sessionId: 'sess-F', softLimit })
+      if (result.text) assert.ok(result.text.length <= softLimit)
+    }
     assert.ok(narrow.dropped.length > 0, '必须记录被删的条目')
     assert.match(narrow.text, /当前任务要保留/, '当前任务优先级最高，不能先被删')
     assert.ok(
@@ -271,6 +284,76 @@ try {
     const brief = buildProjectBrief({ db, sessionId: 'sess-A' })
     assert.equal(brief.hiddenReferences, 0)
     assert.doesNotMatch(brief.text!, /当前不可读/)
+  })
+
+  await test('装配时只接受同项目有效引文并复核迟到结果', () => {
+    const sessionId = 'sess-authorized-project'
+    seedSource(db, 'project-evidence', sessionId)
+    seedProject(db, {
+      projectId: 'project-with-evidence', canonicalName: '项目', workspaceKey: null,
+      sessionRef: sessionId, bindingId: 'bind-with-evidence', currentGoal: '继续项目计划', sourceIds: ['project-evidence'],
+    })
+    const access = { db, sessionId, isCurrentPersonalAccess: () => true }
+    assert.match(buildProjectBrief(access).text ?? '', /继续项目计划/)
+    let checks = 0
+    assert.equal(buildProjectBrief({ ...access, isCurrentPersonalAccess: () => ++checks === 1 }).skipped, 'no-binding')
+    quarantineSource(db, { sourceId: 'project-evidence' })
+    assert.equal(buildProjectBrief(access).skipped, 'source-unavailable')
+  })
+
+  await test('即使没有独立引用，原摘要来源被撤回也会隐藏整个 Brief', () => {
+    const sessionId = 'sess-digest-origin'
+    seedSource(db, 'digest-origin-evidence', sessionId)
+    seedProject(db, {
+      projectId: 'origin-project', canonicalName: '摘要项目', workspaceKey: null, sessionRef: sessionId,
+      bindingId: 'bind-origin-only', currentGoal: '源于摘要正文的目标', digestSourceIds: ['digest-origin-evidence'],
+    })
+    const access = { db, sessionId, isCurrentPersonalAccess: () => true }
+    assert.match(buildProjectBrief(access).text ?? '', /源于摘要正文的目标/)
+    quarantineSource(db, { sourceId: 'digest-origin-evidence' })
+    assert.equal(buildProjectBrief(access).skipped, 'source-unavailable')
+  })
+
+  await test('接续两次后仍受首版独立引用约束', () => {
+    const sessionId = 'sess-chain'
+    const projectId = 'project-chain'
+    const bindingId = 'bind-chain'
+    seedSource(db, 'chain-root', sessionId)
+    seedSource(db, 'chain-current', sessionId)
+    const first = seedProject(db, { projectId, bindingId, sessionRef: sessionId, canonicalName: '接续',
+      workspaceKey: null, currentGoal: '起点', sourceIds: ['chain-root'], digestSourceIds: ['chain-current'] })
+    let digestId = db.get<{ id: string }>('SELECT origin_digest_id AS id FROM checkpoint_revisions WHERE checkpoint_id=?',
+      [first.checkpointId])!.id
+    for (const seq of [2, 3]) {
+      const saved = saveCheckpoint(db, { projectId, bindingId, mode: 'manual', requestId: 'chain-' + seq,
+        fromSeq: seq, toSeq: seq, algorithmVersion: 'manual-v1',
+        digest: { bodyJson: '{}', sourceIds: ['chain-current'] },
+        references: [{ itemKey: 'prior', digestId }], revision: { currentGoal: '下一步' + seq, generator: 'manual' } })
+      digestId = saved.digestId!
+    }
+    const access = { db, sessionId, isCurrentPersonalAccess: () => true }
+    assert.match(buildProjectBrief(access).text ?? '', /下一步3/)
+    quarantineSource(db, { sourceId: 'chain-root' })
+    assert.equal(buildProjectBrief(access).skipped, 'source-unavailable')
+  })
+
+  await test('可信桌面装配可以读回本会话手动附加的绑定前材料', () => {
+    const sessionId = 'sess-manual-before-binding'
+    const other = 'sess-other-manual'
+    const projectId = 'manual-bound-project'
+    seedSource(db, 'manual-prior-source', sessionId, '2026-02-01T08:50:00.000Z')
+    seedProject(db, {
+      projectId, canonicalName: '手动项目', workspaceKey: null, sessionRef: sessionId,
+      bindingId: 'bind-manual-prior', currentGoal: '接续绑定前的手动计划', digestSourceIds: ['manual-prior-source'],
+    })
+    bindSession(db, { bindingId: 'bind-manual-other', projectId, platform: 'desktop', sessionRef: other, grantGeneration: 'other' })
+    const access = { db, sessionId, isCurrentPersonalAccess: () => true }
+    const desktop = { ...access, allowSameSessionManualEvidence: true }
+    assert.equal(buildProjectBrief(access).skipped, 'source-unavailable')
+    assert.match(buildProjectBrief(desktop).text ?? '', /接续绑定前的手动计划/)
+    assert.equal(buildProjectBrief({ ...desktop, sessionId: other }).skipped, 'source-unavailable')
+    quarantineSource(db, { sourceId: 'manual-prior-source' })
+    assert.equal(buildProjectBrief(desktop).skipped, 'source-unavailable')
   })
 } finally {
   fixture.close()

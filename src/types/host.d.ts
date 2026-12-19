@@ -45,6 +45,8 @@ declare module '@deepseek-ai/cordis' {
 
   export interface HttpResponse {
     statusCode: number
+    once?(event: 'close', listener: () => void): void
+    off?(event: 'close', listener: () => void): void
     setHeader?(name: string, value: string): void
     end?(body?: string): void
   }
@@ -62,7 +64,10 @@ declare module '@deepseek-ai/cordis' {
   export interface HttpRoute {
     kind: 'exact' | 'prefix'
     path: string
-    handler(request: HttpRequest, response: HttpResponse): Promise<void> | void
+    /** DSH 0.3.0 起路由可自述宿主层鉴权：anonymous 放行到插件自己的门，required 要求宿主 Peer，deny 一律拒；缺省等价 required。 */
+    auth?: 'anonymous' | 'required' | 'deny'
+    /** 0.3 WebRoute 第三个参数由宿主提供。仅消费 Peer 的生命周期。 */
+    handler(request: HttpRequest, response: HttpResponse, peer?: { readonly signal: AbortSignal }): Promise<void> | void
   }
 
   /** 挂 Web 路由的服务；`register` 返回注销函数，插件卸载时调用。 */
@@ -86,6 +91,7 @@ declare module '@deepseek-ai/cordis' {
     systemPrompt: SystemPromptService
     webServer: WebServerService
     tools: ToolsService
+    psycheEcosystem: import('dsh-psyche-contract').PsycheEcosystemService
   }
 
   /**
@@ -102,8 +108,9 @@ declare module '@deepseek-ai/cordis' {
     tools: ToolsService
     /** 软取服务：宿主没有这个服务时返回 undefined（dsh-mnemon 同款用法）。 */
     get?<T = unknown>(key: string): T | undefined
+    provide?<K extends keyof ServiceMap>(key: K, value: ServiceMap[K]): unknown
     effect(callback: EffectCallback, label?: string): void
-    plugin(plugin: unknown, config?: unknown): void
+    plugin(plugin: unknown, config?: unknown): { dispose: () => Promise<void> }
     inject<K extends keyof ServiceMap>(deps: readonly K[], callback: (ctx: Context & Pick<ServiceMap, K>) => void): void
     on(event: string, listener: (...args: unknown[]) => unknown): () => void
   }
@@ -123,6 +130,7 @@ declare module '@deepseek-ai/dsh-tools' {
     required?: boolean
     items?: unknown
     properties?: Record<string, unknown>
+    additionalProperties?: boolean
   }
 
   export type ToolParameters = Record<string, ToolParameter>
@@ -179,6 +187,7 @@ declare module '@deepseek-ai/schemastery' {
     natural(): Schema<number>
     array<T>(inner: Schema<T>): Schema<T[]>
     const<T>(value: T): Schema<T>
+    union<const T extends string>(options: readonly T[]): Schema<T>
   }
 
   const z: Schemastery
@@ -188,4 +197,73 @@ declare module '@deepseek-ai/schemastery' {
 declare module '@deepseek-ai/dsh-home-paths' {
   /** 宿主数据根目录（插件的 memory 库与 backups 都放在它下面）。 */
   export function resolveDshHome(): string
+}
+
+// Host-supplied services. Only the calls used by Psyche are part of this boundary.
+declare module '@deepseek-ai/dsh-attachment' {
+  type ImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+  export interface ImageAttachmentRef {
+    attachmentId: string
+    mediaType: ImageMediaType
+    bytes: number
+    width: number
+    height: number
+  }
+  export interface AttachmentStore {
+    saveImage(input: { mediaType: ImageMediaType; data: Uint8Array }): Promise<ImageAttachmentRef>
+    readImage(ref: ImageAttachmentRef, signal?: AbortSignal): Promise<{ ref: ImageAttachmentRef; data: Uint8Array }>
+  }
+}
+
+declare module '@deepseek-ai/dsh-llm' {
+  export interface Message {
+    id: string
+    role: 'user'
+    source: { kind: 'user' }
+    content: ({ type: 'text'; text: string } |
+      { type: 'image'; attachment: import('@deepseek-ai/dsh-attachment').ImageAttachmentRef })[]
+  }
+  export type StreamChunk =
+    | { type: 'text-delta'; text: string }
+    | { type: 'usage'; usage: unknown }
+    | { type: 'finish'; reason: { kind: 'stop' | 'tool-calls' | 'max-tokens' | 'aborted' | 'error' } }
+    | { type: 'block-start' | 'block-end' | 'reasoning-delta' | 'tool-call-delta' }
+
+  interface NamedOption { id: string; name: string; description?: string }
+  interface ModelInfo extends NamedOption {
+    provider: string
+    inputModalities?: readonly string[]
+    reasoning?: { efforts: readonly NamedOption[]; defaultEffort?: string }
+  }
+  interface CallConfig { provider: string; model: string; maxTokens?: number }
+  interface CallStream {
+    stream(options: CallConfig & { messages: Message[]; system?: string; signal?: AbortSignal }): AsyncIterable<StreamChunk>
+  }
+  export interface LlmRuntime extends CallStream {
+    listProviders(): NamedOption[]
+    listModels(provider: string): Promise<ModelInfo[]>
+    resolveModelInfo(provider: string, model: string, signal?: AbortSignal): Promise<ModelInfo>
+    prepareCall(config: CallConfig, signal?: AbortSignal): Promise<CallStream & { config: CallConfig }>
+  }
+}
+
+declare module '@deepseek-ai/dsh-agent' {
+  export interface CreateAgentOptions {
+    sessionId: string
+    signal: AbortSignal
+    agentOptions: { maxTokens: number }
+    setup(scope: import('@deepseek-ai/cordis').Context): void
+  }
+  export interface AgentHandle {
+    agent: {
+      readonly id: string
+      readonly session: { readonly id: string }
+      readonly status: 'idle' | 'running'
+      readonly inbox: { readonly hasPending: boolean }
+      followup(message: import('@deepseek-ai/dsh-llm').Message): void
+      cancel(cause: { kind: 'user' }): void
+      whenIdle(): Promise<void>
+    }
+    dispose(): Promise<void>
+  }
 }

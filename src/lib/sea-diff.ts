@@ -25,22 +25,19 @@ export function classifyDiff(prev: SeaVisitSnapshot | null, node: Pick<SeaNode, 
   return null
 }
 
-/** Opaque structure marker; changes whenever the visible data or window changes. */
-export function fingerprint(scene: Pick<SeaScene, 'stats'>): string {
-  const totalArtifacts = Number(scene.stats?.totalArtifacts) || 0
-  const totalEvents = Number(scene.stats?.totalEvents) || 0
-  const to = scene.stats?.span?.to ?? ''
-  return `${totalArtifacts}:${totalEvents}:${to}`
+/** Window-independent marker for this authorized layout and data instance. */
+export function fingerprint(instanceKey: string | null): string | null {
+  return instanceKey ? 'sea-v3:' + instanceKey : null
 }
 
 /**
  * True when the previous snapshot cannot be trusted for this scene.
  * The client should then clear lastVisit and treat the visit as first.
  */
-export function shouldReset(prev: SeaVisitSnapshot | null, scene: Pick<SeaScene, 'instanceKey' | 'diffAvailable' | 'stats'>): boolean {
+export function shouldReset(prev: SeaVisitSnapshot | null, scene: Pick<SeaScene, 'instanceKey' | 'diffAvailable'>): boolean {
   if (!scene.diffAvailable || !scene.instanceKey) return true
   if (!prev) return true
   if (prev.instanceKey !== scene.instanceKey) return true
-  if (!/^\d+:\d+:.+$/.test(prev.fingerprint)) return true
+  if (prev.fingerprint !== fingerprint(scene.instanceKey)) return true
   return false
 }

@@ -104,19 +104,16 @@ export function maskTargetKey(key: string): string {
   return `${label} ***${tail === '' ? '?' : tail}`
 }
 
-/** 额度五行的能力口径：能力存在与否如实写，不因为没做就整类打灰。 */
-export function quotaCapabilityRows(counts: { maxPerHour: number | null; suppressed: number | null } | null): QqSummaryItem[] {
+/** 汇总只读桥接小时限额和抑制计数，分钟及每日设置由联系人策略页提供。 */
+export function quotaCapabilityRows(counts: { maxPerHour: number | null; suppressed: number | null; trusted?: boolean } | null): QqSummaryItem[] {
   const hourly = counts?.maxPerHour
   return [
     {
       label: '每小时发言限制',
-      value: hourly === null || hourly === undefined ? '未配置（基础能力已具备）' : `已启用，上限 ${hourly} 条/小时`,
+      value: counts?.trusted === false ? '运行时未核验'
+        : hourly == null ? '未配置（基础能力已具备）' : `已启用，上限 ${hourly} 条/小时`,
     },
-    { label: '每分钟发言限制', value: '未实现（QQ-UI-4）' },
-    { label: '每日发言限制', value: '未实现（QQ-UI-4）' },
-    { label: '持久化额度', value: '待 QQ-UI-4' },
-    { label: '原子预占与重启恢复', value: '待 QQ-UI-4' },
-    { label: '已抑制条数', value: numberText(counts?.suppressed) },
+    { label: '已抑制条数', value: numberText(counts?.trusted === false ? null : counts?.suppressed) },
   ]
 }
 
@@ -277,10 +274,10 @@ export function collectQqDiagnosticSummary(sources: QqSummarySources): QqSummary
         : quota.maxPerHour === null
           ? '小时限额未配置（能力已具备）'
           : `小时限额 ${quota.maxPerHour} 条`,
-      items: quotaCapabilityRows(untrusted ? { maxPerHour: quota.maxPerHour, suppressed: null } : quota),
+      items: quotaCapabilityRows(quota),
       note: untrusted
         ? '配置未成功应用或桥接未连接时，页面不按磁盘配置宣称额度已生效；抑制条数也无法确认。'
-        : '分钟与每日额度尚未实现；当前只有滚动小时额度。',
+        : '分钟和每日额度可在「联系人策略」查看。',
     })
   }
 
@@ -355,7 +352,7 @@ export function collectQqDiagnosticSummary(sources: QqSummarySources): QqSummary
       ],
       note: !wired
         ? '有规划记录不代表摘要任务真的会跑：当前没有消费摘要任务的 worker，摘要不会自动完成。'
-        : '最近一次规划仅代表入队结论，不代表已完成。',
+        : '最近一次规划仅代表入队结论，不代表已完成。规划发生在两处：绑定后符合条件的新采集，以及宿主启动时的积压恢复——绑定之前采集的消息不会自动重扫。',
     })
   }
 

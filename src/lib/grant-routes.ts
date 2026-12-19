@@ -3,7 +3,7 @@
 // 职责边界（本文件最重要的约束）：
 //   - 这是宿主侧入口，不是模型工具。grantDisclosure 绝不注册进 tools 表，
 //     否则模型可以靠一次工具调用给自己开「公开」权限，授权链就白做了。
-//   - grantedBy 由路由固定写成宿主身份，**不读请求体里的 grantedBy**：
+//   - grantedBy 采用已验证 Owner 公钥的指纹身份，**不读请求体里的 grantedBy**：
 //     模型能填的字段不能作为「谁批准了这次公开」的依据。
 //   - 路由只做 HTTP 形状翻译与错误码映射；内容绑定、一次性核销、事务一致性
 //     全部在 Core 的 grantDisclosure / revokeDisclosureGrant 里完成。
@@ -15,8 +15,7 @@
 import type { HttpRequest, HttpRoute, HttpResponse } from '@deepseek-ai/cordis'
 import type { Core, RevokeDisclosureGrantInput } from 'dsh-psyche-core'
 
-/** 宿主身份：Owner 面板通过本机 Web 服务调用，不是模型工具。 */
-export const HOST_GRANTOR = 'host:owner'
+import { authenticatedOwner } from './owner-http.js'
 
 export interface GrantRouteDeps {
   /** boot 的 promise：路由先等它，避免读到半初始化状态。 */
@@ -68,6 +67,12 @@ function bodyNumber(body: Record<string, unknown>, key: string): number | undefi
  *   GET  /api/psyche/disclosure/grants  只读列出授权事实（审计）
  */
 export function buildGrantRoutes(deps: GrantRouteDeps): HttpRoute[] {
+  const currentOwner = (request: HttpRequest, response: HttpResponse) => {
+    const owner = authenticatedOwner(request)
+    if (owner?.isCurrent()) return owner
+    deps.send(response, 403, { ok: false, code: 'E_OWNER_PROOF_REQUIRED', error: '请验证本机 Owner' })
+    return null
+  }
   const unavailable = (response: HttpResponse): void => {
     deps.send(response, 503, { ok: false, error: deps.unavailable() ?? '记忆引擎还没准备好' })
   }
@@ -117,6 +122,8 @@ export function buildGrantRoutes(deps: GrantRouteDeps): HttpRoute[] {
           return
         }
         try {
+          const owner = currentOwner(request, response)
+          if (!owner) return
           const result = await core.grantDisclosure({
             artifactId: artifactId || undefined,
             revision: bodyNumber(body, 'revision'),
@@ -125,7 +132,7 @@ export function buildGrantRoutes(deps: GrantRouteDeps): HttpRoute[] {
             ttlMs: bodyNumber(body, 'ttlMs'),
             opId: bodyString(body, 'opId') || undefined,
             // 关键：不读 body.grantedBy；授权人只能是宿主。
-            grantedBy: HOST_GRANTOR,
+            grantedBy: owner.id,
           })
           deps.sendJson(response, {
             ok: true,
@@ -139,7 +146,7 @@ export function buildGrantRoutes(deps: GrantRouteDeps): HttpRoute[] {
               expiresAt: result.expiresAt,
               replayed: result.replayed === true,
             },
-            grantedBy: HOST_GRANTOR,
+            grantedBy: owner.id,
             boundary: {
               kind: 'owner-local',
               note: '宿主签发；只授权这一个 Revision 成为 public，不延伸未来修订、Source/Event 或其他 Contact。',
@@ -170,14 +177,16 @@ export function buildGrantRoutes(deps: GrantRouteDeps): HttpRoute[] {
           return
         }
         try {
-          const input: RevokeDisclosureGrantInput = { grantId, revokedBy: HOST_GRANTOR }
+          const owner = currentOwner(request, response)
+          if (!owner) return
+          const input: RevokeDisclosureGrantInput = { grantId, revokedBy: owner.id }
           const result = await core.revokeDisclosureGrant(input)
           deps.sendJson(response, {
             ok: true,
             grantId: result.grantId,
             revokedAt: result.revokedAt,
             alreadyRevoked: result.alreadyRevoked,
-            revokedBy: HOST_GRANTOR,
+            revokedBy: owner.id,
           })
         } catch (error) {
           fail(response, error)
@@ -200,6 +209,7 @@ export function buildGrantRoutes(deps: GrantRouteDeps): HttpRoute[] {
         const rawLimit = url.searchParams.get('limit')
         const limit = rawLimit && Number.isFinite(Number(rawLimit)) ? Number(rawLimit) : undefined
         try {
+          if (!currentOwner(request, response)) return
           const result = await core.listDisclosureGrants({ artifactId, limit })
           deps.sendJson(response, { ok: true, rows: result.rows })
         } catch (error) {
