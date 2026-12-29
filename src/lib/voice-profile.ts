@@ -2,13 +2,13 @@ import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, fstatSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, isAbsolute } from 'node:path'
 import type { EcosystemRuntime } from './ecosystem-runtime.js'
-import { availableLocalVoiceOperation, checkEcosystemVoiceReference, cloneEcosystemVoice, VOICE_CLONE_OPERATION,
+import { localVoiceLease, localVoiceOperation, checkEcosystemVoiceReference, cloneEcosystemVoice, VOICE_CLONE_OPERATION,
   VOICE_REFERENCE_OPERATION, VOICE_MODEL_BINDING, VOICE_UPLOAD_LIMIT } from './ecosystem-voice.js'
 import { VoiceCancellations } from './voice-cancellation.js'
 import { pickVoiceReference } from './voice-reference-picker.js'
 
 export interface VoiceProfileOwner { id: string; signal: AbortSignal }
-type Coordinate = { id: string; instanceId: string }
+type Coordinate = { id: string; instanceId: string; voiceRevision?: unknown }
 type Reference = { file: string; label: string; digest: string; durationMs: number }
 type StoredProfile = {
   daily?: boolean
@@ -19,7 +19,7 @@ type StoredProfile = {
 type PickStatus = { state: 'pending' | 'cancelled' } | { state: 'selected'; reference: Reference } |
   { state: 'failed'; reason: string }
 type Selection = { token: string; owner: VoiceProfileOwner; identity: string; coordinate: Coordinate;
-  stop: AbortController; status: PickStatus; detach(): void }
+  service: ReturnType<typeof localVoiceLease>; stop: AbortController; status: PickStatus; detach(): void }
 
 function sha256(bytes: Buffer) { return createHash('sha256').update(bytes).digest('hex') }
 
@@ -92,10 +92,15 @@ export class VoiceProfiles {
     this.#pick = pick
   }
 
+  #cloneAvailable({ id, instanceId, voiceRevision }: Coordinate) {
+    const current = localVoiceOperation(this.#runtime, id, instanceId, VOICE_CLONE_OPERATION)
+    return !!current && (voiceRevision === undefined || current.revision === voiceRevision)
+  }
+
   view(owner: VoiceProfileOwner, coordinate: Coordinate) {
     const identity = this.#current(owner)
     const profile = readProfile(this.#file)
-    const providerAvailable = availableLocalVoiceOperation(this.#runtime, coordinate.id, coordinate.instanceId, VOICE_CLONE_OPERATION)
+    const providerAvailable = this.#cloneAvailable(coordinate)
     if (!profile) return { revision: null, state: 'empty', providerAvailable }
     if (identity !== profile.identity || owner.id !== profile.ownerId) return { revision: profile.revision, state: 'unavailable', providerAvailable }
     let sample: 'ready' | 'missing' | 'changed' | null = null
@@ -121,14 +126,17 @@ export class VoiceProfiles {
     if (!profile?.daily || profile.state !== 'enabled') return null
     const reference = profile.reference
     if (this.#closed || !reference || profile.modelBinding !== VOICE_MODEL_BINDING || profile.dailyProvider !== coordinate.instanceId || profile.identity !== this.#identity() || profile.ownerId !== this.#principal() ||
-        !availableLocalVoiceOperation(this.#runtime, coordinate.id, coordinate.instanceId, VOICE_CLONE_OPERATION)) {
+        !this.#cloneAvailable(coordinate)) {
       throw new Error('ECOSYSTEM_VOICE_PROFILE_UNAVAILABLE')
     }
-    const generation = this.#generation.signal
+    const service = localVoiceLease(this.#runtime, coordinate.id, coordinate.instanceId, VOICE_CLONE_OPERATION, coordinate.voiceRevision)
+    const generation = AbortSignal.any([this.#generation.signal, service.signal])
     const synthesize = async (text: string, stop: AbortSignal, emit?: import('./ecosystem-voice.js').VoiceFrameSink) => {
       const signal = AbortSignal.any([generation, stop])
       const check = () => {
-        if (signal.aborted || this.daily(coordinate)?.revision !== profile.revision) throw new Error('ECOSYSTEM_TASK_CANCELLED')
+        if (signal.aborted || this.#identity() !== profile.identity || this.#principal() !== profile.ownerId ||
+            readProfile(this.#file)?.revision !== profile.revision) throw new Error('ECOSYSTEM_TASK_CANCELLED')
+        service.check()
       }
       check()
       const bytes = verifiedSample(reference)
@@ -137,7 +145,10 @@ export class VoiceProfiles {
           emit && (async (wave, index, active) => {
             check()
             verifiedSample(reference).fill(0)
-            await emit(wave, index, active)
+            const frameSignal = AbortSignal.any([active, signal])
+            frameSignal.throwIfAborted()
+            await emit(wave, index, frameSignal)
+            frameSignal.throwIfAborted()
             check()
           }))
         check()
@@ -158,18 +169,18 @@ export class VoiceProfiles {
   start(owner: VoiceProfileOwner, coordinate: Coordinate) {
     const identity = this.#current(owner)
     if (this.#selection || this.#pickWork) throw new Error('ECOSYSTEM_VOICE_PROFILE_BUSY')
-    if (!availableLocalVoiceOperation(this.#runtime, coordinate.id, coordinate.instanceId, VOICE_REFERENCE_OPERATION)) {
-      throw new Error('ECOSYSTEM_VOICE_UNAVAILABLE')
-    }
+    const service = localVoiceLease(this.#runtime, coordinate.id, coordinate.instanceId, VOICE_REFERENCE_OPERATION, coordinate.voiceRevision)
     const stop = new AbortController()
     const revoke = () => this.#cancelSelection()
     const timeout = setTimeout(revoke, 120_000)
     timeout.unref()
-    const selection: Selection = { owner, identity, coordinate, stop, token: randomUUID(), status: { state: 'pending' }, detach() {
+    const selection: Selection = { owner, identity, coordinate: { ...coordinate }, service, stop, token: randomUUID(), status: { state: 'pending' }, detach() {
       owner.signal.removeEventListener('abort', revoke)
+      service.signal.removeEventListener('abort', revoke)
       clearTimeout(timeout)
     } }
     owner.signal.addEventListener('abort', revoke, { once: true })
+    service.signal.addEventListener('abort', revoke, { once: true })
     this.#selection = selection
     const work = this.#select(selection)
     this.#pickWork = work
@@ -177,8 +188,8 @@ export class VoiceProfiles {
     return { token: selection.token }
   }
 
-  poll(owner: VoiceProfileOwner, token: unknown) {
-    const selection = this.#owned(owner, token)
+  poll(owner: VoiceProfileOwner, token: unknown, coordinate?: Coordinate) {
+    const selection = this.#owned(owner, token, coordinate)
     const status = selection.status
     if (status.state === 'selected') return { state: status.state, label: status.reference.label, durationMs: status.reference.durationMs }
     if (status.state !== 'pending') this.#cancelSelection()
@@ -192,10 +203,8 @@ export class VoiceProfiles {
 
   save(owner: VoiceProfileOwner, coordinate: Coordinate, body: Record<string, unknown>) {
     const identity = this.#current(owner)
-    const selection = this.#owned(owner, body.token)
-    if (selection.status.state !== 'selected' || selection.coordinate.id !== coordinate.id ||
-        selection.coordinate.instanceId !== coordinate.instanceId || body.referenceAuthorized !== true ||
-        !availableLocalVoiceOperation(this.#runtime, coordinate.id, coordinate.instanceId, VOICE_CLONE_OPERATION)) {
+    const selection = this.#owned(owner, body.token, coordinate)
+    if (selection.status.state !== 'selected' || body.referenceAuthorized !== true || !this.#cloneAvailable(coordinate)) {
       throw new Error('ECOSYSTEM_VOICE_PROFILE_INVALID_REQUEST')
     }
     this.#expect(body.revision)
@@ -216,8 +225,8 @@ export class VoiceProfiles {
       try { unlinkSync(this.#file) } catch { throw new Error('ECOSYSTEM_VOICE_PROFILE_STORE_UNAVAILABLE') }
     } else if (action === 'use-daily' || action === 'preview-only') {
       if (action === 'use-daily') {
-        if (profile.state !== 'enabled' || !profile.reference || owner.id !== this.#principal() ||
-            !availableLocalVoiceOperation(this.#runtime, coordinate.id, coordinate.instanceId, VOICE_CLONE_OPERATION)) {
+        localVoiceLease(this.#runtime, coordinate.id, coordinate.instanceId, VOICE_CLONE_OPERATION, coordinate.voiceRevision)
+        if (profile.state !== 'enabled' || !profile.reference || owner.id !== this.#principal()) {
           throw new Error('ECOSYSTEM_VOICE_PROFILE_UNAVAILABLE')
         }
         verifiedSample(profile.reference).fill(0)
@@ -255,16 +264,18 @@ export class VoiceProfiles {
     const key = this.#previewKey(owner, coordinate, previewId)
     if (key) this.#stopped.check(owner.signal, key)
     if (this.#preview) throw new Error('ECOSYSTEM_VOICE_PROFILE_BUSY')
+    const service = localVoiceLease(this.#runtime, coordinate.id, coordinate.instanceId, VOICE_CLONE_OPERATION, coordinate.voiceRevision)
     const bytes = verifiedSample(profile.reference)
     const stop = new AbortController()
-    const signal = AbortSignal.any([owner.signal, stop.signal])
+    const signal = AbortSignal.any([owner.signal, stop.signal, service.signal, this.#generation.signal])
     const work = cloneEcosystemVoice(this.#runtime, coordinate.id, coordinate.instanceId, bytes, text, signal)
     this.#preview = { owner, coordinate, key, stop, work }
     try {
       const output = await work
-      this.#current(owner)
+      if (signal.aborted || this.#current(owner) !== identity) throw new Error('ECOSYSTEM_TASK_CANCELLED')
       this.#expect(profile.revision)
-      if (signal.aborted) throw new Error('ECOSYSTEM_TASK_CANCELLED')
+      service.check()
+      verifiedSample(profile.reference).fill(0)
       return output
     } finally {
       bytes.fill(0)
@@ -295,12 +306,14 @@ export class VoiceProfiles {
     try {
       const file = await this.#pick(selection.stop.signal)
       if (selection.stop.signal.aborted) return
+      this.#owned(selection.owner, selection.token)
       if (!file) { selection.status = { state: 'cancelled' }; return }
       const sample = readSample(file)
       try {
         const { id, instanceId } = selection.coordinate
         const durationMs = await checkEcosystemVoiceReference(this.#runtime, id, instanceId, sample.bytes, selection.stop.signal)
         if (selection.stop.signal.aborted) return
+        this.#owned(selection.owner, selection.token)
         selection.status = { state: 'selected', reference: { file: sample.file, label: basename(sample.file),
           digest: sha256(sample.bytes), durationMs } }
       } finally { sample.bytes.fill(0) }
@@ -317,11 +330,17 @@ export class VoiceProfiles {
     return identity
   }
 
-  #owned(owner: VoiceProfileOwner, token: unknown) {
+  #owned(owner: VoiceProfileOwner, token: unknown, coordinate?: Coordinate) {
     const identity = this.#current(owner)
     const selection = this.#selection
     if (!selection || selection.identity !== identity || selection.owner.signal !== owner.signal ||
-        selection.owner.id !== owner.id || selection.token !== token) {
+        selection.owner.id !== owner.id || selection.token !== token ||
+        (coordinate && (selection.coordinate.id !== coordinate.id || selection.coordinate.instanceId !== coordinate.instanceId ||
+          (coordinate.voiceRevision !== undefined && coordinate.voiceRevision !== selection.service.revision)))) {
+      throw new Error('ECOSYSTEM_VOICE_PROFILE_SELECTION_EXPIRED')
+    }
+    try { selection.service.check() } catch {
+      this.#cancelSelection()
       throw new Error('ECOSYSTEM_VOICE_PROFILE_SELECTION_EXPIRED')
     }
     return selection

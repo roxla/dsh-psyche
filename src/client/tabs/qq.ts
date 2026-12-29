@@ -377,15 +377,23 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
   const pill = darkPill
   const [providerRevision, rereadProvider] = React.useState(0)
   const { data, error } = useEndpoint<QqAdminView>('/api/psyche/qq', props.stamp + providerRevision)
-  // 暂停只冻结「显示」；数据仍在后台轮询，继续时不丢这段日志。
-  const [paused, setPaused] = React.useState(false)
-  const [frozen, setFrozen] = React.useState(null as QqAdminView['logs'] | null)
-  const [level, setLevel] = React.useState('all' as 'all' | 'info' | 'warn' | 'error')
-  // 运行日志页：关键词过滤与「事件详情」选中项。都只是本地视图状态，不写回任何地方。
-  const [logQuery, setLogQuery] = React.useState('')
-  const [logSelectedSeq, setLogSelectedSeq] = React.useState(null as number | null)
-  // 清屏是纯客户端动作：记下清屏时的最大 seq，只过滤显示，不发请求。
-  const [clearedSeq, setClearedSeq] = React.useState(0)
+  // 同代暂停只冻结显示。切号、停用或重连在首帧就舍弃旧快照，不能只依赖 effect。
+  const accountView = data?.account?.view
+  const initialLogView = {
+    view: accountView, frozen: null as QqAdminView['logs'] | null,
+    level: 'all' as 'all' | 'info' | 'warn' | 'error', logQuery: '',
+    logSelectedSeq: null as number | null, clearedSeq: 0,
+  }
+  const [logView, setLogView] = React.useState(initialLogView)
+  const { frozen, level, logQuery, logSelectedSeq, clearedSeq } =
+    logView.view === accountView ? logView : initialLogView
+  const paused = frozen !== null
+  const updateLogView = (patch: Partial<typeof initialLogView>) => {
+    setLogView((old: typeof initialLogView) => ({ ...(old.view === accountView ? old : initialLogView), ...patch }))
+  }
+  React.useEffect(() => {
+    setLogView((old: typeof initialLogView) => old.view === accountView ? old : initialLogView)
+  }, [accountView])
   // 默认只看连接/授权/计数；日志与诊断收进「高级诊断」，避免同屏两份表格。
   const [showAdvanced, setShowAdvanced] = React.useState(false)
   // 启动指南默认收起：它是排障时才看的分步说明，不是首屏该占位的内容。
@@ -1296,16 +1304,22 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
   }
 
   // QQ-UI-6a 第二批：诊断事件八类只读聚合（每类读一次权威数据源，缺数据标「未接入」）。
-  const [diagSections, setDiagSections] = React.useState(null as null | any[])
-  const [diagNote, setDiagNote] = React.useState('')
+  const diagSeq = React.useRef(0)
+  const [diagRead, setDiagRead] = React.useState(null as null | {
+    view: string | undefined; sections: any[] | null; note: string
+  })
+  const diagSections = diagRead && diagRead.view === accountView ? diagRead.sections : null
+  const diagNote = diagRead && diagRead.view === accountView ? diagRead.note : ''
   const loadDiagnostics = async (): Promise<void> => {
+    const ticket = ++diagSeq.current
     try {
       const body: any = await adminJson('/api/psyche/qq/admin/diagnostics', 'GET')
-      setDiagSections(Array.isArray(body?.sections) ? body.sections : [])
-      setDiagNote('')
+      if (ticket !== diagSeq.current) return
+      if ((body?.accountView ?? null) !== (accountView ?? null)) throw new Error('账号已变化，请重新读取诊断。')
+      setDiagRead({ view: accountView, sections: Array.isArray(body?.sections) ? body.sections : [], note: '' })
     } catch (cause: any) {
-      setDiagSections(null)
-      setDiagNote(cause && cause.message ? cause.message : String(cause))
+      if (ticket !== diagSeq.current) return
+      setDiagRead({ view: accountView, sections: null, note: cause && cause.message ? cause.message : String(cause) })
     }
   }
   const [modelForm, setModelForm] = React.useState(
@@ -1444,8 +1458,13 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
     }
     if (qqSection === 'ops') void loadSnowluma()
     if (qqSection === 'model') void loadModel()
-    if (qqSection === 'events') void loadDiagnostics()
   }, [qqSection])
+
+  React.useEffect(() => {
+    setDiagRead(null)
+    if (qqSection === 'events') void loadDiagnostics()
+    return () => { diagSeq.current += 1 }
+  }, [qqSection, accountView])
 
   // QQ-UI-3b：消费诊断深链带来的对象键——选中同一行、打开抽屉、载入该对象当前规则；
   // 记录里找不到时只报「已不存在」，不新建对象、不猜。
@@ -1479,7 +1498,8 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
   const workspaceFetchedAt = React.useRef(0)
 
   // 诊断事件：只读内存环，seq 游标分页；筛选参数直接交给服务端严格校验。
-  const [diag, setDiag] = React.useState(null as QqDiagnosticPageView | null)
+  const pageEpoch = React.useRef(0)
+  const [diagPage, setDiag] = React.useState(null as { params: string; page: QqDiagnosticPageView } | null)
   const [diagError, setDiagError] = React.useState(null as string | null)
   const [diagLoading, setDiagLoading] = React.useState(false)
   const [filterDirection, setFilterDirection] = React.useState('all')
@@ -1506,56 +1526,53 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
     return params.toString()
   }
 
-  React.useEffect(() => {
-    let alive = true
+  // 首屏和后续页共用一次请求代次。切号、刷新或改筛选时，旧请求无权更新列表、错误或加载状态。
+  const pageParams = diagnosticParams()
+  const diag = diagPage && diagPage.params === pageParams && diagPage.page.accountView === (accountView ?? null)
+    ? diagPage.page : null
+
+  const readDiagnosticPage = async (base: QqDiagnosticPageView | null) => {
+    const epoch = ++pageEpoch.current
     setDiagLoading(true)
-    ownerHttpFetch(`/api/psyche/qq/diagnostics?${diagnosticParams()}`, { headers: { accept: 'application/json' } })
-      .then(async (response: any) => {
-        const body = await response.json().catch(() => null)
-        if (!response.ok) throw new Error(errorMessageOf(body, `HTTP ${response.status}`))
-        if (!Array.isArray(body?.items)) throw new Error('宿主没有提供完整的诊断事件列表')
-        return body as QqDiagnosticPageView
-      })
-      .then((body: QqDiagnosticPageView) => {
-        if (!alive) return
-        setDiag(body)
-        setDiagError(null)
-      })
-      .catch((cause: any) => {
-        if (!alive) return
-        setDiagError(cause && cause.message ? cause.message : String(cause))
-      })
-      .finally(() => {
-        if (alive) setDiagLoading(false)
-      })
-    return () => {
-      alive = false
+    setDiagError(null)
+    try {
+      const params = base ? diagnosticParams(base.nextBefore) : pageParams
+      const response = await ownerHttpFetch(`/api/psyche/qq/diagnostics?${params}`, { headers: { accept: 'application/json' } })
+      const body = await response.json().catch(() => null)
+      if (epoch !== pageEpoch.current) return
+      if (!response.ok) throw new Error(errorMessageOf(body, `HTTP ${response.status}`))
+      if (!Array.isArray(body?.items)) throw new Error('宿主没有提供完整的诊断事件列表')
+      const page: QqDiagnosticPageView = body
+      if (page.accountView !== (accountView ?? null) || (!accountView && page.items.length > 0)) {
+        setDiag(null)
+        throw new Error('账号已变化，请重新读取诊断。')
+      }
+      if (!base) {
+        setDiag({ params: pageParams, page })
+        return
+      }
+      const seen = new Set(base.items.map(item => item.seq))
+      const items = base.items.slice()
+      for (const item of page.items) {
+        if (seen.has(item.seq)) continue
+        seen.add(item.seq)
+        items.push(item)
+      }
+      setDiag({ params: pageParams, page: { ...page, items } })
+    } catch (cause) {
+      if (epoch === pageEpoch.current) setDiagError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      if (epoch === pageEpoch.current) setDiagLoading(false)
     }
-  }, [props.stamp, filterDirection, filterTarget, filterResult, filterContact, filterRoom, filterFrom, filterTo])
+  }
+
+  React.useEffect(() => {
+    void readDiagnosticPage(null)
+    return () => { pageEpoch.current += 1 }
+  }, [props.stamp, accountView, pageParams])
 
   const loadMoreDiagnostics = () => {
-    if (!diag || diag.nextBefore === null || diagLoading) return
-    setDiagLoading(true)
-    ownerHttpFetch(`/api/psyche/qq/diagnostics?${diagnosticParams(diag.nextBefore)}`, { headers: { accept: 'application/json' } })
-      .then(async (response: any) => {
-        const body = await response.json().catch(() => null)
-        if (!response.ok) throw new Error(errorMessageOf(body, `HTTP ${response.status}`))
-        if (!Array.isArray(body?.items)) throw new Error('宿主没有提供完整的诊断事件列表')
-        return body as QqDiagnosticPageView
-      })
-      .then((body: QqDiagnosticPageView) => {
-        setDiag((previous: QqDiagnosticPageView | null) => {
-          if (!previous) return body
-          const seen = new Set(previous.items.map((item: QqDiagnosticEventView) => item.seq))
-          return {
-            ...body,
-            items: previous.items.concat(body.items.filter((item: QqDiagnosticEventView) => !seen.has(item.seq))),
-          }
-        })
-        setDiagError(null)
-      })
-      .catch((cause: any) => setDiagError(cause && cause.message ? cause.message : String(cause)))
-      .finally(() => setDiagLoading(false))
+    if (diag && diag.nextBefore !== null && !diagLoading) void readDiagnosticPage(diag)
   }
 
   const RESULT_LABEL: Record<string, string> = {
@@ -1592,13 +1609,7 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
   // 正在读的那一行就丢了。这里在暂停/恢复的瞬间记下 scrollTop，暂停态渲染后再放回去。
   const togglePause = () => {
     logScrollTop.current = logScrollerRef.current?.scrollTop ?? 0
-    if (paused) {
-      setPaused(false)
-      setFrozen(null)
-    } else {
-      setPaused(true)
-      setFrozen(data?.logs ?? [])
-    }
+    updateLogView({ frozen: paused ? null : data?.logs ?? [] })
   }
   React.useEffect(() => {
     if (!paused) return
@@ -3257,7 +3268,7 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
             {
               value: level,
               'aria-label': '日志级别',
-              onChange: (event: any) => setLevel(event.target.value),
+              onChange: (event: any) => updateLogView({ level: event.target.value }),
             },
             h('option', { value: 'all' }, '全部级别'),
             h('option', { value: 'info' }, 'info'),
@@ -3267,7 +3278,7 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
           h('button', { type: 'button', onClick: togglePause }, paused ? '继续' : '暂停滚动'),
           h('input', {
             value: logQuery,
-            onChange: (event: any) => setLogQuery(event.target.value),
+            onChange: (event: any) => updateLogView({ logQuery: event.target.value }),
             placeholder: '搜索日志内容',
             'aria-label': '搜索日志内容',
           }),
@@ -3276,7 +3287,10 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
             {
               type: 'button',
               id: 'lb-log-clear',
-              onClick: () => setClearedSeq(logs.reduce((max: number, item: QqAdminView['logs'][number]) => Math.max(max, item.seq), 0)),
+              onClick: () => updateLogView({
+                logSelectedSeq: null,
+                clearedSeq: logs.reduce((max: number, item: QqAdminView['logs'][number]) => Math.max(max, item.seq), clearedSeq),
+              }),
             },
             '清空当前视图',
           ),
@@ -3324,7 +3338,7 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
                     {
                       key: item.seq,
                       id: `lb-log-row-${item.seq}`,
-                      onClick: () => setLogSelectedSeq(logSelectedSeq === item.seq ? null : item.seq),
+                      onClick: () => updateLogView({ logSelectedSeq: logSelectedSeq === item.seq ? null : item.seq }),
                       style: {
                         display: 'grid',
                         gridTemplateColumns: '62px 42px minmax(0, 1fr)',
@@ -4379,12 +4393,13 @@ function QqAdminTab(props: { stamp: number; onNavigate?: (tab: string) => void }
 
 // v29.198：对象列表从「高级诊断 → QQ 工作区」提到首屏。
 // 之前默认视图里既看不到对象清单，也没有任何历史入口——用户点开管理页找不到「我的对象」。
-const accountView = data?.account?.view
 const previousAccountView = React.useRef(undefined as string | undefined)
 React.useEffect(() => {
   const previous = previousAccountView.current
   previousAccountView.current = accountView
   if (previous === undefined || previous === accountView) return
+  setDiagOpenSeq(null)
+  setDiagRestoreSeq(null)
   closeObjectHistory()
   openingSeq.current += 1
   openingHandle.current = ''

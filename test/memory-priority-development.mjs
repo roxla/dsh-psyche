@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { Core, openDatabase, memoryPriorities, setMemoryPriority, PreStepInjector, RuntimeInputStore,
+import { Core, openDatabase, searchPersonalMemories, memoryPriorities, setMemoryPriority, PreStepInjector, RuntimeInputStore,
   reviewSimilarMemories, mergeArtifacts, recentRecallUse, setRecallUse, rankPersonalUse, recordRecallResponse, cleanupRecallRuns, searchFts } from 'dsh-psyche-core'
 
 import { observeRecallResponse } from '../dist/lib/host-usage.js'
@@ -66,6 +66,14 @@ try {
   const scope = { surface: 'personal', platform: 'desktop' }
   const hits = searchFts(db, term, { scope })
   assert.equal(hits.length, 3)
+  const search = text => searchPersonalMemories(db, text)
+  assert.deepEqual(new Set(search('  海盐计划 ').map(x => x.artifactId)), new Set(hits.map(x => x.artifactId)))
+  assert.equal(search('保留日志。1').length, 0, 'no lookup through source text')
+  for (const bad of ['', '  ', null, 1, {}, 'a'.repeat(81), '海盐\0', 'a\nb']) {
+    assert.throws(() => search(bad), /INVALID_MEMORY_QUERY/)
+  }
+  for (const text of ['%', '_', "' OR 1=1 --"]) assert.deepEqual(search(text), [])
+  assert.equal(db.get('SELECT count(*) n FROM memory_priority_events').n, 0)
   const select = (query = term, maxChars = 800, surface = scope) => new PreStepInjector({
     db, runtimeInputs: new RuntimeInputStore(), maxItems: 1, maxChars,
   }).inject({ id: 'test' }, [{ role: 'user', content: query }], { turn: 1, step: 0 },
@@ -130,6 +138,7 @@ try {
   const [second] = setRecallUse(db, { eventId: recentRecallUse(db)[0].eventId, confirmed: true }, owner, () => true)
   assert.equal(rankPersonalUse(db, hits)[0].artifactId, artifactId)
   await core.forget({ artifactId })
+  assert.ok(!search(term).some(row => row.artifactId === artifactId))
   assert.deepEqual(recentRecallUse(db), [])
   assert.throws(() => setRecallUse(db, { eventId: second.eventId, confirmed: false }, owner, () => true), /REVISION_CONFLICT/)
   cleanupRecallRuns(db, { now: new Date(Date.now() + 32 * 86_400_000) })
@@ -161,6 +170,10 @@ try {
   const query = ['--owner', osId, '--qq-account', '20001']
   const privateTarget = ['--contact', '30001']
   const groupTarget = ['--group', '50001']
+  const personalMatches = search(shared)
+  assert.equal(personalMatches.length, 2)
+  assert.ok(personalMatches.every(row => memoryPriorities(db, row.artifactId)[0]?.eligible === false))
+  assert.ok(personalMatches.every(row => Object.keys(row).sort().join(',') === 'artifactId,revision,statement'))
   const expected = { private: [], group: [] }
   for (const account of ['20001', '20002']) {
     for (const surface of ['private', 'group']) {
@@ -182,6 +195,7 @@ try {
       }
     }
   }
+  assert.deepEqual(search(shared), personalMatches, 'QQ group and direct messages stay out of desktop results')
   for (const [target, ids] of [[privateTarget, expected.private], [groupTarget, expected.group]]) {
     const result = cli(...query, ...target)
     assert.equal(result.status, 0, result.stderr)
@@ -205,6 +219,14 @@ try {
   const missing = spawnSync(process.execPath, ['tools/psyche-memory.mjs', 'similar', '--data-dir', empty])
   assert.equal(missing.status, 2)
   assert.equal(existsSync(join(empty, 'memory.sqlite3')), false)
+  const created = []
+  for (let i = 0; i < 22; i++) created.push(await addReviewFact('按字面匹配 Local_SQL% 序号 ' + i))
+  const listed = search('local_SQL%')
+  assert.equal(listed.length, 20)
+  assert.deepEqual(listed.map(r => r.artifactId), search('Local_SQL%').map(r => r.artifactId))
+  assert.ok(listed.every(row => created.includes(row.artifactId)))
+  assert.deepEqual(search('LocalXSQL%'), [])
+  console.log('Personal search PASS: current evidence, literal, scoped, read only, limited')
   console.log('Similar memory review PASS: owner, account, peer, room, revocation and read-only database')
   console.log('Recall use PASS: v63 rollback, retry, binding, model text, owner feedback, decay, revocation, expiry')
   assert.equal(memoryPriorities(db).length, 0)

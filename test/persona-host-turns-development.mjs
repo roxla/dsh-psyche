@@ -23,7 +23,7 @@ import { speechLevels } from '../packages/pet/dist/speech-levels.js'
 import { personaPresence } from '../dist/lib/persona-presence.js'
 import { WebActivityExecution } from '../dist/lib/web-activity.js'
 import { openDesktopStickerLibrary } from '../dist/lib/desktop-sticker-library.js'
-import { apply as applyVoice } from '../packages/voice/dist/plugin.js'
+import { apply as applyVoice, createVoiceParticipant } from '../packages/voice/dist/plugin.js'
 import { createWindowsVoiceProvider, inspectPcmWave } from '../packages/voice/dist/index.js'
 
 let bound = true
@@ -400,6 +400,68 @@ try {
   }
   assert.equal((await dispatch(route.path, 'POST', { action: 'set-persona-playback', ...grant(true) })).status, 403)
   assert.equal((await call('set-persona-playback', grant(true))).body.error, 'ECOSYSTEM_VOICE_UNAVAILABLE')
+  // One activation, one uninterrupted media capability, two recognizer revisions.
+  const { manifest } = createVoiceParticipant()
+  manifest.permissions.push({ name: 'settings.write', scope: 'local-config' })
+  manifest.contributes['x-psyche.capabilities'].push({
+    ...PSYCHE_PROTOCOLS.settings, id: manifest.id + '.settings', name: 'settings',
+    spec: { operations: ['read', 'write'], fields: [{ key: 'alternate', type: 'boolean', label: '备用引擎' }] },
+  })
+  const changing = Promise.withResolvers()
+  const finishWrite = Promise.withResolvers()
+  let alternate = false
+  const replaceable = runtime.service.register({ manifest, activate() {
+    return { async invoke({ operation, input }) {
+      const engines = [{ name: alternate ? 'alternate' : 'original', culture: 'zh-CN' }]
+      if (operation === 'voice-list') return { voices: engines }
+      if (operation === 'voice-recognizers') return { recognizers: engines }
+      if (operation === 'read') return { alternate }
+      if (operation === 'write') {
+        alternate = input.value
+        changing.resolve()
+        await finishWrite.promise
+        return null
+      }
+      throw new Error('unexpected media operation')
+    } }
+  } })
+  const provider = () => runtime.list().find(item => item.id === replaceable.registrationId)
+  await runtime.authorize(provider().id, provider().revision)
+  const grantMedia = async () => {
+    assert.equal((await call('set-persona-playback', grant(true))).status, 200)
+    assert.equal((await call('set-persona-recording', grant(true))).status, 200)
+  }
+  try {
+    await grantMedia()
+    assert.equal(pet().personaVoice, 'original')
+    assert.equal(pet().personaRecognizer, 'original')
+    const previous = port.recordingSignal()
+    const expired = AbortSignal.abort()
+    await assert.rejects(runtime.writeSetting(provider().id, provider().instanceId, provider().revision, 'alternate', true, expired),
+      /ECOSYSTEM_OWNER_RESULT_EXPIRED/)
+    assert.equal(previous.aborted, false)
+    const update = runtime.writeSetting(provider().id, provider().instanceId, provider().revision, 'alternate', true)
+    await Promise.race([changing.promise, update])
+    const interrupted = previous.aborted && !port.playbackAvailable()
+    await assert.rejects(runtime.setPersonaMedia(pet().id, pet().instanceId, 'recording', pet().revision, true,
+      new AbortController().signal), /ECOSYSTEM_REVISION_CONFLICT/)
+    finishWrite.resolve()
+    await update
+    assert.equal(interrupted, true, 'revoke before a provider can replace the engine')
+    assert.equal(port.recordingSignal(), null)
+    assert.equal(pet().personaVoice, null)
+    assert.equal(pet().personaRecognizer, null)
+    assert.equal(pet().personaAccess, true)
+    await grantMedia()
+    assert.equal(previous.aborted, true)
+    assert.equal(pet().personaVoice, 'alternate')
+    assert.equal(pet().personaRecognizer, 'alternate')
+  } finally {
+    finishWrite.resolve()
+    await replaceable.dispose()
+  }
+  assert.equal(port.playbackAvailable(), false)
+  assert.equal(port.recordingSignal(), null)
   followup = Promise.withResolvers()
   if (desktopCommand) desktopCommand({ action: 'send', text: '桌宠独立对话' })
   else port.start('桌宠独立对话')

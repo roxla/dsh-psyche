@@ -14,9 +14,13 @@
 
 import type { Message, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { randomUUID } from 'node:crypto'
+import type { Db } from './adapter.js'
+import { CODE, PsycheError } from './errors.js'
+import { observeRecallResponse } from './host-usage.js'
+import { bindMemoryTransport, transportAdmission } from './transport-admission.js'
 import type { DigestRoute, DigestSummarizer, DigestSummary, DigestWorkerInput } from './digest-worker.js'
 import type { RunBudgetedActivity } from 'dsh-psyche-core'
-import { internalUsageId, modelBudgetEstimate, modelBudgetMeasured } from './self-usage.js'
+import { StreamUsage, internalUsageId, modelBudgetEstimate, modelBudgetMeasured } from './self-usage.js'
 
 /** 一篇摘要的输出上限。评审第 11 轮指定，改它要走评审。 */
 export const DIGEST_SUMMARY_MAX_TOKENS = 1024
@@ -58,12 +62,13 @@ interface DigestUsageAttempt {
 
 export interface DigestSummarizerOptions {
   readonly stream: DigestStreamLike
+  readonly admission?: { db: Db; current: () => boolean }
   readonly maxTokens?: number
   readonly signal?: AbortSignal
   readonly activityBudget?: RunBudgetedActivity
   readonly beforeDispatch?: () => void
   readonly beginUsage?: (attempt: DigestUsageAttempt) => void
-  readonly recordUsage?: (receipt: DigestUsageAttempt & { usage: unknown }) => void
+  readonly recordUsage?: (receipt: DigestUsageAttempt & { usage: unknown; dispatchUnconfirmed?: boolean; unverifiedZero?: boolean }) => void
   readonly warnUsage?: () => void
 }
 
@@ -127,45 +132,106 @@ export function parseDigestSummary(raw: unknown, route: DigestRoute): DigestSumm
 /** 生产摘要器：一次流式调用 → 拼正文 → 解析 → 校验。 */
 export function createDigestSummarizer(options: DigestSummarizerOptions): DigestSummarizer {
   const maxTokens = options.maxTokens ?? DIGEST_SUMMARY_MAX_TOKENS
-  return async (input, route) => {
+  return async (input, route, recheck) => {
     options.signal?.throwIfAborted()
     let runId: string | undefined
     const at = Date.now()
     const material = renderDigestMaterial(input)
+    // An exception after the transport consumed its ticket is not proof
+    // of non-delivery. Keep this fact across admission retries and the
+    // enclosing budget transaction (which may itself roll back).
+    let handedOff = false
+    let terminal = false
     const request = async () => {
       const receipt = { id: internalUsageId(runId, input.jobId), at, model: route.model, provider: route.provider, purpose: 'digest' as const }
-      const stream = () => options.stream.stream({
+      const payload: Parameters<DigestStreamLike['stream']>[0] = {
         provider: route.provider, model: route.model, system: DIGEST_SUMMARY_SYSTEM,
         messages: [{ id: randomUUID() as Message['id'], role: 'user', source: { kind: 'user' },
           content: [{ type: 'text', text: material }] }], maxTokens,
         ...(options.signal === undefined ? {} : { signal: options.signal }),
-      })
+      }
+      let binding: ReturnType<typeof bindMemoryTransport> | undefined
+      if (options.admission) {
+        if (!recheck) throw new PsycheError(CODE.finalCheck, '摘要作业缺少素材复核')
+        const gate = transportAdmission(options.stream)
+        // This payload is built here. The cancellation signal remains live.
+        for (const message of payload.messages) {
+          for (const part of message.content) Object.freeze(part)
+          Object.freeze(message.content)
+          Object.freeze(message.source)
+          Object.freeze(message)
+        }
+        Object.freeze(payload.messages)
+        Object.freeze(payload)
+        const admission = options.admission
+        binding = bindMemoryTransport(gate, admission.db, payload,
+          () => admission.current() && transportAdmission(options.stream) === gate, recheck, result => {
+            if (result !== 'rejected') handedOff = true
+          })
+      }
       let text = ''
-      let usage: unknown = null
+      const meter = new StreamUsage(result => {
+        try {
+          options.recordUsage?.({ ...receipt, usage: result.usage, unverifiedZero: result.unverifiedZero,
+            dispatchUnconfirmed: binding ? !handedOff : !result.dispatched })
+        } catch { options.warnUsage?.() }
+      })
       let finished = false
       try {
         try { options.beginUsage?.(receipt) } catch { options.warnUsage?.() }
-        for await (const chunk of stream()) {
+        let attributed = false
+        const source = options.stream.stream(payload)
+        const output = binding ? observeRecallResponse(source, () => { attributed = true },
+          () => options.warnUsage?.(), binding.attemptFor) : source
+        for await (const chunk of output) {
+          // StreamUsage settles at the first finish. Do not read past a
+          // failed finish or allow a trailing frame to validate a stopped stream.
+          if (finished) {
+            finished = false
+            break
+          }
+          // Cancellation can race the pending read. Account for the frame
+          // already received, without accepting its text or polling again.
+          meter.observe(chunk)
+          if (options.signal?.aborted) break
           if (chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
-          if (chunk.type === 'usage') usage = chunk.usage
-          if (chunk.type === 'finish') finished = chunk.reason.kind === 'stop'
+          if (chunk.type === 'finish') {
+            terminal = true
+            if (chunk.reason?.kind !== 'stop') break
+            finished = true
+          }
+        }
+        if (binding && !binding.accepted()) throw new PsycheError(CODE.finalCheck, '摘要缺少发送准入回执')
+        if (binding && finished && text.trim() && !attributed) {
+          throw Object.assign(new Error('摘要无法核对响应来源'), { code: 'digest-response-unattributed' })
         }
       } finally {
-        try { options.recordUsage?.({ ...receipt, usage }) } catch { options.warnUsage?.() }
+        try { meter.settle() }
+        finally { binding?.close() }
       }
-      return { text, usage, finished }
+      return { text, usage: meter.usage, finished }
     }
     if (!options.activityBudget) options.beforeDispatch?.()
-    const { text, finished } = options.activityBudget
-      ? await options.activityBudget('model-call', options.signal ?? new AbortController().signal, request, {
-        prepare: options.beforeDispatch,
-        onDispatch: id => { runId = id },
-        modelReservation: modelBudgetEstimate(route.model, Buffer.byteLength(material) + Buffer.byteLength(DIGEST_SUMMARY_SYSTEM), maxTokens),
-        outcome: ({ usage }) => {
-          const modelUsage = modelBudgetMeasured(route.model, at, usage)
-          return modelUsage ? { state: 'consumed', modelUsage } : { state: 'unknown' }
-        },
-      }) : await request()
+    let response: Awaited<ReturnType<typeof request>>
+    try {
+      const result = options.activityBudget
+        ? await options.activityBudget('model-call', options.signal ?? new AbortController().signal, request, {
+          prepare: options.beforeDispatch,
+          onDispatch: id => { runId = id },
+          modelReservation: modelBudgetEstimate(route.model, Buffer.byteLength(material) + Buffer.byteLength(DIGEST_SUMMARY_SYSTEM), maxTokens),
+          outcome: ({ usage }) => {
+            const modelUsage = modelBudgetMeasured(route.model, at, usage)
+            return modelUsage ? { state: 'consumed', modelUsage } : { state: 'unknown' }
+          },
+        }) : await request()
+      options.signal?.throwIfAborted()
+      if (!result.finished && !terminal) throw new Error('digest-model-incomplete')
+      response = result
+    } catch (error) {
+      if (!handedOff || (error as { code?: string } | null)?.code === 'digest-response-unattributed') throw error
+      throw Object.assign(new Error('摘要发送结果待核'), { code: 'digest-dispatch-unresolved' })
+    }
+    const { text, finished } = response
     if (!finished) throw new Error('digest-model-incomplete')
     return parseDigestSummary(extractDigestJson(text), route)
   }

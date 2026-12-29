@@ -3,7 +3,7 @@ import { generateKeyPairSync } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import { EcosystemOwner } from '../dist/lib/ecosystem-owner.js'
-import { OwnerHttpAuthority } from '../dist/lib/owner-http.js'
+import { authenticatedOwner, OwnerHttpAuthority } from '../dist/lib/owner-http.js'
 import { AdminTokenHolder } from '../dist/lib/qq-admin-auth.js'
 import { createOwnerHttpClient, ownerRequestProof } from '../tools/lib/owner-http-client.mjs'
 
@@ -81,6 +81,47 @@ try {
   assert.equal((await write()).status, 200)
   assert.equal(handshakes, 1)
   assert.equal(calls, 2)
+  // A failed durable cancellation must not keep the previous browser
+  // generation alive, skip other revocations, or publish a late result.
+  now += 60_001
+  const bootstrap = await client.session('bootstrap')
+  assert.ok(bootstrap && await client.session() === token)
+  const entered = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  auth.register({ kind: 'exact', path: '/api/psyche/panel', async handler(request, response) {
+    entered.resolve(authenticatedOwner(request))
+    await resume.promise
+    response.end('{"late":true}')
+  } })
+  const pending = client.call('/api/psyche/panel', { token })
+  const active = await entered.promise
+  const oldProof = signed()
+  const revoked = []
+  const removeFailure = auth.onLogout(() => { throw new Error('durable cancellation unavailable') })
+  auth.onLogout(id => revoked.push(id))
+  const lock = current => client.call('/api/psyche/owner/logout', { method: 'POST', body: {}, token: current })
+  const failed = await lock(token)
+  resume.resolve()
+  const late = await pending
+  assert.equal(failed.status, 503)
+  assert.equal(failed.body.error.code, 'E_OWNER_LOGOUT_UNAVAILABLE')
+  assert.equal(late.status, 403, 'in-flight result must expire even on partial logout')
+  assert.equal(late.body.error.code, 'E_OWNER_RESULT_EXPIRED')
+  assert.ok(active.signal.aborted && !active.isCurrent())
+  assert.deepEqual(revoked, [owner.principalId])
+  assert.ok(auth.currentToken('owner') === null && auth.currentToken('bootstrap') === null)
+  assert.equal((await call(signed())).status, 403)
+  const fresh = await client.session()
+  assert.ok(fresh !== token && (await client.session('bootstrap')) !== bootstrap)
+  const stale = await send(target, 'POST', {}, { 'content-type': 'application/json',
+    'x-psyche-owner-proof': oldProof, 'x-psyche-admin': fresh })
+  assert.equal(stale.body.error.code, 'E_OWNER_PROOF_REJECTED')
+  assert.equal(handled, 256)
+  removeFailure()
+  assert.equal((await lock(fresh)).status, 200)
+  assert.deepEqual(revoked, [owner.principalId, owner.principalId])
+  auth.close()
+  console.log('Owner partial logout PASS: pending result, both sessions, proof rotation and authenticated retry')
   console.log('Owner capacity development PASS: authenticated backpressure, nonce expiry, replay guard and retained session')
 } finally {
   globalThis.performance = actualClock

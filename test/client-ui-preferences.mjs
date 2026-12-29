@@ -267,11 +267,15 @@ ok('C4 history page describes browsing without a memory ID',
   collect(memoryHistoryUi.tree, n => typeof n.type === 'string').some(n => textOf(n).includes('记忆 ID 留空时')))
 memoryHistoryUi.unmount()
 ok('UI-2b memory exposes conclusion search', Boolean(find(memUi.tree, n => n.props?.['aria-label'] === '搜索记忆结论')))
+const localSearch = () => find(memUi.tree, n => n.type === 'button' && textOf(n) === '搜索本地记忆')
+ok('local memory search does not enumerate on an empty query', localSearch()?.props.disabled)
 eq('UI-2b memory defaults to five conclusions', collect(memUi.tree, n => n.props?.className === 'lb-memory-item').length, 5)
 ok('UI-2b memory keeps proposal owner boundary', Boolean(find(memUi.tree, n => n.type?.name === 'ProposalsTab')))
 const search = find(memUi.tree, n => n.props?.['aria-label'] === '搜索记忆结论')
 search.props.onChange({ target: { value: 'SQLite' } })
 memUi.render()
+eq('memory search caps input at 80 characters', search.props.maxLength, 80)
+ok('local search is an explicit action', Boolean(localSearch()))
 eq('UI-2b memory search filters conclusions', collect(memUi.tree, n => n.props?.className === 'lb-memory-item').length, 1)
 search.props.onChange({ target: { value: '不存在的词' } })
 memUi.render()
@@ -280,6 +284,16 @@ memUi.unmount()
 const emptyMemory = mount(memNode.type, { ...memNode.props, data: { ...memData, salience: [] } })
 ok('UI-4 memory empty state', collect(emptyMemory.tree, n => typeof n.type === 'string').some(n => textOf(n) === '还没有可展示的记忆结论。'))
 emptyMemory.unmount()
+for (const [transport, enabled, wording] of [
+  ['local-only', true, '仅本地召回'], ['per-attempt', true, '以本轮记忆回执为准'],
+  [undefined, true, '尚未确认'], ['per-attempt', false, '自动召回已关闭'],
+]) {
+  const data = { ...memData, memoryTransport: transport, behavior: { injection:enabled, capture:false } }
+  const tab = mount(memNode.type, { ...memNode.props, data })
+  const note = textOf(find(tab.tree, n => n.props?.['data-dsh-part'] === 'memory-mode'))
+  ok('memory mode is explicit ' + wording, note?.includes(wording) && note.includes('自动采集已关闭'))
+  tab.unmount()
+}
 nav.open('mood')
 const moodNode = find(nav.page.render(), n => n.type?.name === 'MoodTab')
 const moodUi = mount(moodNode.type, moodNode.props)

@@ -15,6 +15,6 @@
   "bin": { "psyche-voice": "./dist/cli.js" },
   "scripts": { "build": "tsc -p tsconfig.json", "typecheck": "tsc -p tsconfig.json --noEmit" },
   "devDependencies": { "dsh-psyche-contract": "workspace:*" },
-  "engines": { "node": ">=24.9.0", "dsh": "0.2.2-rc.5 || 0.3.0-rc.2" },
+  "engines": { "node": ">=24.9.0", "dsh": "0.2.2-rc.5 || 0.3.0-rc.2 || 0.3.0-rc.5" },
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
 }

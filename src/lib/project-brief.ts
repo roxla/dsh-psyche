@@ -54,16 +54,48 @@ type BriefDatabase = Pick<Db, 'get' | 'all'>
 /** Only a successful manual handoff in this binding selects a desktop branch.
  * Use insertion order so equal timestamps or clock adjustments cannot switch it back.
  * Evidence checks apply to the selected head. Never fall through to another branch on denial. */
-export function sessionProjectBranch(db: BriefDatabase, binding: Pick<ActiveProjectBinding, 'bindingId' | 'projectId'>): string {
-  return db.get<{ branchKey: string }>(
-    `SELECT c.branch_key AS branchKey FROM digest_jobs j
+function branchSelection(db: BriefDatabase, binding: Pick<ActiveProjectBinding, 'bindingId' | 'projectId'>) {
+  return db.get<{ branchKey: string; digestId: string }>(
+    `SELECT c.branch_key AS branchKey, d.digest_id AS digestId FROM digest_jobs j
       JOIN session_digests d ON d.job_id=j.job_id
       JOIN checkpoint_revisions r ON r.origin_digest_id=d.digest_id
       JOIN project_checkpoints c ON c.checkpoint_id=r.checkpoint_id
       WHERE j.binding_id=? AND c.project_id=? AND j.mode='manual' AND j.status='succeeded'
         AND r.generator='manual-v1' ORDER BY r.rowid DESC LIMIT 1`,
     [binding.bindingId, binding.projectId],
-  )?.branchKey ?? ''
+  )
+}
+
+export function sessionProjectBranch(db: BriefDatabase, binding: Pick<ActiveProjectBinding, 'bindingId' | 'projectId'>): string {
+  return branchSelection(db, binding)?.branchKey ?? ''
+}
+
+// A session that returns to ordinary chat has a new authorization boundary.
+// Binding rows survive unbind and archive. Timestamps can coincide or move backwards.
+export function lastProjectExit(db: BriefDatabase, sessionId: string, platform: string) {
+  return db.get<{ bindingId: string; endedAt: string }>(
+    `SELECT binding_id AS bindingId, unbound_at AS endedAt FROM project_session_bindings
+      WHERE persona_id='main' AND platform=? AND session_ref=? AND unbound_at IS NOT NULL
+      ORDER BY rowid DESC LIMIT 1`, [platform, sessionId]) ?? null
+}
+
+/** Capture the project scope even when no brief fits in this step. */
+export function captureStepProject(db: Db, sessionId: string, platform: string): () => boolean {
+  const read = () => readActiveProjectBinding(db, sessionId, 'main', platform)
+  const { binding, branch, exit } = db.transaction(() => {
+    const binding = read()
+    return { binding, branch: binding ? branchSelection(db, binding) : undefined,
+      exit: binding ? null : lastProjectExit(db, sessionId, platform) }
+  }, { deferred: true })
+  return () => {
+    const current = read()
+    if (!binding) return !current && lastProjectExit(db, sessionId, platform)?.bindingId === exit?.bindingId
+    if (!current) return false
+    if (current.projectId !== binding.projectId || current.bindingId !== binding.bindingId ||
+        current.generation !== binding.generation) return false
+    const selected = branchSelection(db, current)
+    return selected?.branchKey === branch?.branchKey && selected?.digestId === branch?.digestId
+  }
 }
 
 function skipped(reason: ProjectBriefSkipReason): ProjectBriefResult {

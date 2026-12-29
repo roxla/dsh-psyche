@@ -127,6 +127,7 @@ interface Entry {
   verifyBundle?: () => boolean
   activate: PsycheParticipant['activate']
   revision: number
+  mediaVersion?: { revision: number; stop: AbortController }
   activation: Activation | null
   retirement: { activation: Activation; channelPending: boolean; work: Promise<void> | null } | null
   draining: Promise<void> | null
@@ -635,9 +636,9 @@ export class EcosystemRuntime {
       if (providers.length !== 1) throw new Error('ECOSYSTEM_VOICE_UNAVAILABLE')
       const [provider] = providers
       const voiceActivation = provider.activation!
-      const available = voiceActivation.availability.get(protocolKey(media))!
+      const lifetime = this.mediaLifetime(provider.id, voiceActivation.id, provider.revision)
       const permit = new AbortController()
-      const signal = AbortSignal.any([permit.signal, grant.signal, owner, voiceActivation.controller.signal, available.signal])
+      const signal = AbortSignal.any([permit.signal, grant.signal, owner, lifetime])
       const engines = kind === 'playback' ? (await readEcosystemVoices(this, provider.id, voiceActivation.id, signal)).voices
         : await readEcosystemRecognizers(this, provider.id, voiceActivation.id, signal)
       if (signal.aborted || activation.personaShare !== grant || entry.revision !== revision || !this.#current(entry, activation)) {
@@ -878,14 +879,18 @@ export class EcosystemRuntime {
     if (!field) throw new Error('ECOSYSTEM_INVALID_FIELD')
     if (field.readOnly) throw new Error('ECOSYSTEM_SETTING_READ_ONLY')
     const value = settingValue(field, rawValue)
+    const checkOwner = () => {
+      if (ownerSignal?.aborted || !ownerCurrent()) throw new Error('ECOSYSTEM_OWNER_RESULT_EXPIRED')
+    }
+    checkOwner()
     const hadChannel = entry.descriptor.permissions.includes('channel.qq') &&
       this.#public(entry, activation, PSYCHE_PROTOCOLS.channel)
     entry.writePending = true
     const writingRevision = ++entry.revision
+    // The provider may replace its engine before resolving write(). Invalidate
+    // dependent audio first and prevent new leases until the write settles.
+    entry.mediaVersion?.stop.abort()
     const store = field.persistent ? this.#options.profileSettings : undefined
-    const checkOwner = () => {
-      if (ownerSignal?.aborted || !ownerCurrent()) throw new Error('ECOSYSTEM_OWNER_RESULT_EXPIRED')
-    }
     let saved = false
     try {
       const save = store ? () => {
@@ -1058,13 +1063,19 @@ export class EcosystemRuntime {
 
   // A media capability may disappear and return within one activation. Callers
   // holding derived data must retire it with the original availability period.
-  mediaLifetime(id: string, instanceId: string): AbortSignal {
+  mediaLifetime(id: string, instanceId: string, revision?: number): AbortSignal {
     const { entry, activation } = this.#active(id, instanceId)
     const protocol = PSYCHE_PROTOCOLS.media
     this.#checkPublicPermission(entry, protocol)
     const permit = activation.availability.get(protocolKey(protocol))
     if (!permit || permit.signal.aborted || !this.#public(entry, activation, protocol)) throw new Error('ECOSYSTEM_ACTIVATION_EXPIRED')
-    return AbortSignal.any([activation.controller.signal, permit.signal])
+    const signals = [activation.controller.signal, permit.signal]
+    if (revision !== undefined) {
+      if (entry.revision !== revision || entry.writePending) throw new Error('ECOSYSTEM_REVISION_CONFLICT')
+      entry.mediaVersion ??= { revision, stop: new AbortController() }
+      signals.push(entry.mediaVersion.stop.signal)
+    }
+    return AbortSignal.any(signals)
   }
 
   async invokePublic(id: string, instanceId: string, protocol: PsycheProtocol, operation: string,
@@ -1376,6 +1387,14 @@ export class EcosystemRuntime {
   }
 
   #changed(): void {
+    // A settings change can replace the recognizer within one activation.
+    for (const entry of this.#entries.values()) {
+      const previous = entry.mediaVersion
+      if (previous && previous.revision !== entry.revision) {
+        delete entry.mediaVersion
+        previous.stop.abort()
+      }
+    }
     this.#options.changed?.()
   }
 }

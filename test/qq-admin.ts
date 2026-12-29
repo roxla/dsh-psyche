@@ -103,6 +103,20 @@ const flush = async () => {
   eq('B14 恢复事件的重复上报同样被去重', buffer.size, before)
 }
 
+// 多个桥共用一个有界缓冲，只有不含账号业务的宿主事件可跨视图。
+{
+  const logs = new QqLogBuffer(5)
+  logs.push('info', 'config')
+  logs.push('warn', 'previous', new Date(), { object: 'old' }, 'bridge:1')
+  logs.push('info', 'current', new Date(), {}, 'bridge:2')
+  logs.push('error', 'late', new Date(), {}, 'bridge:1')
+  logs.push('info', 'unbound', new Date(), {}, null)
+  eq('按桥和账号代次读取，不混入迟到的旧记录', logs.snapshot('bridge:2').map(x => x.message), ['config', 'current'])
+  eq('无账号只返回宿主级记录', logs.snapshot().map(x => x.message), ['config'])
+  eq('新桥同代次也不能读取旧桥', logs.snapshot('other:2').map(x => x.message), ['config'])
+  ok('账号视图标识不进入日志正文或可见字段', !JSON.stringify(logs.snapshot('bridge:1')).includes('bridge:1'))
+}
+
 // ── C. Ring buffer ──────────────────────────────────────────────────────────
 {
   const buf = new QqLogBuffer()

@@ -1,12 +1,13 @@
 import { VoiceCancellations } from './voice-cancellation.js'
 import type { EcosystemRuntime } from './ecosystem-runtime.js'
-import { availableLocalVoiceOperation, localVoiceInput, cloneEcosystemVoice, transcribeEcosystemVoice, VOICE_CLONE_OPERATION,
+import { localVoiceOperation, localVoiceInput, cloneEcosystemVoice, transcribeEcosystemVoice, VOICE_CLONE_OPERATION,
   VOICE_TRANSCRIBE_OPERATION, VOICE_UPLOAD_CHUNK, VOICE_UPLOAD_LIMIT } from './ecosystem-voice.js'
 
 interface Upload {
   id: string
   participant: string
   instanceId: string
+  revision: number
   microphoneKey?: string
   purpose: 'transcribe' | 'clone'
   input: string
@@ -42,7 +43,9 @@ export class VoicePreviewUpload {
     if (typeof input !== 'string' || !input.trim() || input.includes('\0') || (purpose === 'clone'
       ? referenceAuthorized !== true || [...input.trim()].length > 72
       : input.length > 200)) throw new Error('ECOSYSTEM_VOICE_INVALID_REQUEST')
-    if (!availableLocalVoiceOperation(this.#runtime, id, instanceId, purpose === 'clone' ? VOICE_CLONE_OPERATION : VOICE_TRANSCRIBE_OPERATION)) {
+    const operation = purpose === 'clone' ? VOICE_CLONE_OPERATION : VOICE_TRANSCRIBE_OPERATION
+    const revision = localVoiceOperation(this.#runtime, id, instanceId, operation)?.revision
+    if (revision === undefined || (body.voiceRevision !== undefined && body.voiceRevision !== revision)) {
       throw new Error('ECOSYSTEM_VOICE_UNAVAILABLE')
     }
     // A live recording belongs to the recognizer selected before capture.
@@ -52,13 +55,14 @@ export class VoicePreviewUpload {
     if (this.#upload || this.#work) {
       const existing = this.#upload
       if (existing && !existing.processing && existing.owner === owner && existing.id === uploadId && existing.participant === id &&
-          existing.instanceId === instanceId && existing.microphoneKey === microphoneKey && existing.purpose === purpose && existing.input === input && existing.bytes.length === size) {
+          existing.instanceId === instanceId && existing.revision === revision && existing.microphoneKey === microphoneKey &&
+          existing.purpose === purpose && existing.input === input && existing.bytes.length === size) {
         return { uploadId, received: existing.received }
       }
       throw new Error('ECOSYSTEM_VOICE_BUSY')
     }
-    const lifetime = this.#runtime.mediaLifetime(id, instanceId)
-    const upload: Upload = { id: uploadId, participant: id, instanceId, microphoneKey, purpose, input, owner, bytes: Buffer.alloc(size),
+    const lifetime = this.#runtime.mediaLifetime(id, instanceId, revision)
+    const upload: Upload = { id: uploadId, participant: id, instanceId, revision, microphoneKey, purpose, input, owner, bytes: Buffer.alloc(size),
       received: 0, stop: new AbortController(), processing: false, detach: () => {
         owner.removeEventListener('abort', revoke)
         lifetime.removeEventListener('abort', revoke)
@@ -134,7 +138,9 @@ export class VoicePreviewUpload {
   }
 
   #current(upload: Upload): boolean {
-    return upload.microphoneKey === undefined || this.#sameInput(upload.participant, upload.instanceId, upload.microphoneKey)
+    const operation = upload.purpose === 'clone' ? VOICE_CLONE_OPERATION : VOICE_TRANSCRIBE_OPERATION
+    return localVoiceOperation(this.#runtime, upload.participant, upload.instanceId, operation)?.revision === upload.revision &&
+      (upload.microphoneKey === undefined || this.#sameInput(upload.participant, upload.instanceId, upload.microphoneKey))
   }
 
   #owned(owner: AbortSignal, id: unknown): Upload {

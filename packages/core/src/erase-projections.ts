@@ -37,6 +37,14 @@ function affectedBy(roots: string): string {
     JOIN checkpoint_references ref ON ref.digest_id=a.id
     JOIN checkpoint_revisions r USING(checkpoint_id,revision)
     WHERE r.origin_digest_id IS NOT NULL
+  -- Legacy closeout inherited the previous revision's next steps implicitly.
+  -- A scrubbed digest keeps the edge discoverable on proof and retry.
+  UNION SELECT r.origin_digest_id FROM affected_digests a
+    JOIN checkpoint_revisions prev ON prev.origin_digest_id=a.id
+    JOIN checkpoint_revisions r ON r.checkpoint_id=prev.checkpoint_id AND r.revision=prev.revision+1
+    JOIN session_digests d ON d.digest_id=r.origin_digest_id
+    JOIN digest_jobs j ON j.job_id=d.job_id
+    WHERE j.algorithm_version='dev-closeout-v1' AND (r.next_steps_json<>'[]' OR d.body_json='{}')
 )`
 
 }

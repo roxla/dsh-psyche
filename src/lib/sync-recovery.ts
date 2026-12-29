@@ -83,6 +83,7 @@ interface UserFact {
   seq: number
   time: number
   text: string
+  textTruncated?: boolean
   messageId: string | null
 }
 
@@ -125,6 +126,7 @@ export function isRealUserMessage(event: unknown): UserFact | null {
     seq,
     time,
     text: classified.text,
+    textTruncated: classified.textTruncated,
     messageId: classified.messageId,
   }
 }
@@ -253,7 +255,7 @@ export class GhostSyncHost {
         kind: 'message',
         text: candidate.text,
         at: new Date(candidate.time).toISOString(),
-        metadata: { dsh: { recovered: true, turnStartSeq: turn.seq } },
+        metadata: { dsh: { recovered: true, turnStartSeq: turn.seq, textTruncated: candidate.textTruncated } },
       })
       if (result && result.replayed) this.#stats.replayed += 1
       else this.#stats.recovered += 1

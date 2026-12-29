@@ -4,11 +4,54 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { Db } from './adapter.js'
 import { Core } from './store.js'
+import { growthCandidateContentHash } from './growth-confirmation.js'
 import { requestExternalSourceDeletion } from './external-source.js'
 import { claimErase, completeErase, eraseProofDigest, eraseSourceContent, eraseStatusOf } from './external-source-erase.js'
 
 const by = 'os:restore'
 const digest = (value: string) => createHash('sha256').update(value).digest('hex')
+
+const growthDecisions = `SELECT confirmation_id, candidate_id, persona_id, decision, decided_by,
+  decided_at, content_hash, scope, evidence_count, sources_hash, created_at FROM growth_confirmations`
+
+// Keep the original ledger prefix. Replay a missing confirm only together with its
+// withdrawal, inside the staging transaction. Never copy live memory text.
+function replayGrowthDecision(previous: DatabaseSync, db: Db, candidateId: string): void {
+  const journal = growthDecisions + ' WHERE candidate_id=? ORDER BY rowid'
+  const original = previous.prepare(journal).all(candidateId)
+  const staged = db.all(journal, [candidateId])
+  const last = original.at(-1)
+  const sequence = original.map(row => row.decision).join(',')
+  if (!last || (sequence !== 'reject' && sequence !== 'confirm,withdraw') ||
+      staged.length > original.length || staged.some((row, i) => JSON.stringify(row) !== JSON.stringify(original[i]))) {
+    throw new Error('E_RESTORE_GROWTH_HISTORY_CONFLICT')
+  }
+  const candidate = db.get(`SELECT status, statement FROM growth_candidates
+    WHERE candidate_id=? AND persona_id='main'`, [candidateId])
+  const status = last.decision === 'reject' ? 'rejected' : 'withdrawn'
+  const expectedStatus = staged.length === original.length ? status : staged.length ? 'confirmed' : 'proposed'
+  if (candidate?.status !== expectedStatus) throw new Error('E_RESTORE_GROWTH_STATE_CONFLICT')
+  const snapshot = growthCandidateContentHash(db, candidateId)
+  const redacted = candidate.statement === '' && staged.length === original.length &&
+    previous.prepare('SELECT statement FROM growth_candidates WHERE candidate_id=?').get(candidateId)?.statement === ''
+  for (const row of original) {
+    if (row.persona_id !== 'main' || row.sources_hash !== snapshot.sourcesHash ||
+        row.evidence_count !== snapshot.evidenceCount || (!redacted && row.content_hash !== snapshot.hash)) {
+      throw new Error('E_RESTORE_GROWTH_CONTENT_MISMATCH')
+    }
+  }
+  if (staged.length === original.length) return
+  for (const row of original.slice(staged.length)) {
+    db.run(`INSERT INTO growth_confirmations
+      (confirmation_id, candidate_id, persona_id, decision, decided_by, decided_at,
+       content_hash, statement, scope, evidence_count, sources_hash, created_at)
+      VALUES (?, ?, 'main', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [row.confirmation_id, candidateId, row.decision, row.decided_by, row.decided_at,
+       row.content_hash, candidate.statement, row.scope, row.evidence_count, row.sources_hash, row.created_at])
+  }
+  db.run('UPDATE growth_candidates SET status=?, updated_at=? WHERE candidate_id=?',
+    [status, last.decided_at, candidateId])
+}
 
 /** Only open the staged copy for writing. The live database stays read-only here. */
 export function replayRestorePrivacy(current: string, staged: string, records: Set<string>): void {
@@ -25,7 +68,27 @@ export function replayRestorePrivacy(current: string, staged: string, records: S
       db.transaction(() => {
         const forgotten = [...records].filter(key => key.startsWith('forget:')).map(key => key.slice(7))
         if (forgotten.length) Core.replayForgotten(db, forgotten)
+        if ([...records].some(key => key.startsWith('growth-decision:'))) {
+          for (const row of previous.prepare(`${growthDecisions}
+            WHERE persona_id='main' AND decision IN ('reject','withdraw') ORDER BY rowid`).iterate()) {
+            replayGrowthDecision(previous, db, String(row.candidate_id))
+          }
+        }
         for (const key of records) {
+          if (key.startsWith('restrict:') || key.startsWith('secret:')) {
+            const artifactId = key.slice(key.indexOf(':') + 1)
+            Core.replayDisclosure(db, artifactId, key.startsWith('secret:') ? 'secret' : 'restricted')
+            continue
+          }
+          if (key.startsWith('growth-revoke:')) {
+            const proof = previous.prepare(`SELECT args_hash,source,created_at,finished_at FROM operations
+              WHERE op_id=? AND tool='growth-revoke' AND persona_id='main' AND status='ok'`).get(key)
+            if (!proof) throw new Error('E_RESTORE_GROWTH_PROOF_MISSING')
+            native.prepare(`INSERT INTO operations(op_id,persona_id,tool,args_hash,status,source,created_at,finished_at)
+              VALUES(?,'main','growth-revoke',?,'ok',?,?,?) ON CONFLICT(op_id) DO NOTHING`)
+              .run(key, proof.args_hash, proof.source, proof.created_at, proof.finished_at)
+            continue
+          }
           if (!key.startsWith('withdraw:')) continue
           const sourceId = key.slice('withdraw:'.length)
           const identity = `SELECT kind,provenance,content_sha256,scope,scope_ref FROM external_sources WHERE source_id=?`
@@ -73,7 +136,7 @@ export function replayRestorePrivacy(current: string, staged: string, records: S
   }
 }
 
-export function privacyRecords(dir: string): Set<string> {
+export function privacyRecords(dir: string, inspectArchive = false): Set<string> {
   const rows = new Set<string>()
   const file = join(dir, 'memory.sqlite3')
   if (!existsSync(file)) return rows
@@ -87,6 +150,37 @@ export function privacyRecords(dir: string): Set<string> {
         AND revision=(SELECT MAX(revision) FROM artifact_revisions h WHERE h.artifact_id=r.artifact_id)`).iterate()) {
         rows.add('forget:' + row.artifact_id)
       }
+    }
+    // A live restriction is relevant if a previous revision was more permissive.
+    // An incoming head may already be more restrictive, even in its first revision.
+    if (tables.has('artifact_revisions') &&
+        db.prepare("SELECT 1 FROM pragma_table_info('artifact_revisions') WHERE name='disclosure'").get()) {
+      for (const row of db.prepare(`SELECT artifact_id, disclosure, state FROM artifact_revisions r
+        WHERE revision=(SELECT MAX(revision) FROM artifact_revisions h WHERE h.artifact_id=r.artifact_id)
+          AND (? OR (r.disclosure<>'public' AND r.state NOT IN ('forgotten','retracted','deprecated','superseded')
+            AND EXISTS (SELECT 1 FROM artifact_revisions p WHERE p.artifact_id=r.artifact_id
+              AND p.revision<r.revision AND (p.disclosure='public' OR
+                (p.disclosure='restricted' AND r.disclosure='secret')))))`).iterate(Number(inspectArchive))) {
+        const inactive = ['forgotten','retracted','deprecated','superseded'].includes(String(row.state))
+        if (inactive || row.disclosure === 'secret') rows.add('secret:' + row.artifact_id)
+        if (row.disclosure === 'restricted' || (inspectArchive && (inactive || row.disclosure === 'secret'))) {
+          rows.add('restrict:' + row.artifact_id)
+        }
+      }
+    }
+    if (tables.has('growth_confirmations')) {
+      for (const row of db.prepare(`${growthDecisions}
+        WHERE persona_id='main' AND decision IN ('reject','withdraw')`).iterate()) {
+        const candidate = db.prepare('SELECT status FROM growth_candidates WHERE candidate_id=? AND persona_id=?')
+          .get(row.candidate_id, row.persona_id)
+        const expected = row.decision === 'reject' ? 'rejected' : 'withdrawn'
+        if (candidate?.status !== expected) throw new Error('E_RESTORE_GROWTH_STATE_CONFLICT')
+        rows.add('growth-decision:' + digest(JSON.stringify(row)))
+      }
+    }
+    if (tables.has('operations')) {
+      for (const row of db.prepare(`SELECT op_id FROM operations WHERE op_id GLOB 'growth-revoke:*'
+        AND persona_id='main' AND tool='growth-revoke' AND status='ok'`).iterate()) rows.add(String(row.op_id))
     }
     if (tables.has('topic_follow_events')) {
       for (const row of db.prepare(`SELECT artifact_id, revision FROM topic_follow_events t

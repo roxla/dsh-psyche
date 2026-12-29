@@ -79,7 +79,7 @@ const EVENTS = {
     // 第 161 轮：非空媒体与引用的真实形状（同一行 2 张图片 + 1 个文件）。
     { seq: 4, at: '2026-11-28T09:31:00.000Z', direction: 'in', platform: 'qq', target: 'private', contactRef: '17**22', roomRef: null, result: 'delivered', errorCode: null, quote: 'applied', media: [{ type: 'image', count: 2 }, { type: 'file', count: 1 }], textLength: 40 },
   ],
-  nextBefore: null,
+  nextBefore: 4, accountView: 'view-1',
   matched: 4,
 }
 
@@ -99,7 +99,7 @@ const answer = url => {
   if (url.includes('/api/psyche/qq')) {
     return {
       ok: true, enabled: true, connection: 'connected',
-      account: { uinMasked: '1****', nickname: 'x', online: true },
+      account: { uinMasked: '1****', nickname: 'x', online: true, view: 'view-1' },
       allowFrom: { ownerConfigured: true, ownerMasked: '1****', extraCount: 0, extraMasked: [], groupsCount: 0, groupsMasked: [] },
       counts: { received: 0, delivered: 0, sendErrors: 0, rejected: 0, rejectReplies: 0, rateLimitedDrops: 0, rejectSendErrors: 0, outOfScopeDrops: 0, contactSuppressed: 0 },
       activity: { lastHeartbeatAt: null, lastMessageAt: null, lastSentAt: null },
@@ -247,6 +247,119 @@ ok('Enter 展开群聊行', byId(fresh.qq.render(), 'lb-diag-detail-6') !== null
 summary.props.onKeyDown({ key: 'x', preventDefault() {} })
 fresh.qq.render()
 ok('其他键不触发展开', byId(fresh.qq.render(), 'lb-diag-detail-6') !== null)
+
+// 六、诊断分页。刷新期间确实会先按原视图请求，账号面板返回新代次后再请求一次。
+const paging = await harness()
+const pageRequest = async (pattern) => {
+  await paging.p.settle()
+  const i = paging.p.requests.findIndex(r => pattern.test(r.url))
+  if (i < 0) throw Error('missing request ' + pattern)
+  return paging.p.requests.splice(i, 1)[0]
+}
+const older = async () => {
+  buttonByText(paging.qq.render(), '加载更早').props.onClick()
+  return pageRequest(/diagnostics\?.*before=/)
+}
+const page = (seq, view, nextBefore = null) => ({ ...EVENTS, accountView: view, nextBefore,
+  items: [{ ...EVENTS.items[0], seq }] })
+const ids = () => collect(paging.qq.render(), n => n.props?.id?.startsWith?.('lb-diag-summary-'))
+  .map(row => Number(row.props.id.slice('lb-diag-summary-'.length)))
+const loading = () => Boolean(find(paging.qq.render(), n => n.props?.role === 'status' && flat(n) === '读取中…'))
+const firstPage = () => pageRequest(/\/qq\/diagnostics\?limit=50(?!&before=)/)
+const refreshPanel = async view => {
+  paging.qq.props = { ...paging.qq.props, stamp: (paging.qq.props.stamp ?? 0) + 1 }
+  paging.qq.render()
+  const request = await firstPage()
+  const panel = answer('/api/psyche/qq')
+  panel.account.view = view
+  await paging.p.reply(await pageRequest(/\/api\/psyche\/qq$/), panel)
+  paging.qq.render()
+  return request
+}
+byId(paging.qq.render(), 'lb-diag-summary-7').props.onClick()
+const oldPage = await older()
+const staleFirstPage = await refreshPanel('view-2')
+ok('账号切换时清除旧事件', !byId(paging.qq.render(), 'lb-diag-summary-7'))
+const pageOne = await firstPage()
+await paging.p.reply(staleFirstPage, page(6, 'view-1'))
+ok('旧首屏到达不提前结束新请求', loading() && ids().length === 0)
+await paging.p.reply(pageOne, page(7, 'view-2', 7))
+eq('新首屏成功并结束加载', [ids(), loading()], [[7], false])
+ok('切号后即使事件号相同也不自动展开详情', !byId(paging.qq.render(), 'lb-diag-detail-7'))
+await paging.p.reply(oldPage, page(2, 'view-1'))
+eq('旧账号迟到分页不拼入新列表', ids(), [7])
+
+const normal = await older()
+ok('正常翻页沿用首屏游标', normal.url.endsWith('&before=7'))
+const more = page(6, 'view-2', 6)
+more.items.unshift({ ...EVENTS.items[0] })
+more.items.push({ ...more.items[1] })
+await paging.p.reply(normal, more)
+eq('同账号正常翻页，跨页和单页内重复项均只显示一次', ids(), [7, 6])
+byId(paging.qq.render(), 'lb-diag-summary-7').props.onKeyDown({ key: 'Enter', preventDefault() {} })
+const staleFailure = await older()
+const refreshed = await refreshPanel('view-2')
+await paging.p.reply(staleFailure, {}, 502)
+ok('同号刷新时旧分页失败不能清除新加载状态或显示错误', loading() && !deepText(paging.qq.render()).includes('诊断读取失败'))
+await paging.p.reply(refreshed, page(7, 'view-2', 7))
+eq('同号刷新只保留新首屏', ids(), [7])
+ok('同号刷新保留键盘展开详情', byId(paging.qq.render(), 'lb-diag-detail-7'))
+const staleSuccess = await older()
+await paging.p.reply(await refreshPanel('view-2'), page(10, 'view-2', 10))
+await paging.p.reply(staleSuccess, page(3, 'view-2'))
+eq('同号刷新后旧分页成功不追加', ids(), [10])
+const preFilter = await older()
+const target = find(paging.qq.render(), n => n.type === 'select' && deepText(n).includes('全部目标'))
+target.props.onChange({ target: { value: 'private' } })
+paging.qq.render()
+eq('改筛选后即刻隐藏旧页', ids(), [])
+const filtered = await firstPage()
+ok('首屏重新提交有效筛选', filtered.url.endsWith('&target=private'))
+await paging.p.reply(filtered, page(12, 'view-2', 12))
+preFilter.reject(new Error('OLD_NETWORK_ERROR'))
+await paging.p.settle()
+ok('旧筛选异步异常不污染新结果', !deepText(paging.qq.render()).includes('OLD_NETWORK_ERROR') && ids()[0] === 12)
+await paging.p.reply(await older(), page(1, 'view-1'))
+ok('分页账号视图错位时隐藏旧页并提示重新读取', ids().length === 0 && deepText(paging.qq.render()).includes('账号已变化'))
+await paging.p.reply(await refreshPanel('view-2'), page(99, undefined))
+ok('缺失账号视图的事件不能展示', !ids().length && deepText(paging.qq.render()).includes('账号已变化'))
+await paging.p.reply(await refreshPanel('view-2'), page(15, 'view-2'))
+eq('重新读取后恢复，最后一页关闭翻页入口', [ids(), buttonByText(paging.qq.render(), '加载更早')], [[15], null])
+
+// 七、诊断汇总的回执可能在账号切换或下一次读取之后才到。
+const race = await harness()
+const reload = async () => {
+  buttonByText(race.qq.render(), '重新读取').props.onClick()
+  await race.p.settle()
+  const index = race.p.requests.findLastIndex(r => r.url.endsWith('/qq/admin/diagnostics'))
+  if (index < 0) throw Error('diagnostic refresh missing')
+  return race.p.requests.splice(index, 1)[0]
+}
+const response = (view, title) => ({ ok: true, accountView: view,
+  sections: [{ id: 'digest', state: 'warn', title: '自动摘要', summary: title, items: [] }] })
+const first = await reload()
+const second = await reload()
+await race.p.reply(second, response('view-1', 'CURRENT_PLAN'))
+await race.p.reply(first, response('view-1', 'LATE_PLAN'))
+ok('同一账号乱序返回时只显示较新结果', deepText(race.qq.render()).includes('CURRENT_PLAN') && !deepText(race.qq.render()).includes('LATE_PLAN'))
+const stale = await reload()
+race.qq.props = { ...race.qq.props, stamp: (race.qq.props.stamp ?? 0) + 1 }
+race.qq.render()
+await race.p.settle()
+const index = race.p.requests.findIndex(r => r.url === '/api/psyche/qq')
+if (index < 0) throw Error('account refresh missing')
+const next = answer('/api/psyche/qq')
+next.account.view = 'view-2'
+await race.p.reply(race.p.requests.splice(index, 1)[0], next)
+ok('切号后立即隐藏原汇总', !/CURRENT_PLAN|LATE_PLAN/.test(deepText(race.qq.render())))
+await race.p.settle()
+const currentLoad = await reload()
+await race.p.reply(currentLoad, response('view-2', 'NEW_PLAN'))
+await race.p.reply(stale, response('view-1', 'OLD_PLAN'))
+ok('切号前的回执不能覆盖新账号汇总', deepText(race.qq.render()).includes('NEW_PLAN') && !deepText(race.qq.render()).includes('OLD_PLAN'))
+const mismatch = await reload()
+await race.p.reply(mismatch, response('view-1', 'WRONG_SCOPE'))
+ok('服务端代次错位时拒绝展示并可重新读取', !deepText(race.qq.render()).includes('WRONG_SCOPE') && deepText(race.qq.render()).includes('账号已变化'))
 
 console.log(`\n[qq-diagnostics-readable] ${passed} 通过 / ${failures.length} 失败`)
 if (failures.length) {

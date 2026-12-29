@@ -1,12 +1,13 @@
-import { bigramText, searchFts, type FtsHit, type FtsSearchOptions, type FtsScope } from './fts.js'
+import { bigramText, searchConstrainedFts, searchFts, type FtsHit, type FtsSearchOptions, type FtsScope } from './fts.js'
 import type { Db } from './adapter.js'
+import { periodicBackupHits } from './recall-period.js'
 import { resolveDiaryDate } from './diary-store.js'
 
 const MAX_VARIANTS = 6
 const MAX_ALIAS_GROUPS = 32
 const MAX_ALIASES_PER_GROUP = 6
 const MAX_ALIAS_LENGTH = 80
-const NEGATION = /不|无|未|非|没|禁止|不得|别再|别把|别提|别说|别查|别用|别找|别记|别算|并非|\b(?:no|not|never|cannot|without|except)\b/iu
+const NEGATION = /不|无|未|非|没|禁止|严禁|不得|别再|别把|别提|别说|别查|别用|别找|别记|别算|并非|\b(?:no|not|never|cannot|without|except)\b/iu
 const QUESTION_CONSTRAINT = /改成|更正|改口|改为|换成|纠正|记错|说错|搞错|弄错|写错|打错|算了|作废|而是|取消|撤回|仅|只|除|以前|之后|之前|至少|至多|直到|必须|限定|所有|每次|分别/u
 // A later clause can qualify an earlier name without being part of that name.
 const HISTORICAL_CLAUSE = /当时|最初|曾经|从前|原先|原来(?:的|叫|是|用)|旧称|旧名|曾用名|已(?:经)?(?:过期|失效|废弃|停用|更换|改名)/u
@@ -181,9 +182,50 @@ export function matchesUncoveredClause(statement: string, missing: readonly stri
   })
 }
 
+// Keep the actor, condition, polarity and complete action together. A rule
+// against bypassing approval does not grant permission after approval.
+const POLICY = /^([\p{Script=Han}A-Za-z0-9_-]{2,56}?)(禁止|严禁|不得|不允许|不准|不能|不可以|可以|允许|能否)([\p{Script=Han}]{2,40})$/u
+const AFTER = /(?:即使|即便)?(?:在)?(?:经|获得|通过)?(审批|批准|审核|获批|授权|确认)(?:通过)?(?:之|以)?后(?:也|仍然|仍|才)?$/u
+const WITHOUT = /(?:未经|未获|未通过|跳过|绕过|越过|不经)(审批|批准|审核|授权|确认)$/u
+const BYPASS = /^(?:未经|未获|未通过|跳过|绕过|越过|不经)(审批|批准|审核|授权|确认)/u
+
+function policyClause(text: string) {
+  const parts = POLICY.exec(text)
+  if (!parts) return
+  const [, actor, verb, tail] = parts
+  const after = AFTER.exec(actor)
+  const before = WITHOUT.exec(actor)
+  const bypass = BYPASS.exec(tail)
+  if ((after && before) || (bypass && (after || before))) return
+  const subject = actor.slice(0, (after ?? before)?.index ?? actor.length)
+  const condition = (after ?? before ?? bypass)?.[1]
+  const denied = verb.startsWith('不') || verb === '禁止' || verb === '严禁'
+  if (subject.length < 2 || subject.length > 40 || (!denied && !condition)) return
+  const action = tail.slice(bypass?.[0].length ?? 0)
+    .replace(/^(?:就|擅自)?(?:直接)?(?:执行|进行)?(?=\p{Script=Han}{2})/u, '')
+  if (action.length < 2 || action.length > 24) return
+  const gate = condition === '授权' || condition === '确认' ? condition : condition ? '审批' : undefined
+  return { subject, action, denied, gate, approved: !!after, question: verb === '能否' }
+}
+
+function policyHits(db: Db, query: string, options: FtsSearchOptions & { limit: number }): FtsHit[] | undefined {
+  const asked = policyClause(query.replace(/吗?\?$/u, '').replace(/。$/u, ''))
+  if (!asked) return
+  return searchConstrainedFts(db, asked.subject + ' ' + asked.action, options, raw => {
+    const statement = canonical(raw).replace(/[。!]$/u, '')
+    const rule = policyClause(statement)
+    if (!rule || rule.question || rule.subject !== asked.subject || rule.action !== asked.action) return false
+    if (!asked.question && rule.denied !== asked.denied) return false
+    return rule.approved === asked.approved && (!asked.gate || rule.gate === asked.gate)
+  })
+}
+
 export function searchExpandedRecall(db: Db, text: string, options: FtsSearchOptions & { limit: number },
-  aliases: readonly (readonly string[])[], automatic = false, scoped: readonly ScopedRecallAliases[] = []): { hits: FtsHit[]; coverage: ReadonlyMap<string, ReadonlySet<number>>; clauses?: readonly string[]; excludedTopic?: string } {
+  aliases: readonly (readonly string[])[], automatic = false, scoped: readonly ScopedRecallAliases[] = []): { hits: FtsHit[]; coverage: ReadonlyMap<string, ReadonlySet<number>>; clauses?: readonly string[]; excludedTopic?: string; constrained?: boolean } {
   if (automatic && withdrawsRecall(text)) return { hits: [], coverage: new Map() }
+  const normalized = canonical(text)
+  const constrained = policyHits(db, normalized, options) ?? periodicBackupHits(db, normalized, options)
+  if (constrained) return { hits: constrained, coverage: new Map(), constrained: true }
   const groups = aliases.slice(0, MAX_ALIAS_GROUPS)
   for (const group of scoped.slice(0, MAX_ALIAS_GROUPS)) {
     if (group && applies(group, options.scope)) groups.push(group.terms)

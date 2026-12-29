@@ -22,6 +22,7 @@ import {
   bindSession,
   ensureProject,
   readCheckpoint,
+  readCheckpointRevision,
   saveCheckpoint,
   unbindSession,
 } from '../packages/core/dist/project-handoff-store.js'
@@ -176,6 +177,30 @@ await test('绑定幂等：同会话同项目重复绑定返回原行，不同�
     )
   } finally {
     f.close()
+  }
+})
+
+await test('超长同前缀分支独立，长编号不会解析为另一个检查点', async () => {
+  const { db, close } = await setup()
+  try {
+    ensureProject(db, { projectId: 'p1', canonicalName: '长分支' })
+    bindSession(db, { bindingId: 'b1', projectId: 'p1', platform: 'desktop', sessionRef: 's1', grantGeneration: 'g1' })
+    const save = (branchKey: string, seq: number) => saveCheckpoint(db, {
+      projectId: 'p1', bindingId: 'b1', branchKey, fromSeq: seq, toSeq: seq,
+      algorithmVersion: 'v1', digest: { bodyJson: '{}' }, revision: revisionInput('任务 ' + seq),
+    })
+    const common = 'b'.repeat(154)
+    const first = save(common + 'x', 1)
+    const second = save(common + 'y', 2)
+    assert.notEqual(first.checkpointId, second.checkpointId)
+    assert.equal(readCheckpointRevision(db, second)?.branchKey, common + 'y')
+    assert.equal(save(common + 'x', 3).checkpointId, first.checkpointId)
+    assert.equal(readCheckpointRevision(db, first)?.revision?.currentGoal, '任务 1')
+    const exact = save('c'.repeat(113), 4)
+    assert.equal(exact.checkpointId.length, 120)
+    assert.equal(readCheckpointRevision(db, { checkpointId: exact.checkpointId + 'x', revision: 1 }), null)
+  } finally {
+    close()
   }
 })
 

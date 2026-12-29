@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { Db } from './adapter.js'
 import type { MemoryAccess } from './qq-memory-access.js'
 import type { RunBudgetedActivity } from 'dsh-psyche-core'
-import { modelBudgetEstimate, modelBudgetMeasured, recordSelfCall, type UsageCategory, type UsageWriter } from './self-usage.js'
+import { StreamUsage, modelBudgetEstimate, modelBudgetMeasured, recordSelfCall, type UsageCategory, type UsageWriter } from './self-usage.js'
 
 export interface HostUsageOptions {
   sessionId?: string
@@ -62,48 +62,68 @@ export function hostUsageIdentity(options: HostUsageOptions, input: {
 }
 
 export async function* observeHostUsage<T>(stream: AsyncIterable<T>, options: HostUsageOptions, identity: UsageIdentity,
-  getDb: () => Db | null, warn: () => void, enteredHost?: () => boolean, writer?: UsageWriter): AsyncGenerator<T> {
+  getDb: () => Db | null, warn: () => void, enteredHost?: () => boolean, writer?: UsageWriter,
+  registerBegin?: (begin: () => void) => void): AsyncGenerator<T> {
   const id = `host:${randomUUID()}`
   const at = Date.now()
   const { model, provider, purpose } = options
   const attempt = { id, at, model: model ?? '', provider, purpose: purpose ?? 'chat', ...identity }
-  let usage: unknown = null
-  let observed = false
-  let terminalFailure = false
+  const meter = new StreamUsage(result => {
+    try {
+      const receipt = { ...attempt, usage: result.usage, unverifiedZero: result.unverifiedZero, dispatchUnconfirmed: !result.dispatched }
+      if (writer) writer.record(receipt)
+      else {
+        const db = getDb()
+        if (db) recordSelfCall(db, receipt)
+      }
+    } catch { warn() }
+  })
+  let started = false
+  const begin = () => {
+    if (started) return
+    started = true
+    try { writer?.begin(attempt) } catch { warn() }
+  }
+  registerBegin?.(begin)
   try {
     for await (const chunk of stream) {
-      if (!observed && !terminalFailure && writer) {
-        try { writer.begin(attempt) } catch { warn() }
-      }
-      const event = chunk as { type?: string; usage?: unknown; reason?: { kind?: string } } | null
-      if (event?.type === 'finish' && (event.reason?.kind === 'error' || event.reason?.kind === 'aborted')) {
-        terminalFailure = true
-      } else observed = true
-      if (event?.type === 'usage') usage = event.usage
+      begin()
+      meter.observe(chunk)
       yield chunk
     }
   } finally {
     // DSH can emit an error finish during adapter preparation or after dispatch.
     // Keep attempts with no provider evidence separate from confirmed calls.
-    if (observed || terminalFailure || enteredHost?.()) {
-      try {
-        const db = getDb()
-        const receipt = { ...attempt, usage, dispatchUnconfirmed: !observed }
-        if (db && writer) writer.record(receipt)
-        else if (db) recordSelfCall(db, receipt)
-      } catch { warn() }
-    }
+    if (started || enteredHost?.()) meter.settle()
   }
 }
 
-/** Keep the original stream and emit one receipt only after the first non-empty model text. */
-export async function* observeRecallResponse<T>(stream: AsyncIterable<T>, record: () => void, warn: () => void): AsyncGenerator<T> {
-  let seen = false
+/** Forward every chunk. Only a single attributable, completed answer earns a receipt. */
+export async function* observeRecallResponse<T>(stream: AsyncIterable<T>, record: () => void, warn: () => void,
+  attemptFor?: (event: T) => string | null): AsyncGenerator<T> {
+  let textAttempt: string | undefined
+  let hasText = false
+  let settled = false
   for await (const chunk of stream) {
-    const event = chunk as { type?: string; text?: unknown } | null
-    if (!seen && event?.type === 'text-delta' && typeof event.text === 'string' && event.text.trim()) {
-      seen = true
-      try { record() } catch { warn() }
+    const event = chunk as { type?: string; text?: unknown; reason?: { kind?: string } } | null
+    if (!settled && (event?.type === 'text-delta' || event?.type === 'finish')) {
+      try {
+        const attempt = attemptFor ? attemptFor(chunk) : 'single'
+        if (!attempt || (textAttempt !== undefined && attempt !== textAttempt)) {
+          settled = true
+        } else if (event.type === 'finish') {
+          settled = true
+          const kind = event.reason?.kind
+          const success = kind === 'stop' || kind === 'tool-calls' || (!attemptFor && event.reason === undefined)
+          if (hasText && success) record()
+        } else if (typeof event.text === 'string' && event.text.length) {
+          textAttempt = attempt
+          if (event.text.trim()) hasText = true
+        }
+      } catch {
+        settled = true
+        warn()
+      }
     }
     yield chunk
   }
@@ -135,7 +155,7 @@ export async function* budgetManagedModelStream<T>(stream: AsyncIterable<T>, opt
       return measured ? { state: 'consumed', modelUsage: measured } : { state: 'unknown' }
     },
   })
-  let usage: unknown = null
+  const meter = new StreamUsage()
   try {
     await Promise.race([admitted, settlement])
     signal.throwIfAborted()
@@ -144,14 +164,13 @@ export async function* budgetManagedModelStream<T>(stream: AsyncIterable<T>, opt
     signal.throwIfAborted()
     dispatched = true
     for await (const value of stream) {
-      const chunk = value as { type?: string; usage?: unknown } | null
-      if (chunk?.type === 'usage') usage = chunk.usage
+      meter.observe(value)
       signal.throwIfAborted()
       authorize()
       yield value
     }
   } finally {
-    close(usage)
+    close(meter.usage)
     await settlement
   }
 }

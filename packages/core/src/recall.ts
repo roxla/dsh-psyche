@@ -597,10 +597,11 @@ export function recallMemory(
     ...(query.subject === undefined ? {} : { subject: query.subject }) }
   const expansion = expanded && !exact && !onlyDiaries && text.length > 0
     ? searchExpandedRecall(db, text, ftsOptions, options.aliases ?? [], false, options.scopedAliases) : undefined
+  const constrained = expansion?.constrained === true
   const coverage = expansion && expansion.coverage.size > 0 ? expansion.coverage : undefined
   // Adaptive lookup also accepts the bounded conversational fallback when no
   // exact or alias lane matched. Never discard a qualifier to get a hit.
-  if (question && !question.constrained && expansion && !expansion.hits.length && !/[;；。!?！？\n].+\S/u.test(text)) {
+  if (!constrained && question && !question.constrained && expansion && !expansion.hits.length && !/[;；。!?！？\n].+\S/u.test(text)) {
     expansion.hits = searchFts(db, text, ftsOptions)
   }
 
@@ -612,7 +613,7 @@ export function recallMemory(
       : listHeads(db, query, ftsScope, limit * overFetch)
 
   let evidenceMatched = false
-  if (!searched.length && !expansion?.excludedTopic && !onlyDiaries && !range && !exact && text.length >= 4 && text.length <= 256) {
+  if (!constrained && !searched.length && !expansion?.excludedTopic && !onlyDiaries && !range && !exact && text.length >= 4 && text.length <= 256) {
     const access = diaryAccessOf(scope, roomId)
     if (derivedAccessCurrent(access)) {
       searched.push(...listHeads(db, query, ftsScope, candidateLimit, { text, access }))
@@ -669,7 +670,7 @@ export function recallMemory(
     (followUp || missing.length > 0) && survivors.length < limit
   const diversify = explicitDiversity || (adaptive && (clauses.length > 1 || survivors.length > limit || !!needLinks))
   const graphRequested = adaptive ? needLinks : query.related === true
-  if (graphRequested && !expansion?.excludedTopic && range === undefined && !exact && text.length > 0 && limit > 1 && !onlyDiaries) {
+  if (!constrained && graphRequested && !expansion?.excludedTopic && range === undefined && !exact && text.length > 0 && limit > 1 && !onlyDiaries) {
     const budget = Math.min(8, Math.floor(limit / 2), adaptive ? limit - survivors.length : limit)
     const matches = recallGraph(db, survivors, diaryAccessOf(scope, roomId), budget, query)
       .filter(match => followUp || matchesUncoveredClause(match.node.statement, missing))
@@ -721,7 +722,7 @@ export function recallMemory(
 
   // 4) Diary：同一份查询分析、同一套 Scope 规则；不占 Receipt 候选（它是叙事，不是事实候选），
   //    也不参与证据计数——所以在 artifact 之后追加、总数仍受 limit 约束。
-  if (wantDiaries && !expansion?.excludedTopic && text.length > 0) {
+  if (!constrained && wantDiaries && !expansion?.excludedTopic && text.length > 0) {
     const remaining = onlyDiaries ? limit : Math.max(0, limit - items.length)
     if (remaining > 0) {
       try {

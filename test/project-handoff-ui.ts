@@ -9,6 +9,7 @@ import { generateKeyPairSync } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Core } from '../packages/core/dist/index.js'
 import { migrate, openDatabase } from '../dist/lib/adapter.js'
 import { registerProjectHandoffRoutes } from '../dist/lib/project-handoff-routes.js'
 import { OwnerHttpAuthority } from '../dist/lib/owner-http.js'
@@ -87,17 +88,18 @@ interface Reply {
 }
 
 interface Harness {
-  preview: (sessionId: string) => Promise<Reply>
+  preview: (sessionId: string, branchKey?: string) => Promise<Reply>
   save: (body: Record<string, unknown>) => Promise<Reply>
   read: (query: string) => Promise<Reply>
 }
 
-function harnessOf(db: Db): Harness {
+function harnessOf(db: Db, changed = () => false, ready?: (auth: OwnerHttpAuthority) => void): Harness {
   const identities = new Map<string, object>()
   const routes = registerProjectHandoffRoutes({
     ready: Promise.resolve(true),
     db: () => db,
     desktopIdentity: (id: string) => {
+      if (changed()) return null
       if (!id.startsWith('sess-') || id === 'sess-untrusted') return null
       if (!identities.has(id)) identities.set(id, {})
       return identities.get(id) ?? null
@@ -110,6 +112,7 @@ function harnessOf(db: Db): Harness {
   })
   const keys = generateKeyPairSync('ed25519')
   const authority = new OwnerHttpAuthority(new EcosystemOwner(keys.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url')), new AdminTokenHolder())
+  ready?.(authority)
   for (const route of routes) authority.register(route)
   const client = createOwnerHttpClient(keys.privateKey, async (url, method, body, headers) => {
     const response = { statusCode: 0, body: null, end(value: string) { this.body = JSON.parse(value) } }
@@ -233,6 +236,111 @@ async function main(): Promise<void> {
       assert.equal(picked.body.view.revision.currentGoal, '做完手动交接 UI')
       assert.deepEqual(picked.body.view.revision.completed, ['路由三条', '客户端按钮'])
       assert.deepEqual(picked.body.view.revision.nextSteps, ['写测试', '更新文档'])
+    })
+
+    await test('摘要派发结果只随当前桌面绑定提示，不显示记录、不重派或跨过缺口', async () => {
+      const db = fixture.db
+      const binding = db.get<{ id: string }>("SELECT binding_id AS id FROM project_session_bindings WHERE session_ref=? AND unbound_at IS NULL", [sessionId])!
+      const other = 'sess-other-digest'
+      const draft = (await ui.preview(other)).body
+      const saved = await ui.save({ draftKey: draft.draftKey, canonicalName: '另一个项目', branchKey: 'main',
+        currentGoal: '隔离验证', completed: [], blockers: [], nextSteps: [], itemKey: 'isolate' })
+      assert.equal(saved.status, 200, JSON.stringify(saved.body))
+      const hint = async (id: string) => (await ui.preview(id)).body.digestDispatchUnresolved
+      assert.equal(await hint(sessionId), false)
+      db.run("INSERT INTO digest_jobs(job_id,binding_id,from_seq,to_seq,algorithm_version,status,error_code,created_at,updated_at,mode) VALUES(?,?,1,8,'v-test','failed',?,?,?,'range')",
+        ['job-private-unknown', binding.id, 'digest-dispatch-unresolved', NOW, NOW])
+      const snapshot = () => db.get('SELECT j.status,j.attempts,j.error_code,b.committed_to_seq,b.committed_consumption_seq FROM digest_jobs j JOIN project_session_bindings b USING(binding_id) WHERE j.job_id=?', ['job-private-unknown'])
+      const before = snapshot()
+      const response = await ui.preview(sessionId)
+      assert.equal(response.body.digestDispatchUnresolved, true)
+      assert.doesNotMatch(JSON.stringify(response.body), /job-private-unknown|digest-dispatch-unresolved/)
+      assert.equal(await hint(other), false)
+      assert.equal(await hint('sess-never-bound'), undefined)
+      assert.equal((await ui.preview('sess-untrusted')).status, 403)
+      assert.deepEqual(snapshot(), before)
+      db.run("UPDATE digest_jobs SET error_code='digest-response-unattributed' WHERE job_id='job-private-unknown'")
+      assert.equal(await hint(sessionId), true)
+      db.run("UPDATE digest_jobs SET error_code='sealed_inputs_changed:dispatch-unresolved:row-mismatch' WHERE job_id='job-private-unknown'")
+      assert.equal(await hint(sessionId), true)
+      assert.equal(await hint(other), false)
+      db.run("UPDATE digest_jobs SET error_code='sealed_inputs_changed:row-mismatch' WHERE job_id='job-private-unknown'")
+      assert.equal(await hint(sessionId), false)
+      db.run("UPDATE digest_jobs SET error_code='digest-summary-invalid' WHERE job_id='job-private-unknown'")
+      assert.equal(await hint(sessionId), false)
+    })
+
+    await test('项目 head 只读派发提示：同名项目、跨绑定、结清与历史修订', async () => {
+      const db = fixture.db
+      const query = '?sessionId=' + sessionId + '&branchKey=main'
+      const headClient = harnessOf(db)
+      const get = async (query: string) => {
+        const changes = () => db.get('SELECT total_changes() AS n')
+        const before = changes()
+        const reply = await headClient.read(query)
+        assert.deepEqual(changes(), before, '读回不能写任务、用量、租约或水位')
+        return reply
+      }
+      let unsigned!: OwnerHttpAuthority
+      harnessOf(db, undefined, auth => { unsigned = auth })
+      const response = { statusCode: 0, end(value: string) {
+        assert.doesNotMatch(value, /digestDispatchUnresolved|projectId|checkpointId/)
+      } }
+      await unsigned.gateway().handler({ url: '/api/psyche/project-handoff' + query, method: 'GET',
+        headers: { host: '127.0.0.1:32100' } }, response)
+      assert.equal(response.statusCode, 403)
+      const original = await get(query)
+      assert.equal(original.body.digestDispatchUnresolved, false)
+      const row = db.get<{ id: string; project: string }>('SELECT binding_id AS id, project_id AS project FROM project_session_bindings WHERE session_ref=? AND unbound_at IS NULL', [sessionId])!
+      const peer = 'sess-other-digest'
+      db.run('UPDATE projects SET canonical_name=? WHERE project_id=(SELECT project_id FROM project_session_bindings WHERE session_ref=?)', ['心灵', peer])
+      const peerQuery = '?sessionId=' + peer + '&branchKey=main'
+      assert.notEqual((await get(peerQuery)).body.projectId, row.project)
+      for (const code of ['digest-dispatch-unresolved', 'digest-response-unattributed', 'sealed_inputs_changed:dispatch-unresolved:private']) {
+        db.run("UPDATE digest_jobs SET error_code=? WHERE job_id='job-private-unknown'", [code])
+        assert.deepEqual((await get(query)).body, { ...original.body, digestDispatchUnresolved: true })
+        assert.equal((await get(peerQuery)).body.digestDispatchUnresolved, false)
+        assert.equal((await get('?sessionId=sess-never-bound')).body.digestDispatchUnresolved, undefined)
+        assert.equal((await get('?sessionId=' + sessionId + '&checkpointId=' + checkpointId + '&revision=1')).body.digestDispatchUnresolved, undefined)
+      }
+      const denied = await get('?sessionId=sess-untrusted')
+      assert.equal(denied.status, 403)
+      assert.equal(denied.body.digestDispatchUnresolved, undefined)
+      db.run("UPDATE digest_jobs SET error_code='digest-summary-invalid' WHERE job_id='job-private-unknown'")
+      assert.deepEqual((await get(query)).body, original.body)
+    })
+
+    await test('head 读取中失去授权、改绑、撤销及读库异常均不返回结清标记', async () => {
+      const db = fixture.db
+      const query = '?sessionId=' + sessionId + '&branchKey=main'
+      for (const change of ['owner', 'session', 'binding', 'revoked', 'storage']) {
+        let revoke: () => void
+        let read = false
+        const intercepted = new Proxy(db, { get(target, key) {
+          if (key !== 'get') {
+            const value = Reflect.get(target, key)
+            return typeof value === 'function' ? value.bind(target) : value
+          }
+          return (sql: string, params: any[]) => {
+            if (sql.includes('SELECT 1 FROM digest_jobs')) {
+              read = true
+              if (change === 'owner') revoke()
+              if (change === 'storage') throw Error('sensitive details')
+            }
+            const row = target.get<any>(sql, params)
+            if (read && sql.includes('AS bindingId') && row) {
+              if (change === 'binding') return { ...row, bindingId: 'other-binding' }
+              if (change === 'revoked') return undefined
+            }
+            return row
+          }
+        } })
+        const reply = await harnessOf(intercepted, () => read && change === 'session', auth => { revoke = () => auth.rotate() }).read(query)
+        assert.ok(read)
+        assert.equal(reply.status, change === 'storage' ? 503 : 403)
+        assert.equal(reply.body.digestDispatchUnresolved, undefined)
+        assert.doesNotMatch(JSON.stringify(reply.body), /sensitive|projectId|bindingId|checkpointId/)
+      }
     })
 
     await test('关库重开后仍能按原 ID 与 revision 读回', async () => {
@@ -558,6 +666,83 @@ async function main(): Promise<void> {
       assert.equal((await ui.save({ ...input, draftKey: pending.body.draftKey })).status, 403)
       assert.equal((await ui.preview(sessionId, 'main')).body.base, null)
     })
+    await test('手动交接不得截去末尾禁令，拒绝后原草稿可更正重试', async () => {
+      const ui = harnessOf(fixture.db)
+      const sessionId = 'sess-limit'
+      const draft = await ui.preview(sessionId)
+      const goal = '读'.repeat(1996) + '禁止写入'
+      const last = '查'.repeat(496) + '仅限只读'
+      const nextSteps = [...Array.from({ length: 19 }, (_, index) => '核对 ' + index), last]
+      const input = { draftKey: draft.body.draftKey, currentGoal: goal, nextSteps }
+      const before = snapshotCounts(fixture.db)
+      for (const excess of [
+        { currentGoal: goal + '！' }, { completed: [last + '！'] }, { blockers: [last + '！'] },
+        { nextSteps: [...nextSteps, '禁止发送'] }, { nextSteps: [last + '！'] }, { nextSteps: [null] },
+        { itemKey: 'a'.repeat(121) }, { canonicalName: 'b'.repeat(201) }, { workspaceKey: 'c'.repeat(201) },
+      ]) {
+        const reply = await ui.save({ ...input, ...excess })
+        assert.equal(reply.status, 400, Object.keys(excess)[0])
+        assert.equal(reply.body.code, 'E_VALIDATION')
+        assert.deepEqual(snapshotCounts(fixture.db), before)
+      }
+      const saved = await ui.save(input)
+      assert.equal(saved.status, 200)
+      const view = (await ui.read(`?sessionId=${sessionId}`)).body.view
+      assert.equal(view.revision.currentGoal, goal)
+      assert.deepEqual(view.revision.nextSteps, nextSteps)
+      assert.equal((await ui.save({ ...input, currentGoal: goal + '！' })).status, 400)
+      assert.equal((await ui.save(input)).body.replayed, true)
+    })
+    await test('会话、分支和定点读回拒绝前缀匹配，超长分支不被截短', async () => {
+      const ui = harnessOf(fixture.db)
+      const sessionId = 'sess-' + 'a'.repeat(195)
+      seedSource(fixture.db, 'src_exact_session', sessionId)
+      const preview = await ui.preview(sessionId + 'b')
+      assert.equal(preview.status, 400)
+      assert.equal(preview.body.candidates, undefined)
+      const branch = 'x'.repeat(120)
+      const draft = await ui.preview(sessionId, branch)
+      const first = await ui.save({ draftKey: draft.body.draftKey, currentGoal: '仅限原分支' })
+      assert.equal(first.status, 200)
+      const query = `?sessionId=${sessionId}&branchKey=${branch}`
+      assert.equal((await ui.read(query)).body.view.revision.currentGoal, '仅限原分支')
+      assert.equal((await ui.read(query.replace(sessionId, sessionId + 'b'))).status, 400)
+      assert.equal((await ui.read(query + 'x')).body.view, null)
+      assert.equal((await ui.preview(sessionId, branch + 'x')).body.base, null)
+      assert.equal((await ui.preview(sessionId, 'x'.repeat(241))).status, 400)
+      const second = await ui.preview(sessionId, branch + 'x')
+      assert.equal((await ui.save({ draftKey: second.body.draftKey, currentGoal: '独立任务' })).status, 200)
+      assert.equal((await ui.read(query + 'x')).body.view.revision.currentGoal, '独立任务')
+      assert.equal((await ui.read(query)).body.view.revision.currentGoal, '仅限原分支')
+    })
+    await test('长分支按完整检查点编号读回，显式通用分支不能代替具名分支', async () => {
+      const ui = harnessOf(fixture.db)
+      const sessionId = 'sess-long-branch'
+      const initial = await ui.preview(sessionId)
+      const first = await ui.save({ draftKey: initial.body.draftKey, currentGoal: '通用任务' })
+      const common = 'b'.repeat(120 - first.body.checkpointId.length)
+      const saveBranch = async (branchKey: string, currentGoal: string) => {
+        const preview = await ui.preview(sessionId, branchKey)
+        const saved = await ui.save({ draftKey: preview.body.draftKey, branchKey, currentGoal })
+        assert.equal(saved.status, 200)
+        return saved.body.checkpointId
+      }
+      const shorter = await saveBranch(common, '短分支')
+      const longer = await saveBranch(common + 'x', '长分支')
+      assert.equal(shorter.length, 120)
+      assert.equal(longer, shorter + 'x')
+      const query = `?sessionId=${sessionId}&checkpointId=${longer}&revision=1`
+      assert.equal((await ui.read(query)).body.view.revision.currentGoal, '长分支')
+      assert.equal((await ui.read(query + '&branchKey=')).status, 404)
+      assert.equal((await ui.read(query + '&branchKey=' + common)).status, 404)
+      const brief = await ui.read(query + '&branchKey=' + common + 'x&export=brief')
+      assert.equal(brief.status, 200)
+      assert.match(brief.body.content, /长分支/)
+      assert.doesNotMatch(brief.body.content, /短分支/)
+      const again = await ui.preview(sessionId, common + 'x')
+      assert.equal((await ui.save({ draftKey: again.body.draftKey, currentGoal: '继续长分支' })).body.revision, 2)
+      assert.equal((await ui.preview(sessionId, common)).body.base.currentGoal, '短分支')
+    })
     await test('通用分支重开可读回并导出已保存的确切版本', async () => {
       const id = 'sess-ui-general'
       seedSource(fixture.db, 'src_general', id)
@@ -569,6 +754,54 @@ async function main(): Promise<void> {
       const brief = await ui.read(`?sessionId=${id}&branchKey=&checkpointId=${saved.body.checkpointId}&revision=1&export=brief`)
       assert.equal(brief.status, 200)
       assert.match(brief.body.content, /通用进度/)
+    })
+
+    await test('事务入口来源失效时拒绝创建项目和落库', async () => {
+      const sessionId = 'sess-save-race'
+      const db = fixture.db
+      seedSource(db, 'src_save_race', sessionId)
+      const pending = await ui.preview(sessionId)
+      const before = snapshotCounts(db)
+      const transact = db.transaction
+      let changed = false
+      db.transaction = function (work, options) {
+        if (!changed) {
+          changed = true
+          db.run('INSERT INTO quarantined_sources(source_id,reason,quarantined_at) VALUES (?,?,?)',
+            ['src_save_race', 'withdrawal', NOW])
+        }
+        return transact.call(db, work, options)
+      }
+      try {
+        const saved = await ui.save({ draftKey: pending.body.draftKey, currentGoal: '旧草稿' })
+        assert.ok(changed)
+        assert.equal(saved.status, 403)
+        assert.deepEqual(snapshotCounts(db), before)
+      } finally {
+        db.transaction = transact
+      }
+    })
+
+    await test('披露收紧后旧草稿、预览和读回都不能继续使用该材料', async () => {
+      const sessionId = 'sess-tightened'
+      const core = new Core({ db: fixture.db, dataDir: fixture.dir, config: {} })
+      const statement = '项目编号 715'
+      const { sourceId } = await core.capture({ sessionRef: sessionId, origin: 'user', platform: 'desktop',
+        channel: 'desktop', text: statement })
+      const { artifactId } = await core.remember({ sourceIds: [sourceId], kind: 'fact', statement, disclosure: 'public' })
+      const initial = await ui.preview(sessionId)
+      assert.equal(initial.body.candidates.length, 1)
+      const payload = { branchKey: '', currentGoal: statement }
+      const saved = await ui.save({ ...payload, draftKey: initial.body.draftKey })
+      assert.equal(saved.status, 200)
+      const draft = await ui.preview(sessionId)
+      assert.equal(draft.body.base.currentGoal, statement)
+      await core.revise({ artifactId, sourceIds: [sourceId], statement, refs: [artifactId], disclosure: 'secret' })
+      assert.equal((await ui.save({ ...payload, draftKey: draft.body.draftKey })).status, 403)
+      const preview = await ui.preview(sessionId)
+      assert.deepEqual(preview.body.candidates, [])
+      assert.equal(preview.body.base, null)
+      assert.equal((await ui.read(`?sessionId=${sessionId}&checkpointId=${saved.body.checkpointId}&revision=1`)).status, 404)
     })
 
     await test('撤回来源后预览、分支读回和指定版本都不给出派生正文', async () => {

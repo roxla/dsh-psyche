@@ -101,6 +101,7 @@ export interface TargetMemoryInspection {
 export interface RestorePrivacyImpact {
   forgotten: number
   withdrawn: number
+  restricted: number
   erasures: number
   stoppedTopics: number
   fingerprint: string
@@ -235,7 +236,7 @@ function verifyStagedFiles(dir: string, expected: RestoreJournal['stagedFiles'])
 function privacyImpact(journal: RestoreJournal, current: string, incoming: string): RestorePrivacyImpact | undefined {
   const protectedRecords = privacyRecords(current)
   if (!protectedRecords.size) return undefined
-  const restored = privacyRecords(incoming)
+  const restored = privacyRecords(incoming, true)
   const missing = [...protectedRecords].filter(key => !restored.has(key)
     && !(key.startsWith('erase:') && (restored.has(key.slice(0, -1) + '2') ||
       (key.endsWith(':0') && restored.has(key.slice(0, -1) + '1'))))).sort()
@@ -244,7 +245,9 @@ function privacyImpact(journal: RestoreJournal, current: string, incoming: strin
     .update(JSON.stringify([journal.packageSha256, journal.requestedAt, journal.targetPath, missing])).digest('hex')
   return {
     forgotten: missing.filter(key => key.startsWith('forget:')).length,
-    withdrawn: missing.filter(key => key.startsWith('withdraw:')).length,
+    withdrawn: missing.filter(key => key.startsWith('withdraw:') || key.startsWith('growth-revoke:') ||
+      key.startsWith('growth-decision:')).length,
+    restricted: missing.filter(key => key.startsWith('restrict:') || key.startsWith('secret:')).length,
     erasures: missing.filter(key => key.startsWith('erase:')).length,
     stoppedTopics: missing.filter(key => key.startsWith('stop-topic:')).length,
     fingerprint,
@@ -836,7 +839,7 @@ export function confirmRestore(options: {
         if (replay) replayRestorePrivacy(dataDir, journal.stagingPath, records)
         retireRestoredAuthorizations(journal.stagingPath, journal.packageSchemaVersion, now)
         const remaining = privacyImpact(journal, dataDir, journal.stagingPath)
-        if (remaining?.withdrawn || remaining?.erasures || remaining?.forgotten ||
+        if (remaining?.withdrawn || remaining?.restricted || remaining?.erasures || remaining?.forgotten ||
             protectionDigest(records) !== protectionDigest(privacyRecords(dataDir))) throw new Error('privacy-impact-changed')
         // A restart after installation must verify the same bytes even after authorization retirement.
         const staged = stagedDigest(journal.stagingPath)
@@ -1063,8 +1066,8 @@ export function applyPendingRestore(options: { dataDir: string; now?: Date }): R
       if (journal.privacyReplay) {
         if (protectionDigest(privacyRecords(previous)) !== journal.privacyReplay.previous ||
             stagedDigest(incoming) !== journal.privacyReplay.staged ||
-            impact?.withdrawn || impact?.erasures || impact?.forgotten) throw new Error('privacy-replay-changed')
-      } else if (impact?.erasures || impact?.withdrawn || impact?.forgotten || impact?.fingerprint !== journal.privacyAccepted) {
+            impact?.withdrawn || impact?.restricted || impact?.erasures || impact?.forgotten) throw new Error('privacy-replay-changed')
+      } else if (impact?.erasures || impact?.withdrawn || impact?.restricted || impact?.forgotten || impact?.fingerprint !== journal.privacyAccepted) {
         throw new Error('privacy-impact-changed')
       }
     } catch {

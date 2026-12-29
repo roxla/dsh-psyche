@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Core, openDatabase, quarantineSource } from 'dsh-psyche-core'
 import { readLatestIntentionLine } from '../dist/lib/intention-context.js'
+import { intentionGrant } from '../dist/lib/project-plan-intention.js'
+import { activeContinuity, retiredContext } from '../dist/lib/continuity-surface.js'
 import { readSeaState } from '../dist/lib/sea-state.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'psyche-sea-personal-'))
@@ -32,10 +34,26 @@ try {
   put('missing', '来源缺失的念头', 3, ['src_missing'])
   assert.deepEqual((await readSeaState(db, core, 'intention')).intention, { text: '整理个人资料' })
   assert.equal(readLatestIntentionLine(db, { now, personaId: 'main', personalOnly: true }), '此刻的念头：整理个人资料')
+  let clock = now
+  const permission = intentionGrant(db, null, () => true, () => clock)
+  const framed = { source: { kind: 'runtime-context' }, content: [{ type: 'text', text: permission.section }] }
+  assert.equal(permission.requiresAdmission, true)
+  assert.deepEqual(activeContinuity([framed], undefined, undefined, permission), [permission])
+  assert.deepEqual(activeContinuity([], undefined, undefined, permission), [])
+  assert.equal(retiredContext(framed).content[0].text, '')
+  clock += 60_000
+  assert.equal(permission.current(), false)
+  clock = now
   quarantineSource(db, { sourceId: personal.sourceId })
+  assert.equal(activeContinuity([framed], undefined, undefined, permission), null)
   assert.equal((await readSeaState(db, core, 'intention')).intention, null)
   assert.deepEqual((await readSeaState(db, core, 'relations')).contacts, [])
   await assert.rejects(readSeaState({ all() { throw new Error('read failed') } }, core, 'relations'), /read failed/)
+  const alternate = await core.capture({ platform: 'desktop', channel: 'desktop', sessionRef: 'other',
+    origin: 'user', text: '独立资料' })
+  put('other', '整理个人资料', 1, [alternate.sourceId])
+  assert.equal(intentionGrant(db, null, () => true, () => now).section, permission.section)
+  assert.equal(permission.current(), false, 'same words from another intention cannot renew the retired grant')
   console.log('[sea-personal-state] relation and intention disclosure checks passed')
 } finally {
   db.close()

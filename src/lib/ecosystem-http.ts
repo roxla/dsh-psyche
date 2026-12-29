@@ -7,7 +7,7 @@ import type { EcosystemOwner } from './ecosystem-owner.js'
 import { WEB_ACTIVITY_PROVIDER, currentWebActivityProvider, webActivityReflectionExport, type runWebActivity, type webActivityStatus, type webActivityTrace } from './web-activity.js'
 import type { WebActivitySchedule } from './web-activity-schedule.js'
 import { VoiceCancellations } from './voice-cancellation.js'
-import { voiceWorkerState, localVoiceInput, createLocalVoiceOutput, incrementalSpeechSegments, speechPrefix, speechSegments, readEcosystemRecognizers, readEcosystemVoices, readVoiceCloneStatus, synthesizeEcosystemVoice } from './ecosystem-voice.js'
+import { voiceWorkerState, localVoiceInput, localVoiceLease, VOICE_CLONE_STATUS_OPERATION, VOICE_RECOGNIZERS_OPERATION, createLocalVoiceOutput, incrementalSpeechSegments, speechPrefix, speechSegments, readEcosystemRecognizers, readEcosystemVoices, readVoiceCloneStatus, synthesizeEcosystemVoice } from './ecosystem-voice.js'
 import type { VoicePreviewUpload } from './voice-preview-upload.js'
 import type { VoiceProfiles } from './voice-profile.js'
 import type { LocalVideoReview } from './local-video-review.js'
@@ -15,7 +15,7 @@ import { authenticatedOwner } from './owner-http.js'
 import { ownerActivityCommand } from './ecosystem-activity-command.js'
 import type { DurableWebSchedule } from './durable-web-schedule.js'
 import type { HostPersonaTurns } from './persona-host-turns.js'
-import { recentRecallUse, setRecallUse, memoryPriorities, setMemoryPriority, generateDiary, pendingProjectSubmissions, readDiaryReview, writeActivityFeedback, writeActivityReadingPolicy,
+import { recentRecallUse, setRecallUse, searchPersonalMemories, memoryPriorities, setMemoryPriority, generateDiary, pendingProjectSubmissions, readDiaryReview, writeActivityFeedback, writeActivityReadingPolicy,
   type Core, type Db, type DiaryScope, type readActivityBudget } from 'dsh-psyche-core'
 import { readPersonalIntention } from './intention-context.js'
 import { decidePersonalIntention, setTopicFollow } from './topic-follow.js'
@@ -335,7 +335,7 @@ export function ecosystemRoute(options: {
           sendJson(response, 200, { ok: true, ...result })
           return
         }
-        if (body.action === 'memory-priorities' || body.action === 'set-memory-priority' ||
+        if (body.action === 'search-personal-memories' || body.action === 'memory-priorities' || body.action === 'set-memory-priority' ||
             body.action === 'recent-recall-use' || body.action === 'set-recall-use') {
           if (!owner) throw new Error('ECOSYSTEM_OWNER_PROOF_REJECTED')
           const db = options.memoryPriorityDb?.()
@@ -345,6 +345,11 @@ export function ecosystemRoute(options: {
           switch (body.action) {
             case 'recent-recall-use': items = recentRecallUse(db); break
             case 'set-recall-use': items = setRecallUse(db, body, owner.id, valid); break
+            case 'search-personal-memories':
+              if (Object.keys(body).some(key => key !== 'action' && key !== 'query')) throw new Error('ECOSYSTEM_INVALID_MEMORY_QUERY')
+              if (!valid()) throw new Error('ECOSYSTEM_OWNER_RESULT_EXPIRED')
+              items = searchPersonalMemories(db, body.query)
+              break
             case 'memory-priorities': items = memoryPriorities(db, body.artifactId); break
             case 'set-memory-priority': items = setMemoryPriority(db, body, owner.id, valid); break
           }
@@ -577,18 +582,22 @@ export function ecosystemRoute(options: {
         if (options.voiceProfiles && typeof body.action === 'string' && body.action.startsWith('voice-profile-')) {
           if (!owner) throw new Error('ECOSYSTEM_OWNER_PROOF_REJECTED')
           if (typeof body.id !== 'string' || typeof body.instanceId !== 'string') throw new Error('ECOSYSTEM_VOICE_PROFILE_INVALID_REQUEST')
-          const coordinate = { id: body.id, instanceId: body.instanceId }
+          const coordinate = { id: body.id, instanceId: body.instanceId, voiceRevision: body.voiceRevision }
           const profile = options.voiceProfiles
           switch (body.action) {
             case 'voice-profile-view': sendJson(response, 200, { ok: true, profile: profile.view(owner, coordinate) }); return
             case 'voice-profile-pick': sendJson(response, 202, { ok: true, ...profile.start(owner, coordinate) }); return
-            case 'voice-profile-poll': sendJson(response, 200, { ok: true, ...profile.poll(owner, body.token) }); return
+            case 'voice-profile-poll': sendJson(response, 200, { ok: true, ...profile.poll(owner, body.token, coordinate) }); return
             case 'voice-profile-cancel': profile.cancel(owner, body.token); sendJson(response, 200, { ok: true }); return
             case 'voice-profile-save': sendJson(response, 200, { ok: true, profile: profile.save(owner, coordinate, body) }); return
             case 'voice-profile-change':
               if (body.transition === 'use-daily') {
-                const status = await readVoiceCloneStatus(options.runtime, coordinate.id, coordinate.instanceId, owner.signal)
-                if (!current() || !status.ready) throw new Error('ECOSYSTEM_VOICE_UNAVAILABLE')
+                const service = localVoiceLease(options.runtime, coordinate.id, coordinate.instanceId, VOICE_CLONE_STATUS_OPERATION, coordinate.voiceRevision)
+                const signal = AbortSignal.any([owner.signal, service.signal])
+                const status = await readVoiceCloneStatus(options.runtime, coordinate.id, coordinate.instanceId, signal)
+                if (!current() || signal.aborted || !status.ready) throw new Error('ECOSYSTEM_VOICE_UNAVAILABLE')
+                service.check()
+                coordinate.voiceRevision = service.revision
               }
               sendJson(response, 200, { ok: true, profile: profile.change(owner, coordinate, body.revision, body.transition) }); return
             case 'voice-profile-stop': sendJson(response, 200, { ok: true, stopped: profile.stop(owner, coordinate, body.previewId) }); return
@@ -715,23 +724,25 @@ export function ecosystemRoute(options: {
           if (!current()) throw new Error('ECOSYSTEM_OWNER_RESULT_EXPIRED')
           sendJson(response, 200, { ok: true, ...result })
           return
-        } else if ((body.action === 'voice-model-state' || body.action === 'voice-model-release') && typeof body.instanceId === 'string') {
+        } else if (typeof body.instanceId === 'string' && (body.action === VOICE_RECOGNIZERS_OPERATION ||
+            body.action === 'voice-clone-status' || body.action === 'voice-model-preload' ||
+            body.action === 'voice-model-state' || body.action === 'voice-model-release')) {
           if (!owner) throw new Error('ECOSYSTEM_OWNER_PROOF_REJECTED')
-          const diagnostics = await voiceWorkerState(options.runtime, body.id, body.instanceId, body.action, owner.signal)
+          const { id, instanceId, action } = body
+          const service = localVoiceLease(options.runtime, id, instanceId, action, body.voiceRevision)
+          const signal = AbortSignal.any([owner.signal, service.signal])
+          let result
+          if (action === VOICE_RECOGNIZERS_OPERATION) {
+            result = { recognizers: await readEcosystemRecognizers(options.runtime, id, instanceId, signal), voiceRevision: service.revision }
+          } else if (action === 'voice-model-state' || action === 'voice-model-release') {
+            result = { diagnostics: await voiceWorkerState(options.runtime, id, instanceId, action, signal) }
+          } else {
+            result = await readVoiceCloneStatus(options.runtime, id, instanceId, signal, action === 'voice-model-preload')
+          }
           if (!current()) throw new Error('ECOSYSTEM_OWNER_RESULT_EXPIRED')
-          sendJson(response, 200, { ok: true, diagnostics })
-          return
-        } else if ((body.action === 'voice-clone-status' || body.action === 'voice-model-preload') && typeof body.instanceId === 'string') {
-          if (!owner) throw new Error('ECOSYSTEM_OWNER_PROOF_REJECTED')
-          const status = await readVoiceCloneStatus(options.runtime, body.id, body.instanceId, owner.signal, body.action === 'voice-model-preload')
-          if (!current()) throw new Error('ECOSYSTEM_OWNER_RESULT_EXPIRED')
-          sendJson(response, 200, { ok: true, ...status })
-          return
-        } else if (body.action === 'voice-recognizers' && typeof body.instanceId === 'string') {
-          if (!owner) throw new Error('ECOSYSTEM_OWNER_PROOF_REJECTED')
-          const recognizers = await readEcosystemRecognizers(options.runtime, body.id, body.instanceId, owner.signal)
-          if (!current()) throw new Error('ECOSYSTEM_OWNER_RESULT_EXPIRED')
-          sendJson(response, 200, { ok: true, recognizers })
+          if (signal.aborted) throw new Error('ECOSYSTEM_VOICE_UNAVAILABLE')
+          service.check()
+          sendJson(response, 200, { ok: true, ...result })
           return
         } else if (body.action === 'import-subtitles' && typeof body.instanceId === 'string' && options.importSubtitles) {
           const result = await options.importSubtitles(body.id, body.instanceId, body.url, body.subtitles, current)

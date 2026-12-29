@@ -22,6 +22,40 @@ import {
 } from 'dsh-psyche-core'
 import { isQqSessionId } from './qq-tool-scope.js'
 import type { MemoryAccess } from './qq-memory-access.js'
+import type { HandoffResult } from './transport-admission.js'
+
+type DeliveryCounts = Record<HandoffResult, number>
+type Delivery = 'local' | DeliveryCounts
+
+/** A run can be recomposed under a new request id. Keep only short-lived,
+ * content-free evidence for the precise request that reached the adapter. */
+export class RecallDeliveries {
+  readonly #recent = new Map<string, { requestId: string; delivery: Delivery }>()
+
+  begin(runId: string, requestId: string, local: boolean) {
+    this.#recent.delete(runId)
+    this.#recent.set(runId, { requestId, delivery: local ? 'local' : { accepted: 0, rejected: 0, unknown: 0 } })
+    if (this.#recent.size > 200) this.#recent.delete(this.#recent.keys().next().value!)
+  }
+
+  get(runId: string, requestId: string): Delivery | undefined {
+    const item = this.#recent.get(runId)
+    return item?.requestId === requestId ? item.delivery : undefined
+  }
+
+  record(runId: string, requestId: string, result: HandoffResult) {
+    const delivery = this.get(runId, requestId)
+    if (delivery && delivery !== 'local') delivery[result]++
+  }
+}
+
+function deliveryStage(delivery?: Delivery): InjectionItem['useStage'] {
+  if (delivery === 'local') return 'local'
+  if (delivery?.accepted) return 'sent'
+  if (delivery?.unknown) return 'unknown'
+  if (delivery?.rejected) return 'denied'
+  return undefined
+}
 
 /** 单条展示项：只放 UI 需要的字段。 */
 export interface InjectionItem {
@@ -33,7 +67,7 @@ export interface InjectionItem {
   statusNote: string | null
   confidence: number | null
   supportEvidenceCount: number
-  useStage?: 'response' | 'confirmed'
+  useStage?: 'response' | 'confirmed' | 'local' | 'sent' | 'unknown' | 'denied'
 }
 
 export interface InjectionView {
@@ -41,6 +75,7 @@ export interface InjectionView {
   turn: number
   returnedCount: number
   items: InjectionItem[]
+  delivery?: DeliveryCounts
 }
 
 export interface InjectionRouteDeps {
@@ -51,6 +86,8 @@ export interface InjectionRouteDeps {
   sendJson: (response: HttpResponse, body: unknown) => void
   logger: { warn?: (message: string) => void }
   onReadError?: (error: unknown) => void
+  deliveries?: RecallDeliveries
+  hostLocalRecallOnly?: () => boolean
   channelAccess?: (session: string) => { access: MemoryAccess; dataDir: string } | null
 }
 
@@ -124,7 +161,7 @@ export function buildInjectionRoutes(deps: InjectionRouteDeps): HttpRoute[] {
 
         let view: InjectionView | null
         try {
-          view = db.transaction(() => readReceipt(db, session, turn, deps.channelAccess), { deferred: true })
+          view = db.transaction(() => readReceipt(db, session, turn, deps.channelAccess, deps.deliveries), { deferred: true })
         } catch (error) {
           if (deps.onReadError) deps.onReadError(error)
           else deps.logger.warn?.('[psyche] 记忆回执读取失败')
@@ -135,13 +172,14 @@ export function buildInjectionRoutes(deps: InjectionRouteDeps): HttpRoute[] {
           deps.sendJson(response, { ok: true, found: false })
           return
         }
-        deps.sendJson(response, { ok: true, found: true, injection: view })
+        deps.sendJson(response, { ok: true, found: true, injection: view,
+          hostLocalRecallOnly: deps.hostLocalRecallOnly?.() || undefined })
       },
     },
   ]
 }
 
-export type SeaRecallStage = 'candidate' | 'selected' | 'composed' | 'verified' | 'response' | 'confirmed'
+export type SeaRecallStage = 'candidate' | 'selected' | 'composed' | 'verified' | NonNullable<InjectionItem['useStage']>
 
 // Call only after the current revision and its disclosure scope have passed readItem.
 function useStage(db: Db, runId: string, item: InjectionItem, scope: RecallScope): InjectionItem['useStage'] {
@@ -158,6 +196,7 @@ function useStage(db: Db, runId: string, item: InjectionItem, scope: RecallScope
 }
 
 export interface SeaRecallBinding {
+  delivery?: Delivery
   manifest: import('./injection-manifest.js').InjectionManifest
   current(): boolean
   scope: RecallScope
@@ -191,7 +230,7 @@ export function seaRecallStages(db: Db, binding: SeaRecallBinding,
     if (candidate.selected && candidate.composed && composed.get(artifactId) === revision) {
       stage = 'composed'
       if (manifest.verifiedAt) {
-        stage = useStage(db, runId, item, scope) ?? 'verified'
+        stage = useStage(db, runId, item, scope) ?? deliveryStage(binding.delivery) ?? 'verified'
       }
     }
     visible.set(artifactId, stage)
@@ -202,11 +241,11 @@ export function seaRecallStages(db: Db, binding: SeaRecallBinding,
 
 // This Owner endpoint reads desktop receipts. A QQ session needs its own current channel grant.
 function readReceipt(db: Db, session: string, turn: number,
-  channelAccess: InjectionRouteDeps['channelAccess']): InjectionView | null {
+  channelAccess: InjectionRouteDeps['channelAccess'], deliveries?: RecallDeliveries): InjectionView | null {
   const run = findPreStepRun(db, session, turn)
   if (!run || run.compositionStatus !== 'completed' || run.abstained || run.returnedCount <= 0) return null
   const receipt = db.get(
-    `SELECT scope_type, scope_hash, key_version FROM recall_runs WHERE run_id = ? AND persona_id = 'main'`,
+    `SELECT request_id, scope_type, scope_hash, key_version FROM recall_runs WHERE run_id = ? AND persona_id = 'main'`,
     [run.runId],
   )
   if (!receipt) return null
@@ -226,17 +265,22 @@ function readReceipt(db: Db, session: string, turn: number,
     })) return null
     scope = { ...access.scope, roomId, isCurrent: access.isCurrent }
   } else if (receipt.scope_type !== 'personal') return null
+  const delivery = deliveries?.get(run.runId, String(receipt.request_id))
+  const transport = deliveryStage(delivery) ?? (deliveries ? 'unknown' : undefined)
   const items: InjectionItem[] = []
   for (const candidate of listRecallCandidates(db, run.runId)) {
     if (!candidate.eligible || !candidate.selected || !candidate.composed) continue
     const item = readItem(db, candidate.artifactId, candidate.revision, scope)
     if (item) {
-      const stage = useStage(db, run.runId, item, scope)
+      const stage = useStage(db, run.runId, item, scope) ?? transport
       if (stage) item.useStage = stage
       items.push(item)
     }
     if (items.length >= MAX_ITEMS) break
   }
   if (scope.isCurrent && !scope.isCurrent()) return null
-  return items.length ? { runId: run.runId, turn, returnedCount: items.length, items } : null
+  if (!items.length) return null
+  const view: InjectionView = { runId: run.runId, turn, returnedCount: items.length, items }
+  if (delivery && delivery !== 'local') view.delivery = { ...delivery }
+  return view
 }

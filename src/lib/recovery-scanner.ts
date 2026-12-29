@@ -285,7 +285,7 @@ export class RecoveryScanner {
                   role: classified.role,
                   recovered: true,
                   ruleVersion: this.#ruleVersion,
-                  ...(classified.role === 'user' ? {} : { interrupted: classified.interrupted }),
+                  ...(classified.role === 'user' ? { textTruncated: classified.textTruncated } : { interrupted: classified.interrupted }),
                 },
               },
             }

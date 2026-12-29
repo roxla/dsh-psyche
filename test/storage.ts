@@ -1,6 +1,6 @@
 // 存储层的坏情况（§11.6 / §11.5 / §11.10）：
 // 备用驱动缺失时不许降级、损坏库不许换驱动、迁移可重复、重要事务后 synchronous 还原。
-import { mkdtempSync, rmSync, writeFileSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openDatabase, migrate, runSelfCheck } from '../dist/lib/adapter.js'
@@ -101,6 +101,48 @@ console.log('\n[7] 自检能被独立调用（升级后复验）')
 const again = runSelfCheck(db)
 ok('自检 5 项', again.items.length === 5, again.items.map((i) => i.name))
 ok('自检通过', again.ok, again.items.filter((i) => !i.ok))
+
+console.log('\n[8] 同一进程同一毫秒的两个自检：探针隔离及异常清理')
+const scratch = mkdtempSync(join(dir, "probe's-"))
+const clock = Date.now
+const envKeys = process.platform === 'win32' ? ['TEMP', 'TMP'] : ['TMPDIR']
+const saved = envKeys.map(key => process.env[key])
+const peer = await openDatabase({ file, driverPreference: 'node:sqlite', logger: log })
+const outer = await openDatabase({ file, driverPreference: 'node:sqlite', logger: log })
+const execOuter = outer.db.exec.bind(outer.db)
+let nested
+let survived = false
+let fault = false
+try {
+  for (const key of envKeys) process.env[key] = scratch
+  Date.now = () => 1798351200000
+  // 在第一个真实快照写完、统计大小之前精确插入第二次自检。
+  outer.db.exec = sql => {
+    execOuter(sql)
+    if (!sql.startsWith('VACUUM INTO ')) return
+    if (fault) throw new Error('probe interrupted')
+    const files = readdirSync(scratch, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile())
+    nested = runSelfCheck(peer.db)
+    survived = files.length === 1 && existsSync(join(files[0].parentPath, files[0].name))
+  }
+  const checked = runSelfCheck(outer.db)
+  ok('两次备份均实际成功', checked.ok && nested?.ok && checked.backupMode === 'vacuum-into' &&
+    nested.backupMode === 'vacuum-into', [checked.items.at(-1), nested?.items.at(-1)])
+  ok('内层清理不删除外层尚未核验的快照', survived)
+  ok('正常退出不残留副本', readdirSync(scratch).length === 0)
+  fault = true
+  const interrupted = runSelfCheck(outer.db)
+  ok('写完后中断仍报告备份失败', !interrupted.ok && interrupted.items.at(-1)?.detail === 'probe interrupted')
+  ok('失败不残留副本', readdirSync(scratch).length === 0)
+} finally {
+  Date.now = clock
+  envKeys.forEach((key, i) => {
+    if (saved[i] === undefined) delete process.env[key]
+    else process.env[key] = saved[i]
+  })
+  outer.db.close()
+  peer.db.close()
+}
 
 db.close()
 try {

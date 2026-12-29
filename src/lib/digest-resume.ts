@@ -48,6 +48,9 @@ export function resumeDigestOnStartup(input: StartupDigestResumeInput): ResumeDi
       autoEnabled: input.autoEnabled ?? true,
       allowBinding: input.allowBinding ?? null,
     })
+    if ((resumed.unresolvedDispatches ?? 0) > 0 && log !== null) {
+      log(`[psyche] 摘要派发结果待核对，${resumed.unresolvedDispatches} 个绑定暂停自动摘要，未重发。`)
+    }
     if (resumed.quarantined > 0 && log !== null) {
       // 冻结要显式说出来：这条绑定此后不再规划新批次，只靠「任务变少」是看不出来的。
       log(

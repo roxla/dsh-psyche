@@ -19,10 +19,9 @@
  */
 /**
  * 记忆页（UI-2b）：最近的高显著度结论 + 待批提案 + 意识海入口。
- * 只展示面板已经算好的安全字段：不展开原始证据、不做跨 Scope 查询。
+ * 默认筛选面板快照。主动检索经 Owner 签名，仅展示当前个人可见结论。
  */
 function MemoryTab(props: { data: PanelData; stamp: number; onNavigate: (tab: string) => void; onDecided?: () => void }): any {
-  const [query, setQuery] = React.useState('')
   const revision = useOwnerRevision()
   const [epoch, setEpoch] = React.useState(memoryEpoch)
   React.useEffect(() => {
@@ -32,7 +31,53 @@ function MemoryTab(props: { data: PanelData; stamp: number; onNavigate: (tab: st
     return () => { memoryAccessSubscribers.delete(clear) }
   }, [])
   const access = revision + '-' + epoch
+  type Hit = { artifactId: string; statement: string; revision: number }
+  type Search = { access: string; query: string; busy?: boolean; error?: string; hits?: Hit[] }
+  const [search, setSearch] = React.useState({ access, query: '' } as Search)
+  const request = React.useRef(null as AbortController | null)
+  const openPriority = React.useRef(null as ((id: string) => boolean) | null)
+  const view: Search = search.access === access ? search : { access, query: '' }
+  const query = view.query
   const keyword = query.trim()
+  React.useEffect(() => () => {
+    request.current?.abort()
+    request.current = null
+  }, [access])
+  const edit = (value: string) => {
+    request.current?.abort()
+    request.current = null
+    setSearch({ access, query: value })
+  }
+  const lookup = async () => {
+    if (!keyword || request.current || revision !== ownerRevision || epoch !== memoryEpoch) return
+    if (!psycheOwnerKey) {
+      setSearch({ access, query, error: '请先解锁本机 Owner，再搜索本地记忆。' })
+      return
+    }
+    const controller = new browser.AbortController() as AbortController
+    request.current = controller
+    const current = () => request.current === controller && revision === ownerRevision && epoch === memoryEpoch
+    setSearch({ access, query, busy: true })
+    try {
+      const response = await ownerHttpFetch('/api/psyche/ecosystem', { method: 'POST', signal: controller.signal,
+        body: JSON.stringify({ action: 'search-personal-memories', query: keyword }) })
+      if (!response.ok) throw new Error()
+      const data = await response.json()
+      if (!Array.isArray(data.items)) throw new Error()
+      if (current()) setSearch({ access, query, hits: data.items })
+    } catch {
+      if (current()) setSearch({ access, query, error: '搜索未完成，请检查本机授权后再试。' })
+    } finally {
+      if (request.current === controller) request.current = null
+    }
+  }
+  const mode = props.data.behavior?.injection === false
+    ? '自动召回已关闭。仍可手动搜索本地记忆。'
+    : props.data.memoryTransport === 'local-only'
+      ? '仅本地召回。可搜索和设置优先级，当前宿主不会把受管召回记忆发送给模型。'
+      : props.data.memoryTransport === 'per-attempt'
+        ? '宿主支持逐次核验。记忆是否实际发送，以本轮记忆回执为准。'
+        : '尚未确认宿主的记忆发送能力。可在设置中查看宿主诊断。'
   const all = props.data.salience ?? []
   const matched = keyword
     ? all.filter((item) => item.statement.includes(keyword) || item.kind.includes(keyword))
@@ -53,14 +98,40 @@ function MemoryTab(props: { data: PanelData; stamp: number; onNavigate: (tab: st
             item.reasons.length ? ' · ' + item.reasons.join(' / ') : ''))))
   return h(React.Fragment, null,
     card('记忆结论', h('div', null,
+      h('p', { className: 'lb-help', 'data-dsh-part': 'memory-mode', role: 'status' },
+        mode + (props.data.behavior?.capture === false ? ' 自动采集已关闭。' : '')),
       h('input', {
         className: 'lb-input lb-memory-search', type: 'search', value: query,
-        placeholder: '搜索结论或类型', 'aria-label': '搜索记忆结论',
-        onChange: (event: any) => setQuery(String(event.target.value || '')),
+        placeholder: '输入结论关键词或类型', 'aria-label': '搜索记忆结论', maxLength: 80, autoComplete: 'off',
+        onChange: (event: any) => edit(String(event.target.value || '')),
+        onKeyDown: (event: any) => {
+          if (event.key !== 'Enter' || event.nativeEvent?.isComposing) return
+          event.preventDefault()
+          void lookup()
+        },
       }),
-      h('div', { className: 'lb-help' }, '默认显示最近 5 条高显著度结论；完整证据仍只在高级与维护里查看。'),
-      list), sea),
-    h(MemoryPrioritySection, { recent: all, key: 'priority-' + access }),
+      h('div', { className: 'lb-action-group' },
+        uiButton(view.busy ? '搜索中…' : '搜索本地记忆', () => void lookup(), { disabled: !keyword || view.busy }),
+        query ? uiButton('清空搜索', () => edit('')) : null),
+      view.error ? h('p', { role: 'alert' }, view.error) : null,
+      view.busy ? h('p', { role: 'status' }, '正在查找个人记忆…') : view.hits ?
+        h('div', { 'data-dsh-part': 'personal-memory-hits' },
+          h('p', { className: 'lb-help', role: 'status' }, view.hits.length
+            ? '本地匹配 ' + view.hits.length + ' 条，按更新时间显示，最多 20 条。'
+            : '未找到匹配的个人记忆。试试更短的关键词。'),
+          ...view.hits.map(row => h('div', { key: row.artifactId, className: 'lb-memory-item' },
+            h('div', { className: 'lb-memory-statement' }, row.statement),
+            h('div', { className: 'lb-action-group' },
+              h('span', { className: 'lb-help' }, '第 ' + row.revision + ' 版'),
+              uiButton('查看与设置优先级', () => {
+                if (revision !== ownerRevision || epoch !== memoryEpoch) return
+                if (openPriority.current?.(row.artifactId)) edit('')
+                else setSearch({ ...view, error: '请等待上一次操作结束后再试。' })
+              }))))) :
+        h(React.Fragment, null,
+          h('div', { className: 'lb-help' }, '默认筛选近期结论，显示前 5 条。按回车搜索本机可见的个人记忆正文，不调用模型。'),
+          list)), sea),
+    h(MemoryPrioritySection, { recent: all, openPriority, key: 'priority-' + access }),
     h(RecallUseSection, { key: 'use-' + access }),
     h(ExpressionPreferences, { key: 'expression-' + access }),
     h(MemoryHistorySection, { recent: all.slice(0, 5), key: 'history-' + access }),
@@ -197,7 +268,9 @@ interface MemoryPriorityView {
   eligible: boolean
 }
 
-function MemoryPrioritySection(props: { recent: { artifactId: string; statement: string }[] }): any {
+function MemoryPrioritySection(props: { recent: { artifactId: string; statement: string }[]
+  openPriority: { current: ((id: string) => boolean) | null } }): any {
+  const panel = React.useRef(null as HTMLDetailsElement | null)
   const [id, setId] = React.useState('')
   const [items, setItems] = React.useState(null as MemoryPriorityView[] | null)
   const [busy, setBusy] = React.useState(false)
@@ -228,7 +301,19 @@ function MemoryPrioritySection(props: { recent: { artifactId: string; statement:
     }
   }
   const choose = (value: string) => { setId(value); setItems(null); setError('') }
-  return h('details', { className: 'lb-details', 'data-dsh-part': 'memory-priority' },
+  React.useEffect(() => {
+    props.openPriority.current = artifactId => {
+      if (work.current || !panel.current) return false
+      choose(artifactId)
+      panel.current.open = true
+      panel.current.querySelector('summary')?.focus()
+      // Re-read the live version before allowing an explicit priority decision.
+      void run(artifactId)
+      return true
+    }
+    return () => { props.openPriority.current = null }
+  }, [props.openPriority])
+  return h('details', { ref: panel, className: 'lb-details', 'data-dsh-part': 'memory-priority' },
     h('summary', null, '优先召回的记忆'),
     h('div', { className: 'lb-stack' },
       h('p', { className: 'lb-help' }, '个人会话中，问题命中已确认的短记忆时，最多优先选入一条。含标记在内最多 240 字，且不超过本轮记忆字数预算的三分之一。修订后需重新确认。撤销优先级保留普通检索资格。'),

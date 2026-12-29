@@ -310,9 +310,13 @@ async function scenario(driver: string): Promise<void> {
   const first = handoff(1, marker, { sourceId: basis })
   const second = handoff(2, marker, { digestId: first.digestId! })
   const third = handoff(3, marker, { digestId: second.digestId! })
+  const legacyCloseout = saveCheckpoint(db, { ...binding, mode: 'manual', requestId: 'old-closeout',
+    algorithmVersion: 'dev-closeout-v1', fromSeq: 4, toSeq: 4, digest: { bodyJson: '{"kind":"dev-closeout"}' },
+    revision: { generator: 'dev-closeout/1234567', nextSteps: [marker] } })
   const unaffected = handoff(4, cleanText)
   ok(driver + ': readable linked digest', readDigestOfJob(db, third.jobId)?.bodyJson.includes(marker))
   logicalDelete(db, basis)
+  eq(driver + ': inherited closeout unavailable after withdrawal', readDigestOfJob(db, legacyCloseout.jobId), null)
   eq(driver + ': withdrawn chain hidden on digest read', readDigestOfJob(db, third.jobId), null)
   eq(driver + ': replay checks stored digest', completeDigestJob({ db, jobId: third.jobId, attempts: 1,
     now: new Date(), bodyJson: '{}', sourceIds: [], autoEnabled: false }).status, 'authorization-changed')
@@ -342,6 +346,9 @@ async function scenario(driver: string): Promise<void> {
   const snapshots = db.all(`SELECT body_json, current_goal, completed_json, blockers_json, next_steps_json,
     dependencies_json, decisions_json FROM checkpoint_revisions r JOIN session_digests d ON r.origin_digest_id=d.digest_id
     WHERE r.checkpoint_id=? ORDER BY r.revision`, [unaffected.checkpointId])
+  const [inherited] = snapshots.splice(3, 1)
+  eq(driver + ': old inherited steps removed', inherited.next_steps_json, '[]')
+  eq(driver + ': old dependent digest scrubbed', inherited.body_json, '{}')
   eq(driver + ': only independent handoff intact', snapshots.map(row => row.current_goal), [null, null, null, cleanText])
   eq(driver + ': independent digest intact', snapshots[3].body_json, JSON.stringify({ goal: cleanText }))
   for (const [index, snapshot] of snapshots.slice(0, 3).entries()) {

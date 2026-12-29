@@ -18,6 +18,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { openDatabase } from '../dist/lib/adapter.js'
 import { appendSkillReview, readSkillReview, recordExternalSource, requestExternalSourceDeletion, requestErase, eraseSourceContent, eraseStatusOf, completeErase, eraseProofDigest } from '../packages/core/dist/index.js'
 import { Core } from '../dist/lib/store.js'
+import { decideGrowthCandidate, growthCandidateContentHash, listGrowthCandidates,
+  readConfirmedGrowthChanges, reflectGrowthCandidates } from '../packages/core/dist/index.js'
 import { MIGRATIONS, SCHEMA_VERSION } from '../dist/lib/schema.js'
 import { applyRestore, createArchive, prepareRestore, verifyArchive } from '../dist/lib/archive.js'
 import {
@@ -544,6 +546,81 @@ async function main(): Promise<void> {
     try {
       check('保留两个来源版本的撤回记录', current.prepare('SELECT COUNT(*) n FROM external_source_deletion_events').get()?.n === 2)
     } finally { current.close() }
+  }
+
+  for (const mode of ['restricted', 'secret', 'late'] as const) {
+    const { dir, db } = await makeDataDir('disclosure-privacy-' + mode)
+    const core = new Core({ db, config: {}, dataDir: dir })
+    const statement = '用户每周会整理一次项目进度记录。'
+    const { sourceId } = await core.capture({ origin: 'user', channel: 'desktop', platform: 'desktop',
+      text: statement, sessionRef: 'disclosure-restore' })
+    const old = mode === 'secret' ? 'restricted' : 'public'
+    const { artifactId } = await core.remember({ statement, kind: 'fact', sourceIds: [sourceId], disclosure: old })
+    const archive = createArchive({ db, dataDir: dir, version: 'test', schemaVersion: SCHEMA_VERSION,
+      algorithmVersion: 'grow-1', counts: { events: db.get<{ n: number }>('SELECT COUNT(*) n FROM events')!.n, sources: 1 } })
+    const restrict = (disclosure: string) => core.revise({ artifactId, statement: statement + '仅限本人查看。',
+      sourceIds: [sourceId], refs: [artifactId], disclosure })
+    if (mode !== 'late') await restrict(mode)
+    const view = prepareRestorePackage({ dataDir: dir, file: archive.file, schemaVersion: SCHEMA_VERSION, db })
+    if (mode !== 'late') check(mode + ' 披露收紧进入恢复预览', view.privacyImpact?.restricted === 1)
+    confirmRestore({ dataDir: dir, db, restoreId: view.restoreId, confirmation: view.packageId,
+      version: 'test', schemaVersion: SCHEMA_VERSION, algorithmVersion: 'grow-1',
+      privacyConfirmation: view.privacyImpact?.fingerprint })
+    if (mode === 'late') await restrict('secret')
+    db.close()
+    if (mode === 'late') {
+      check('恢复已排队时收紧披露阻止覆盖', (grab(() => applyPendingRestore({ dataDir: dir })) as any)?.code === 'E_RESTORE_RECOVERY_REQUIRED')
+      continue
+    }
+    assert.ok(applyPendingRestore({ dataDir: dir }).applied)
+    const restored = (await openDatabase({ file: join(dir, 'memory.sqlite3') })).db
+    try {
+      const rows = restored.all('SELECT revision, statement, disclosure FROM artifact_revisions WHERE artifact_id=? ORDER BY revision', [artifactId])
+      check(mode + ' 旧包只追加更严的披露，不抹掉历史', rows.length === 2 && rows[0].disclosure === old && rows[1].disclosure === mode)
+      check(mode + ' 只恢复归档内的文字', rows.every(row => row.statement === statement))
+    } finally { restored.close() }
+  }
+
+  for (const mode of ['confirmed', 'proposed', 'reject', 'late'] as const) {
+    const { dir, db } = await makeDataDir('growth-privacy-' + mode)
+    const core = new Core({ db, config: {}, dataDir: dir })
+    const statement = '用户习惯在每周五下午整理本周的项目工作记录。'
+    const source = await core.capture({ origin: 'user', channel: 'desktop', platform: 'desktop',
+      text: statement, sessionRef: 'growth-restore' })
+    await core.remember({ statement, kind: 'fact', sourceIds: [source.sourceId], disclosure: 'public' })
+    assert.equal(reflectGrowthCandidates(db, { minBatch: 1 }).candidates, 1)
+    const [{ candidateId }] = listGrowthCandidates(db)
+    const expectedHash = growthCandidateContentHash(db, candidateId).hash
+    const decide = (decision: 'confirm' | 'withdraw' | 'reject') =>
+      decideGrowthCandidate(db, { candidateId, decision, expectedHash, decidedBy: 'os:restore-test' })
+    if (mode === 'confirmed' || mode === 'late') decide('confirm')
+    const archive = createArchive({ db, dataDir: dir, version: 'test', schemaVersion: SCHEMA_VERSION,
+      algorithmVersion: 'grow-1', counts: { events: db.get<{ n: number }>('SELECT COUNT(*) n FROM events')!.n, sources: 1 } })
+    if (mode === 'proposed') decide('confirm')
+    if (mode !== 'late') decide(mode === 'reject' ? 'reject' : 'withdraw')
+    const ledger = 'SELECT confirmation_id, decision, content_hash FROM growth_confirmations ORDER BY rowid'
+    const before = db.all(ledger)
+    const view = prepareRestorePackage({ dataDir: dir, file: archive.file, schemaVersion: SCHEMA_VERSION, db })
+    const confirm = { dataDir: dir, db, restoreId: view.restoreId, confirmation: view.packageId,
+      version: 'test', schemaVersion: SCHEMA_VERSION, algorithmVersion: 'grow-1' }
+    if (mode !== 'late') {
+      check(mode + ' 成长否决进入旧包恢复预览', view.privacyImpact?.withdrawn === 1)
+      check(mode + ' 恢复记录只含指纹和计数', !JSON.stringify(readRestoreJournal(dir)).includes(statement))
+    }
+    confirmRestore({ ...confirm, privacyConfirmation: view.privacyImpact?.fingerprint })
+    if (mode === 'late') decide('withdraw')
+    db.close()
+    if (mode === 'late') {
+      check('排队后撤回成长阻止旧包覆盖', (grab(() => applyPendingRestore({ dataDir: dir })) as any)?.code === 'E_RESTORE_RECOVERY_REQUIRED')
+      continue
+    }
+    assert.ok(applyPendingRestore({ dataDir: dir }).applied)
+    const restored = (await openDatabase({ file: join(dir, 'memory.sqlite3') })).db
+    try {
+      check(mode + ' 旧包恢复后不复活成长', readConfirmedGrowthChanges(restored).length === 0 &&
+        listGrowthCandidates(restored).length === 0)
+      check(mode + ' 决策 ID、顺序和哈希保持一致', JSON.stringify(restored.all(ledger)) === JSON.stringify(before))
+    } finally { restored.close() }
   }
 
   // 包内有原文，目标机后来遗忘、撤回并请求擦除。

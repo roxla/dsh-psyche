@@ -43,6 +43,7 @@ let renew
 let renewActive
 let expireDetail
 let busy = false
+let heldScene
 const backoff = []
 const nativeTimeout = win.setTimeout.bind(win)
 win.setTimeout = (callback, ms, ...args) => {
@@ -62,6 +63,7 @@ win.fetch = async (path, init) => {
     return new Promise((resolve) => pending.set(url.searchParams.get('id'), { resolve, signal: init.signal }))
   }
   if (url.searchParams.has('state')) return response({ ok: true })
+  if (heldScene) return heldScene.promise
   if (busy) return response({ ok: false, error: { code: 'E_OWNER_BUSY' } }, 429)
   return response(reply)
 }
@@ -226,12 +228,32 @@ try {
     && container.textContent.includes('意识簇目录') && !/群岛|灯塔|海岸|水下经历/.test(container.textContent))
   await step(() => click(container.querySelector('.lb-sea-entry')))
   const stale = pending.get(A.id)
-  reply = { ...modern, nodes: [B], clusters: [{ ...modern.clusters[0], memories: 1 }] }
+  const detailCalls = () => calls.filter(({url}) => url.pathname === '/api/psyche/node').length
+  const priorDetails = detailCalls()
+  heldScene = Promise.withResolvers()
   await step(() => renew())
-  await step(() => stale.resolve(response(detail(A.id, '已被移除的内容'))))
+  await step(() => stale.resolve(response(detail(A.id, '旧详情迟到'))))
+  check('renewal retires the old request before fetching another detail', stale.signal.aborted &&
+    detailCalls() === priorDetails && !container.textContent.includes('旧详情迟到'))
+  reply = { ...modern, nodes: [B], clusters: [{ ...modern.clusters[0], memories: 1 }] }
+  await step(() => heldScene.resolve(response(reply)))
+  heldScene = null
   check('foreground renewal drops removed nodes and pending drill-down', stale.signal.aborted &&
-    !container.textContent.includes('第一条') && !container.textContent.includes('已被移除的内容') &&
+    detailCalls() === priorDetails && !container.textContent.includes('第一条') && !container.textContent.includes('旧详情迟到') &&
     container.querySelectorAll('.lb-sea-entry').length === 1)
+  await step(() => click(container.querySelector('.lb-sea-entry')))
+  await step(() => pending.get(B.id).resolve(response(detail(B.id, '上次可见正文'))))
+  check('the selected entry has a readable detail before refresh', container.textContent.includes('上次可见正文'))
+  heldScene = Promise.withResolvers()
+  await step(() => click(container.querySelector('[aria-label="刷新意识空间"]')))
+  check('manual refresh hides the previous body during revalidation',
+    !container.textContent.includes('上次可见正文') && detailCalls() === priorDetails + 1)
+  await step(() => heldScene.resolve(response(reply)))
+  heldScene = null
+  await step(() => pending.get(B.id).resolve(response(detail(B.id, '新核对正文'))))
+  check('an unchanged selection gets exactly one fresh detail after revalidation',
+    container.textContent.includes('新核对正文') && detailCalls() === priorDetails + 2)
+  await step(() => click(container.querySelector('[aria-label="退出深潜"]')))
   const button = text => [...container.querySelectorAll('button')].find(b => b.textContent === text)
   const topicA = {...A,revision:1,label:'第一条 扬帆 月光'}
   const topicB = {...B,revision:2,label:'第二条 扬帆 月光',cluster:'other'}

@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto'
 import { derivedArtifactVisible, derivedSourceVisible, sameScopeEvidenceActive } from './derived-access.js'
 import { desktopExpressionSources, expressionDirections, stableExpression } from './expression-preference.js'
 import { growthSemanticKey } from './growth-reflection.js'
+import { growthRenewalAllowed } from './growth-renewal.js'
 import type { Db } from './adapter.js'
 import { PREFIX, newId } from './ids.js'
 
@@ -263,7 +264,7 @@ export function listGrowthCandidates(db: Db, options: { personaId?: string; stat
         ORDER BY created_at ASC, candidate_id ASC LIMIT ?`,
       [personaId, status, limit],
     )
-    .map((row) => row)
+    .filter(row => growthEvidenceActive(db, row.candidate_id))
   return rows.map((row) => {
     const latest = latestDecision(db, row.candidate_id)
     return {
@@ -288,11 +289,18 @@ export function readConfirmedGrowthChanges(
   options: { personaId?: string; limit?: number; requirePersonalEvidence?: boolean } = {},
 ): ConfirmedGrowthChange[] {
   const personaId = options.personaId ?? PERSONA
-  const limit = Math.max(1, Math.min(options.limit ?? 3, 10))
+  const limit = Number.isSafeInteger(options.limit) ? Math.max(1, Math.min(options.limit!, 10)) : 3
   const evidence = options.requirePersonalEvidence ? derivedSourceVisible('gcs.source_id', { surface: 'personal' }) : null
-  const rows = db
-    .all<{ candidate_id: string; statement: string; decided_at: string; decided_by: string; content_hash: string }>(
-      `SELECT c.candidate_id, c.statement, g.decided_at, g.decided_by, g.content_hash
+  // Restriction of the latest artifact revision can invalidate a confirmation
+  // even when all source rows remain public. Limit *after* revalidation, using
+  // a stable cursor in one read snapshot so rejected rows cannot hide siblings.
+  type Row = { candidate_id: string; statement: string; decided_at: string; decided_by: string; content_hash: string; seq: number }
+  return db.transaction(() => {
+    const items: ConfirmedGrowthChange[] = []
+    let cursor: Row | undefined
+    while (items.length < limit) {
+      const page: Row[] = db.all<Row>(
+      `SELECT c.candidate_id, c.statement, g.decided_at, g.decided_by, g.content_hash, g.rowid AS seq
          FROM growth_candidates c
          JOIN growth_confirmations g
            ON g.candidate_id = c.candidate_id
@@ -310,19 +318,22 @@ export function readConfirmedGrowthChanges(
           )
           ${evidence === null ? '' : `AND EXISTS (SELECT 1 FROM growth_candidate_sources es WHERE es.candidate_id = c.candidate_id)
             AND NOT EXISTS (SELECT 1 FROM growth_candidate_sources gcs WHERE gcs.candidate_id = c.candidate_id AND NOT (${evidence.sql}))`}
-        ORDER BY g.decided_at DESC LIMIT ?`,
-      [personaId, ...(evidence?.params ?? []), limit],
-    )
-    .map((row) => row)
-    // P5-R：投影前重新授权——当前内容仍与确认快照一致，且全部证据仍在、未被外部来源删除事件下架。
-    .filter((row) => confirmedChangeStillValid(db, row.candidate_id, row.content_hash) &&
-      (!options.requirePersonalEvidence || currentPersonalBasis(db, row.candidate_id)))
-  return rows.map((row) => ({
-    candidateId: row.candidate_id,
-    statement: truncate(row.statement, MAX_STATEMENT),
-    decidedAt: row.decided_at,
-    decidedBy: row.decided_by,
-  }))
+          ${cursor ? 'AND (g.decided_at, g.rowid) < (?, ?)' : ''}
+        ORDER BY g.decided_at DESC, g.rowid DESC LIMIT ?`,
+        [personaId, ...(evidence?.params ?? []), ...(cursor ? [cursor.decided_at, cursor.seq] : []), limit],
+      )
+      for (const row of page) {
+        if (!confirmedChangeStillValid(db, row.candidate_id, row.content_hash) ||
+            (options.requirePersonalEvidence && !currentPersonalBasis(db, row.candidate_id))) continue
+        items.push({ candidateId: row.candidate_id, statement: truncate(row.statement, MAX_STATEMENT),
+          decidedAt: row.decided_at, decidedBy: row.decided_by })
+        if (items.length === limit) break
+      }
+      if (page.length < limit) break
+      cursor = page[page.length - 1]
+    }
+    return items
+  }, { deferred: true })
 }
 
 /** Only the desktop Owner surface may approve these rules. Never expose the raw input to a model. */
@@ -387,7 +398,21 @@ function growthEvidenceActive(db: Db, candidateId: string): boolean {
       THEN 1 END) AS active
     FROM growth_candidate_sources g LEFT JOIN sources s ON s.source_id=g.source_id
     WHERE g.candidate_id=?`, [candidateId])
-  return !!result && result.total > 0 && result.active === result.total
+  if (!result || !result.total || result.active !== result.total || !growthRenewalAllowed(db, candidateId)) return false
+  // A candidate may have been created from only one session's portion of
+  // a multi-source artifact. Revocation of a different contributor still
+  // invalidates the exact claim and its quoted provenance.
+  const denied = db.all<{ artifact_id: string; type: string; scope: string; semantic_key: string }>(
+    `SELECT DISTINCT e.artifact_id,c.type,c.scope,c.semantic_key
+       FROM growth_candidates c JOIN growth_candidate_sources g ON g.candidate_id=c.candidate_id
+       JOIN artifact_evidence e ON e.source_id=g.source_id
+       JOIN artifact_revisions r ON r.artifact_id=e.artifact_id AND r.revision=e.revision
+      WHERE c.candidate_id=? AND c.statement=r.statement AND EXISTS (
+        SELECT 1 FROM artifact_evidence other LEFT JOIN sources s ON s.source_id=other.source_id
+        WHERE other.artifact_id=e.artifact_id AND other.revision=e.revision
+          AND (s.source_id IS NULL OR NOT (${sameScopeEvidenceActive('s', 'growth')}))
+      )`, [candidateId])
+  return !denied.some(row => row.semantic_key === growthSemanticKey(row.type, row.artifact_id, row.scope))
 }
 
 function truncate(text: string, max: number): string {

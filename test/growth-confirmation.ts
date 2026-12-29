@@ -263,6 +263,34 @@ for (const sourceType of ['desktop', 'web', 'mismatch', 'quoted', 'missing-proof
   eq('列表不再显示失效内容', list().items.length, 0)
 }
 
+// A confirmed item can lose its personal basis without a withdrawal event.
+// Its position must not consume the only slot or hide an older valid fact.
+{
+  const db = await freshDb()
+  const statements = ['我把写作列为本周目标。', '我想规律地整理读书笔记。', '我选择每周进行一次徒步活动。']
+  for (const [i, statement] of statements.entries()) {
+    const source = addSource(db, { channel: 'desktop', platform: 'dsh' })
+    addFact(db, { sourceIds: [source], statement, disclosure: 'public' })
+    reflectGrowthCandidates(db, { minBatch: 1, now: T1, candidateFilter: false, perContactDaily: 10, globalDaily: 10 })
+    const row = listGrowthCandidates(db).find(item => item.statement === statement)!
+    decideGrowthCandidate(db, { candidateId: row.candidateId, decision: 'confirm', decidedBy: OWNER,
+      expectedHash: growthCandidateContentHash(db, row.candidateId).hash, now: new Date(T1.getTime() + (i === 0 ? 0 : 1)) })
+    if (i !== 0) {
+      const id = db.get('SELECT artifact_id FROM artifact_revisions WHERE statement=?', [statement]).artifact_id
+      db.run(`INSERT INTO artifact_revisions (artifact_id,revision,state,statement,subject_refs,disclosure,created_at,updated_at)
+        VALUES (?,2,'active',?,'["user"]','restricted',?,?)`, [id, statement, T2, T2])
+      db.run(`INSERT INTO artifact_evidence (artifact_id,revision,source_id,relation,independence_key,created_at)
+        VALUES (?,2,?,'supports','restricted',?)`, [id, source, T2])
+    }
+  }
+  const visible = () => readConfirmedGrowthChanges(db,{ limit: 1, requirePersonalEvidence:true })
+  eq('同一时间确认按最后裁决优先', readConfirmedGrowthChanges(db, {limit:1})[0]?.statement, statements[2])
+  eq('两条失去披露的确认不遮挡仍获准的旧条目', visible().map(row => row.statement), [statements[0]])
+  const allowed = db.get('SELECT candidate_id FROM growth_candidates WHERE statement=?',[statements[0]]).candidate_id
+  decideGrowthCandidate(db, { candidateId:allowed, decision:'withdraw', decidedBy:OWNER })
+  eq('最后一条可见记录撤回后不回退到无权条目',visible(),[])
+}
+
 for (const change of ['withdraw', 'forget', 'restricted']) {
   const db = await freshDb()
   const source = addSource(db, { channel: 'desktop', platform: 'dsh' })

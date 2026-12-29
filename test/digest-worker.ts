@@ -8,6 +8,7 @@
  *   4. 归属核验：同序号不同会话时，传给模型的输入与落库摘要只能属于作业所属会话。
  */
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -18,8 +19,27 @@ import {
   DIGEST_LEASE_MS,
   claimDigestJob,
   enqueueDigestJob,
+  readActivityBudget,
+  readActivityBudgetLimits,
+  resumeDigestBacklog,
+  hasQuarantinedSeal,
   successfulWatermark,
 } from '../packages/core/dist/index.js'
+import type { transportAdmission } from '../dist/lib/transport-admission.js'
+
+function frozenProjection(messages: Parameters<DigestStreamLike['stream']>[0]['messages']) {
+  const copy = structuredClone(messages)
+  for (const message of copy) {
+    Object.freeze(message.source)
+    for (const part of message.content) Object.freeze(part)
+    Object.freeze(message.content)
+    Object.freeze(message)
+  }
+  return Object.freeze(copy)
+}
+import type { HostUsageOptions } from '../dist/lib/host-usage.js'
+import { createDigestSummarizer, type DigestStreamLike } from '../dist/lib/digest-summarizer.js'
+import { internalUsageId, readSelfUsage, recordSelfCall, UsageWriter } from '../dist/lib/self-usage.js'
 import { runDigestWorkerOnce, type DigestWorkerInput } from '../dist/lib/digest-worker.js'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
@@ -738,6 +758,25 @@ try {
     assert.equal(calls, 1)
   })
 
+  await test('默认受限素材在准备摘要时拦下，零模型调用', async () => {
+    clock = T0
+    isolate('bind_private')
+    const jobId = seedJob({
+      bindingId: 'bind_private', projectId: 'proj_private', sessionRef: 'sess-private',
+      sources: [{ id: 'src_private', text: '一次性资料', turn: 'turn@1' }],
+    })
+    const core = new Core({ db, config: {}, logger: quiet, dataDir: dir })
+    await core.remember({ kind: 'fact', statement: '一次性资料', sourceIds: ['src_private'] })
+    let calls = 0
+    await runDigestWorkerOnce({ db, now, summarize: async () => {
+      calls++
+      return { goal: '不可派发', provider: 'probe', model: 'probe' }
+    } })
+    assert.equal(calls, 0)
+    assert.equal(digests(jobId).length, 0)
+    assert.equal(successfulWatermark(db, 'bind_private'), 0)
+  })
+
   await test('模型处理中遗忘证据对应的结论会拦下迟到摘要', async () => {
     clock = T0
     isolate('bind_forget')
@@ -746,7 +785,7 @@ try {
       sources: [{ id: 'src_forget', text: '一次性资料', turn: 'turn@1' }],
     })
     const core = new Core({ db, config: {}, logger: quiet, dataDir: dir })
-    const fact = await core.remember({ kind: 'fact', statement: '一次性资料', sourceIds: ['src_forget'] })
+    const fact = await core.remember({ kind: 'fact', statement: '一次性资料', sourceIds: ['src_forget'], disclosure: 'public' })
     let forgotten = false
     await runDigestWorkerOnce({
       db, now,
@@ -796,6 +835,626 @@ try {
     assert.equal(digests(jobId).length, 0)
     assert.equal(successfulWatermark(db, 'bind_w11_commit'), 0)
     assert.equal(jobRow(jobId)?.attempts, 0)
+  })
+
+  await test('摘要逐次准入：等待期间素材隔离、换路由、换人格和租约过期都禁止发送', async () => {
+    const writer = await openDatabase({ file, driverPreference: 'auto', logger: quiet })
+    try {
+      for (const action of ['quarantine', 'control', 'route', 'persona', 'expired', 'retry', 'missing', 'projected-route', 'unmapped-retry', 'late-stop']) {
+        clock = T0
+        const bindingId = 'bind_admit_' + action
+        isolate(bindingId)
+        const source = 'src_admit_' + action
+        const jobId = seedJob({ bindingId, projectId: 'proj_admit_' + action, sessionRef: 'sess-admit-' + action,
+          sources: [{ id: source, text: '测试摘要准入', turn: 'turn@1' }] })
+        let current = true
+        let provider = 'fixture'
+        let sent = 0
+        let closed = 0
+        type Gate = NonNullable<ReturnType<typeof transportAdmission>>
+        let admit: Parameters<Gate['bind']>[1] | undefined
+        let bound: HostUsageOptions | undefined
+        const stream: DigestStreamLike & { transportAdmission: Gate } = {
+          transportAdmission: {
+            protocol: 'dsh.transport-admission/2',
+            bind(request, callback) {
+              bound = request
+              admit = callback
+              return () => { closed++ }
+            },
+          },
+          async *stream(request) {
+            const attempt = (id: string) => {
+              if (!admit) {
+                sent++
+                return
+              }
+              const effective = Object.freeze({ ...request, messages: frozenProjection(request.messages),
+                provider: action === 'projected-route' ? 'switched-after-queue' : request.provider })
+              admit({ id, request, effective, accept() {
+                assert.equal(db.inTransaction, true)
+                sent++
+                return true
+              } })
+            }
+            if (action === 'retry' || action === 'unmapped-retry') attempt('first')
+            if (action === 'quarantine' || action === 'retry') {
+              writer.db.run('INSERT INTO quarantined_sources(source_id,reason,quarantined_at) VALUES (?,?,?)',
+                [source, 'withdrawn', iso(T0)])
+            }
+            if (action === 'route') provider = 'different'
+            if (action === 'persona') current = false
+            if (action === 'expired') clock = new Date(T0.getTime() + LEASE)
+            if (action !== 'missing') attempt('dispatch')
+            yield { type: 'text-delta', text: '{"goal":"测试结果"}' }
+            if (action === 'late-stop') yield { type: 'finish', reason: { kind: 'tool-calls' } }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          },
+        }
+        const result = await runDigestWorkerOnce({
+          db, now, authorize: () => true, resolveRoute: () => ({ provider, model: 'test' }),
+          summarize: createDigestSummarizer({ stream, admission: { db, current: () => current } }),
+        })
+        const delivered = { control: 1, retry: 1, 'unmapped-retry': 2, 'late-stop': 1 } as Record<string, number>
+        assert.equal(sent, delivered[action] ?? 0, action)
+        assert.equal(closed, 1, action)
+        assert.ok(bound && Object.isFrozen(bound) && Object.isFrozen(bound.messages))
+        assert.equal(digests(jobId).length, action === 'control' ? 1 : 0, action)
+        assert.equal(result.succeeded, action === 'control' ? 1 : 0, action)
+        if (action === 'late-stop') {
+          assert.equal(result.failed, 1)
+          assert.equal(result.steps[0]?.failure, 'summarize-failed')
+          assert.equal(jobRow(jobId)?.attempts, 1)
+          assert.equal(jobRow(jobId)?.status, 'pending')
+          assert.equal(jobRow(jobId)?.error_code, 'digest-summarize-failed')
+          assert.equal(successfulWatermark(db, bindingId), 0)
+        } else if (action === 'retry') {
+          // First ticket was consumed. Rejecting a later ticket cannot refund it.
+          assert.equal(jobRow(jobId)?.attempts, 1)
+          assert.equal(jobRow(jobId)?.status, 'failed')
+          assert.equal(jobRow(jobId)?.error_code, 'digest-dispatch-unresolved')
+        } else if (action === 'unmapped-retry') {
+          assert.equal(jobRow(jobId)?.attempts, 1)
+          assert.equal(jobRow(jobId)?.status, 'failed')
+          assert.equal(jobRow(jobId)?.error_code, 'digest-response-unattributed')
+        } else if (action !== 'control') assert.equal(jobRow(jobId)?.attempts, 0, action)
+      }
+    } finally { writer.db.close() }
+  })
+
+  await test('过期的终态失败不可写回；重开库后新领取只结算自己的摘要，两次用量各归一笔', async () => {
+    const bindingId = 'bind_restart_settle'
+    isolate(bindingId)
+    clock = T0
+    const jobId = seedJob({ bindingId, projectId: 'proj_restart_settle', sessionRef: 'sess-restart-settle',
+      sources: [{ id: 'src_restart_settle', text: '合成材料', turn: 'restart@1' }] })
+    const resolveRoute = () => ({ provider: 'fixture', model: 'local' })
+    const summarize = (conn: typeof db, expired: boolean) => createDigestSummarizer({
+      stream: { async *stream() {
+        yield { type: 'usage', usage: { inputTokens: expired ? 8 : 12, outputTokens: 3 } }
+        if (expired) clock = new Date(T0.getTime() + LEASE)
+        yield { type: 'text-delta', index: 0, text: expired ? 'invalid' : '{"goal":"recovered"}' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      } },
+      recordUsage: receipt => recordSelfCall(conn, receipt),
+    })
+    const old = await runDigestWorkerOnce({ db, now, resolveRoute, retryDelayMs: [],
+      summarize: summarize(db, true) })
+    const before = jobRow(jobId)
+    console.log('expired terminal:', old.steps[0]?.status, before?.status, before?.attempts)
+    assert.equal(old.steps[0]?.status, 'lease-lost')
+    assert.equal(before?.status, 'running')
+    assert.equal(before?.attempts, 1)
+    assert.equal(digests(jobId).length, 0)
+    assert.equal(successfulWatermark(db, bindingId), 0)
+    const reopened = await openDatabase({ file, driverPreference: 'auto', logger: quiet })
+    try {
+      const next = { db: reopened.db, now, resolveRoute, summarize: summarize(reopened.db, false) }
+      assert.equal((await runDigestWorkerOnce(next)).succeeded, 1)
+      assert.equal((await runDigestWorkerOnce(next)).processed, 0)
+      assert.equal(jobRow(jobId)?.attempts, 2)
+      assert.equal(digests(jobId).length, 1)
+      assert.equal(JSON.parse(digests(jobId)[0].body_json).goal, 'recovered')
+      assert.equal(successfulWatermark(db, bindingId), 2)
+      const rows = reopened.db.all<{ call_id: string; tokens: number }>(
+        'SELECT call_id, cache_miss + output AS tokens FROM self_usage_calls WHERE purpose = ? ORDER BY tokens', ['digest'])
+      assert.equal(rows.length, 2)
+      assert.notEqual(rows[0].call_id, rows[1].call_id)
+      assert.deepEqual(rows.map(row => row.tokens), [11, 15])
+      assert.equal(rows[0].call_id.split(':')[2], rows[1].call_id.split(':')[2])
+      assert.equal(rows[0].call_id.split(':')[2].length, 64)
+      console.log('reopen: 1 digest, 2 distinct receipts (11 + 15), 0 duplicate claims')
+    } finally { reopened.db.close() }
+  })
+
+  await test('确认派发后租约恰好到期并撤权：旧回调不可退回未决作业或允许重发', async () => {
+    const bindingId = 'bind_expire_revoke'
+    isolate(bindingId)
+    clock = T0
+    const jobId = seedJob({ bindingId, projectId: 'proj_expire_revoke', sessionRef: 'sess-expire-revoke',
+      sources: [{ id: 'src_expire_revoke', text: '合成材料', turn: 'turn@1' }] })
+    const peer = (await openDatabase({ file, driverPreference: 'auto', logger: quiet })).db
+    let allow = true
+    let calls = 0
+    try {
+      const worker = { db, now, authorize: () => allow, resolveRoute: () => ({ provider: 'fixture', model: 'test' }),
+        summarize: async () => {
+          calls++
+          assert.equal(jobRow(jobId)?.error_code, 'digest-dispatch-pending')
+          clock = new Date(T0.getTime() + LEASE)
+          allow = false
+          return { goal: '过期结果不得落库', provider: 'fixture', model: 'test' }
+        } }
+      const out = await runDigestWorkerOnce(worker)
+      assert.equal(out.steps[0]?.status, 'lease-lost')
+      assert.equal(jobRow(jobId)?.attempts, 1)
+      assert.equal(jobRow(jobId)?.error_code, 'digest-dispatch-pending')
+      peer.run('UPDATE project_session_bindings SET unbound_at=? WHERE binding_id=?', [iso(clock), bindingId])
+      allow = true
+      clock = new Date(clock.getTime()+61000)
+      assert.equal((await runDigestWorkerOnce({ ...worker, db: peer })).processed, 0)
+      assert.equal(jobRow(jobId)?.error_code, 'digest-dispatch-unresolved')
+      assert.equal(successfulWatermark(peer, bindingId), 0)
+      assert.equal(digests(jobId).length, 0)
+      assert.equal(calls, 1)
+    } finally { peer.close() }
+  })
+
+  for (const fault of ['accept-throws', 'lost-stream', 'receipt-rollback', 'no-terminal', 'settlement-error']) {
+    await test('真实摘要准入后的未决请求不重放：' + fault, async () => {
+      const bindingId = 'bind_dispatch_' + fault
+      isolate(bindingId)
+      clock = T0
+      const jobId = seedJob({ bindingId, projectId: 'proj_dispatch_' + fault, sessionRef: 'sess-dispatch-' + fault,
+        sources: [{ id: 'src_dispatch_' + fault, text: '合成输入', turn: 't@1' }] })
+      type Gate = NonNullable<ReturnType<typeof transportAdmission>>
+      let admit: Parameters<Gate['bind']>[1] | undefined
+      let calls = 0
+      let usage = 0
+      let allow = true
+      const peer = (await openDatabase({ file, driverPreference: 'auto', logger: quiet })).db
+      try {
+        const stream: DigestStreamLike & { transportAdmission: Gate } = {
+          transportAdmission: { protocol: 'dsh.transport-admission/2', bind(_r, cb) { admit = cb; return () => {} } },
+          async *stream(request) {
+            const effective = Object.freeze({ ...request, messages: frozenProjection(request.messages) })
+            admit!({ id: 'only', request, effective, accept() {
+              calls++
+              if (fault === 'accept-throws') throw Error('lost transport ack')
+              return true
+            } })
+            if (fault === 'lost-stream') { allow = false; throw Error('disconnected') }
+            if (fault === 'no-terminal') return
+            yield { type: 'text-delta', text: '{"goal":"ok"}' }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          },
+        }
+        const summarize = createDigestSummarizer({ stream, admission: { db, current: () => true },
+          recordUsage: () => { usage++ },
+          activityBudget: async (_action, _signal, run) => {
+            const value = await run()
+            if (fault === 'settlement-error') throw Error('lost activity settlement')
+            return value
+          } })
+        const worker = { db, now, authorize: () => allow, resolveRoute: () => ({ provider: 'fixture', model: 'test' }), summarize }
+        if (fault === 'receipt-rollback') {
+          db.run("CREATE TEMP TRIGGER reject_receipt BEFORE UPDATE OF status ON digest_jobs WHEN NEW.status='succeeded' BEGIN SELECT RAISE(ABORT,'receipt rejected'); END")
+          try { await assert.rejects(runDigestWorkerOnce(worker), /receipt rejected/) }
+          finally { db.run('DROP TRIGGER reject_receipt') }
+          assert.equal(jobRow(jobId)?.error_code, 'digest-dispatch-pending')
+        } else await runDigestWorkerOnce(worker)
+        allow = true
+        clock = new Date(T0.getTime() + LEASE + 60001)
+        const again = await runDigestWorkerOnce({ ...worker, db: peer })
+        console.log(fault, calls, usage, jobRow(jobId)?.error_code)
+        assert.equal(again.processed, 0)
+        assert.equal(calls, 1)
+        assert.equal(usage, 1)
+        assert.equal(jobRow(jobId)?.error_code, 'digest-dispatch-unresolved')
+        assert.equal(jobRow(jobId)?.attempts, 1)
+        assert.equal(successfulWatermark(peer, bindingId), 0)
+        assert.equal(digests(jobId).length, 0)
+        resumeDigestBacklog({ db: peer, now: clock, autoEnabled: true })
+        const { replanAfterCommit } = await import('../packages/core/dist/session-digest.js')
+        const replanned = replanAfterCommit({ db: peer, bindingId, now: clock, leaseMs: LEASE, autoEnabled: true })
+        assert.notEqual(replanned.replan, 'failed')
+        assert.notEqual(replanned.replan, 'planned')
+        assert.equal(claimDigestJob({ db: peer, now: clock }), null)
+        assert.equal(jobRow(jobId)?.error_code, 'digest-dispatch-unresolved')
+      } finally { peer.close() }
+    })
+  }
+
+  await test('响应无法归属同时撤权：不得退还已派发的尝试或重新派发', async () => {
+    const bindingId = 'bind_unattributed_revoke'
+    isolate(bindingId)
+    clock = T0
+    const jobId = seedJob({ bindingId, projectId: 'proj_unattributed_revoke', sessionRef: 'sess-unattributed-revoke',
+      sources: [{ id: 'src_unattributed_revoke', text: '合成材料', turn: 'revoke@1' }] })
+    let allowed = true
+    let calls = 0
+    const worker = { db, now, authorize: () => allowed, summarize: async () => {
+      calls++
+      allowed = false
+      throw Object.assign(new Error('unattributed'), { code: 'digest-response-unattributed' })
+    } }
+    const run = await runDigestWorkerOnce(worker)
+    const first = jobRow(jobId)
+    allowed = true
+    clock = new Date(T0.getTime() + LEASE + 60000)
+    const later = await runDigestWorkerOnce(worker)
+    console.log('unattributed + revoked:', first?.status, first?.attempts, 'calls:', calls)
+    assert.equal(calls, 1)
+    assert.equal(later.processed, 0)
+    assert.equal(run.steps[0]?.failure, 'response-unattributed')
+    assert.equal(first?.status, 'failed')
+    assert.equal(first?.attempts, 1)
+    assert.equal(digests(jobId).length, 0)
+    assert.equal(successfulWatermark(db, bindingId), 0)
+  })
+
+  await test('撤权与无归属响应恰逢租约到期：新连接不能重发，其他绑定不受影响', async () => {
+    const bindingId = 'bind_expired_revoke'
+    isolate(bindingId)
+    clock = T0
+    const jobId = seedJob({ bindingId, projectId: 'proj_expired_revoke', sessionRef: 'sess-expired-revoke',
+      sources: [{ id: 'src_expired_revoke', text: '合成材料', turn: 'expired-revoke@1' }] })
+    let allowed = true
+    let calls = 0
+    const worker = { db, now, authorize: () => allowed, summarize: async () => {
+      calls++
+      clock = new Date(T0.getTime() + LEASE)
+      allowed = false
+      throw Object.assign(new Error('unattributed'), { code: 'digest-response-unattributed' })
+    } }
+    const old = await runDigestWorkerOnce(worker)
+    assert.equal(old.steps[0]?.status, 'lease-lost')
+    assert.equal(jobRow(jobId)?.status, 'running')
+    allowed = true
+    clock = new Date(T0.getTime() + LEASE + 60000)
+    const reopened = await openDatabase({ file, driverPreference: 'auto', logger: quiet })
+    try {
+      const later = await runDigestWorkerOnce({ ...worker, db: reopened.db })
+      console.log('expiry + revoked + unattributed: sends', calls, 'attempts', jobRow(jobId)?.attempts)
+      assert.equal(calls, 1)
+      assert.equal(later.processed, 0)
+      assert.equal(jobRow(jobId)?.error_code, 'digest-dispatch-unresolved')
+      assert.equal(jobRow(jobId)?.status, 'failed')
+      assert.equal(jobRow(jobId)?.attempts, 1)
+      assert.equal(digests(jobId).length, 0)
+      assert.equal(successfulWatermark(db, bindingId), 0)
+      const other = seedJob({ bindingId: 'bind_after_expiry', projectId: 'proj_after_expiry', sessionRef: 'sess-after-expiry',
+        sources: [{ id: 'src_after_expiry', text: '其他材料', turn: 'expired-revoke@1' }] })
+      const next = await runDigestWorkerOnce({ db: reopened.db, now,
+        summarize: async () => ({ goal: 'other', provider: 'test', model: 'local' }) })
+      assert.equal(next.steps[0]?.jobId, other)
+      assert.equal(next.succeeded, 1)
+    } finally { reopened.db.close() }
+  })
+
+  await test('已授权派发后强杀子进程：租期内不抢占，到期只对账，重复轮询零发送', async () => {
+    const bindingId = 'bind_digest_kill'
+    isolate(bindingId)
+    clock = T0
+    const jobId = seedJob({ bindingId, projectId: 'proj_digest_kill', sessionRef: 'sess-digest-kill',
+      sources: [{ id: 'src_digest_kill', text: '合成材料', turn: 'kill@1' }] })
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import { openDatabase } from '${new URL('../packages/core/dist/adapter.js', import.meta.url).href}'
+      import { runDigestWorkerOnce } from '${new URL('../dist/lib/digest-worker.js', import.meta.url).href}'
+      import { writeSync } from 'node:fs'
+      const {db} = await openDatabase({file:process.argv[1]})
+      await runDigestWorkerOnce({db,now:()=>new Date(process.argv[2]),authorize:()=>true,
+        summarize:async () => {
+          writeSync(1, 'sent-once')
+          process.kill(process.pid,'SIGKILL')
+        }})
+    `, file, iso(T0)], { windowsHide: true, encoding: 'utf8', timeout: 20000 })
+    assert.equal(child.error, undefined)
+    assert.notEqual(child.status, 0)
+    assert.equal(child.stdout, 'sent-once')
+    assert.equal(jobRow(jobId)?.error_code, 'digest-dispatch-pending')
+    let calls = 0
+    for (const offset of [LEASE - 1, LEASE, LEASE * 2]) {
+      clock = new Date(T0.getTime() + offset)
+      const result = await runDigestWorkerOnce({ db, now, authorize: () => true,
+        summarize: async () => { calls++; throw new Error('unexpected replay') } })
+      assert.equal(result.processed, 0)
+      assert.equal(jobRow(jobId)?.status, offset < LEASE ? 'running' : 'failed')
+    }
+    assert.equal(calls, 0)
+    assert.equal(jobRow(jobId)?.attempts, 1)
+    assert.equal(jobRow(jobId)?.error_code, 'digest-dispatch-unresolved')
+    assert.equal(digests(jobId).length, 0)
+    assert.equal(successfulWatermark(db, bindingId), 0)
+  })
+
+  await test('同绑定已有后段排队：在途、超期未决及无归属响应均挡住领取，其他绑定仍可领', async () => {
+    const bindingId = 'bind_a_dispatch_barrier'
+    isolate(bindingId)
+    const jobId = seedJob({ bindingId, projectId: 'proj_barrier', sessionRef: 'sess-barrier',
+      sources: [{ id: 'src_barrier', text: '已派发', turn: 'barrier@1' }] })
+    assert.equal(claimDigestJob({ db, now: T0 })?.jobId, jobId)
+    const later = enqueueDigestJob({ db, bindingId, fromSeq: 3, toSeq: 4, now: T0 }).job!
+    seedSource('src_later', 'sess-barrier', '后段', 'barrier@3')
+    sealInput(later.jobId, 1, 'src_later', 'barrier@3')
+    db.run('UPDATE digest_jobs SET from_consumption_seq=3,to_consumption_seq=4 WHERE job_id=?', [later.jobId])
+    const other = seedJob({ bindingId: 'bind_z_independent', projectId: 'proj_other', sessionRef: 'sess-other',
+      sources: [{ id: 'src_other', text: '独立', turn: 'other@1' }] })
+    const peer = (await openDatabase({ file, driverPreference: 'auto', logger: quiet })).db
+    try {
+      const at = (ms: number) => new Date(T0.getTime() + ms)
+      // 第一条已领但尚未写派发意图，另一进程也不能先把后段拿走。
+      assert.equal(claimDigestJob({ db: peer, now: at(1) })?.jobId, other)
+      db.run("UPDATE digest_jobs SET error_code='digest-dispatch-pending' WHERE job_id=?", [jobId])
+      assert.equal(claimDigestJob({ db: peer, now: at(LEASE - 1) }), null)
+      db.run("UPDATE digest_jobs SET status='cancelled' WHERE job_id=?", [other])
+      for (const ms of [LEASE, LEASE + 1]) {
+        assert.equal(claimDigestJob({ db: peer, now: at(ms) }), null)
+        assert.equal(jobRow(jobId)?.error_code, 'digest-dispatch-unresolved')
+      }
+      db.run("UPDATE digest_jobs SET error_code='digest-response-unattributed' WHERE job_id=?", [jobId])
+      assert.equal(claimDigestJob({ db: peer, now: at(LEASE + 2) }), null)
+      assert.equal(jobRow(later.jobId)?.attempts, 0)
+      assert.equal(jobRow(later.jobId)?.status, 'pending')
+      assert.equal(successfulWatermark(peer, bindingId), 0)
+      assert.equal(digests(later.jobId).length, 0)
+      // 对照组：已有明确失败的普通作业沿用原领取语义。
+      db.run("UPDATE digest_jobs SET error_code='digest-summary-invalid' WHERE job_id=?", [jobId])
+      assert.equal(claimDigestJob({ db: peer, now: at(LEASE + 3) })?.jobId, later.jobId)
+    } finally {
+      peer.close()
+    }
+  })
+
+  await test('后段先领，前段在派发前变为未决：不调用模型且只退回未派发的后段', async () => {
+    const bindingId = 'bind_raced_dispatch'
+    isolate(bindingId)
+    const later = seedJob({ bindingId, projectId: 'proj_raced', sessionRef: 'sess-raced',
+      sources: [{ id: 'src_raced', text: '后段', turn: 'raced@17' }], fromSeq: 17, toSeq: 24 })
+    const first = enqueueDigestJob({ db, bindingId, fromSeq: 9, toSeq: 16, now: T0 }).job!
+    db.run('UPDATE digest_jobs SET from_consumption_seq=9,to_consumption_seq=16 WHERE job_id=?', [first.jobId])
+    const peer = (await openDatabase({ file, driverPreference: 'auto', logger: quiet })).db
+    let calls = 0
+    try {
+      const run = await runDigestWorkerOnce({ db, now: () => T0, authorize: () => true,
+        resolveRoute: () => {
+          assert.equal(claimDigestJob({ db: peer, now: T0 })?.jobId, first.jobId)
+          peer.run("UPDATE digest_jobs SET status='failed',error_code='digest-response-unattributed' WHERE job_id=?", [first.jobId])
+          return { provider: 'probe', model: 'probe' }
+        },
+        summarize: async () => { calls++; throw new Error('unexpected dispatch') },
+      })
+      assert.equal(calls, 0)
+      assert.equal(run.steps[0]?.status, 'deferred')
+      assert.equal(jobRow(first.jobId)?.error_code, 'digest-response-unattributed')
+      assert.equal(jobRow(later)?.status, 'pending')
+      assert.equal(jobRow(later)?.attempts, 0)
+      assert.equal(successfulWatermark(peer, bindingId), 0)
+    } finally {
+      peer.close()
+    }
+  })
+
+  for (const damaged of [false, true]) await test(damaged
+    ? '强杀后素材同时失效：先隔离再对账，重启与迟到回执均不重复扣量'
+    : '预算派发后无响应强杀：重启即保守对账，迟到回执不复派或重复计费', async () => {
+    const bindingId = damaged ? 'bind_budget_lost' : 'bind_budget_kill'
+    isolate(bindingId)
+    const jobId = seedJob({ bindingId, projectId: 'proj_' + bindingId, sessionRef: 'sess-' + bindingId,
+      sources: [{ id: 'src_' + bindingId, text: '合成材料', turn: 'budget@1' }] })
+    const beforeBudget = db.get<{ n: number }>("SELECT COUNT(*) n FROM activity_budget_runs WHERE action='model-call'")!.n
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import { openDatabase, setActivityBudgetPolicy, readActivityBudgetLimits, runBudgetedActivity }
+        from '${new URL('../packages/core/dist/index.js', import.meta.url).href}'
+      import { runDigestWorkerOnce } from '${new URL('../dist/lib/digest-worker.js', import.meta.url).href}'
+      import { createDigestSummarizer } from '${new URL('../dist/lib/digest-summarizer.js', import.meta.url).href}'
+      import { UsageWriter, readSelfUsage } from '${new URL('../dist/lib/self-usage.js', import.meta.url).href}'
+      import { writeSync } from 'node:fs'
+      const { db } = await openDatabase({ file: process.argv[1] })
+      setActivityBudgetPolicy(db, { actions: 2, concurrency: 1 })
+      const writer = () => new UsageWriter(db, () => true, code => { throw new Error(code) })
+      const usage = writer()
+      await runDigestWorkerOnce({ db, authorize: () => true, resolveRoute: () => ({provider:'fixture', model:'local'}),
+        summarize: createDigestSummarizer({
+          beginUsage: receipt => usage.begin(receipt), recordUsage: receipt => usage.record(receipt),
+          activityBudget: (action, signal, run, controls) =>
+            runBudgetedActivity(db, () => readActivityBudgetLimits(db), action, signal, run, controls),
+          stream: { async *stream() {
+            writer().close()
+            if (readSelfUsage(db, 0, Date.now(), {provider:'fixture'}).pendingReceipts !== 1)
+              throw new Error('live process reclaimed')
+            writeSync(1, 'issued-once')
+            process.kill(process.pid, 'SIGKILL')
+          } },
+        }) })
+    `, file], { windowsHide: true, encoding: 'utf8', timeout: 20000 })
+    assert.equal(child.error, undefined)
+    assert.notEqual(child.status, 0)
+    assert.equal(child.stdout, 'issued-once', child.stderr)
+    const reopened = await openDatabase({ file, driverPreference: 'auto', logger: quiet })
+    const conn = reopened.db
+    try {
+      const budget = () => conn.get<{ id: string; state: string; consumption: string | null; reservation: string }>(
+        "SELECT run_id id, state, consumption, reservation FROM activity_budget_runs WHERE action='model-call' ORDER BY rowid DESC LIMIT 1")!
+      const id = internalUsageId(budget().id, jobId)
+      const at = conn.get<{ at: number }>('SELECT started_at at FROM self_usage_calls WHERE call_id=?', [id])!.at
+      const receipt = { id, at, model: 'local', provider: 'fixture', purpose: 'digest' }
+      const view = () => readSelfUsage(conn, 0, Date.now(), { runKey: budget().id })
+      const start = (writable: boolean) => new UsageWriter(conn, () => writable, code => assert.fail(code))
+      start(false).close()
+      assert.equal(view().pendingReceipts, 1)
+      assert.equal(budget().state, 'dispatched')
+      if (damaged) {
+        // 模拟恢复时发现原封存集合不完整，先执行启动清扫，再允许用量写入。
+        conn.run('UPDATE digest_jobs SET input_count=2 WHERE job_id=?', [jobId])
+        const reopen = (allowed: boolean) => resumeDigestBacklog({ db: conn, now: new Date(),
+          allowBinding: b => allowed && b.bindingId === bindingId })
+        assert.equal(reopen(false).unresolvedDispatches, 0)
+        assert.equal(hasQuarantinedSeal(conn, bindingId), true)
+        assert.equal(reopen(true).unresolvedDispatches, 1)
+        assert.equal(reopen(true).quarantined, 0)
+        assert.equal(jobRow(jobId)?.error_code, 'sealed_inputs_changed:dispatch-unresolved:count-mismatch')
+      }
+      const mismatched = internalUsageId(budget().id, 'unrelated-job')
+      conn.run('UPDATE self_usage_calls SET call_id=? WHERE call_id=?', [mismatched, id])
+      start(true).close()
+      assert.equal(view().pendingReceipts, 1)
+      assert.equal(budget().state, 'dispatched')
+      conn.run('UPDATE self_usage_calls SET call_id=? WHERE call_id=?', [id, mismatched])
+      const warnings: string[] = []
+      conn.exec("CREATE TEMP TRIGGER prevent_settlement BEFORE UPDATE ON self_usage_calls BEGIN SELECT RAISE(IGNORE); END")
+      new UsageWriter(conn, () => true, code => warnings.push(code)).close()
+      assert.deepEqual(warnings, ['USAGE_RECOVERY_INCOMPLETE'])
+      assert.equal(view().pendingReceipts, 1)
+      assert.equal(budget().state, 'dispatched', 'a missing receipt update must roll back the budget change')
+      conn.exec('DROP TRIGGER prevent_settlement')
+      // A paused writer has no in-memory receipts. Release must restore the
+      // durable orphan, including when the release races a local transaction.
+      let writable = false
+      const stale = new UsageWriter(conn, () => writable, code => assert.fail(code))
+      stale.close()
+      writable = true
+      stale.resume()
+      assert.equal(view().pendingReceipts, 1)
+      writable = false
+      const writer = new UsageWriter(conn, () => writable, code => assert.fail(code))
+      assert.equal(writer.recoveryPaused, true)
+      writer.resume()
+      assert.equal(view().pendingReceipts, 1)
+      assert.equal(writer.deferred, 0)
+      writable = true
+      if (damaged) {
+        conn.transaction(() => {
+          assert.equal(conn.inTransaction, true)
+          writer.resume()
+          assert.equal(budget().state, 'dispatched')
+          assert.equal(view().pendingReceipts, 1)
+        })
+        for (let i = 0; i < 60 && view().pendingReceipts; i++) await new Promise(resolve => setTimeout(resolve, 25))
+      } else writer.resume()
+      assert.equal(view().pendingReceipts, 0)
+      assert.equal(writer.recoveryPaused, false)
+      writer.resume()
+      assert.equal(budget().state, 'unknown')
+      assert.equal(budget().consumption, budget().reservation)
+      const { used } = readActivityBudget(conn, readActivityBudgetLimits(conn))
+      assert.equal(used.modelCalls, beforeBudget + 1)
+      assert.equal(used.unknown, beforeBudget + 1)
+      assert.equal(used.modelPriceUnknown, beforeBudget + 1)
+      assert.equal(used.concurrency, 0)
+      assert.equal(view().pendingReceipts, 0)
+      assert.equal(view().unconfirmedDispatches, 1)
+      assert.equal(view().samples.length, 0)
+      assert.equal(view().categories[0].calls, 0)
+      assert.equal(jobRow(jobId)?.status, damaged ? 'failed' : 'running')
+      clock = new Date(Date.now() + LEASE)
+      const retry = () => runDigestWorkerOnce({ db: conn, now, authorize: () => true,
+        summarize: async () => { throw new Error('unexpected replay') } })
+      assert.equal((await retry()).processed, 0)
+      assert.equal(jobRow(jobId)?.error_code, damaged
+        ? 'sealed_inputs_changed:dispatch-unresolved:count-mismatch' : 'digest-dispatch-unresolved')
+      assert.equal(successfulWatermark(db, bindingId), 0)
+      writer.close()
+      // The shared budget can also recover first, before a deferred usage
+      // journal is available. Its terminal row must not be rewritten.
+      conn.run('UPDATE self_usage_calls SET price_snapshot=? WHERE call_id=?', [JSON.stringify({ dispatch: 'pending' }), id])
+      start(true).close()
+      assert.equal(view().unconfirmedDispatches, 1)
+      const late = { ...receipt, usage: { inputTokens: 8, outputTokens: 3 } }
+      recordSelfCall(conn, { ...late, provider: 'different' })
+      assert.equal(view().unconfirmedDispatches, 1)
+      recordSelfCall(conn, late)
+      recordSelfCall(conn, late)
+      start(true).close()
+      assert.equal(view().unconfirmedDispatches, 0)
+      assert.equal(view().categories[0].calls, 1)
+      assert.equal(view().categories[0].tokens, 11)
+      assert.equal(budget().consumption, budget().reservation)
+      assert.equal((await retry()).processed, 0)
+      assert.equal(jobRow(jobId)?.attempts, 1)
+      assert.equal(digests(jobId).length, 0)
+    } finally { conn.close() }
+  })
+
+  await test('响应来源不明且用量未落盘：仅在派发进程退出后转待核，迟到用量仅记一次', async () => {
+    const bindingId = 'bind_orphan_response'
+    isolate(bindingId)
+    const jobId = seedJob({ bindingId, projectId: 'proj_orphan_response', sessionRef: 'sess-orphan-response',
+      sources: [{ id: 'src_orphan_response', text: '合成材料', turn: 'orphan@1' }] })
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import { openDatabase, setActivityBudgetPolicy, readActivityBudgetLimits, runBudgetedActivity }
+        from '${new URL('../packages/core/dist/index.js', import.meta.url).href}'
+      import { runDigestWorkerOnce } from '${new URL('../dist/lib/digest-worker.js', import.meta.url).href}'
+      import { UsageWriter, internalUsageId, readSelfUsage } from '${new URL('../dist/lib/self-usage.js', import.meta.url).href}'
+      import assert from 'node:assert/strict'
+      const { db } = await openDatabase({ file: process.argv[1] })
+      setActivityBudgetPolicy(db, { actions: 3, concurrency: 1 })
+      const start = () => new UsageWriter(db, () => true, code => assert.fail(code))
+      const writer = start()
+      const attempt = await runDigestWorkerOnce({ db, authorize: () => true, summarize: async input => {
+        let runId
+        const at = Date.now()
+        return runBudgetedActivity(db, () => readActivityBudgetLimits(db), 'model-call',
+          new AbortController().signal, async () => {
+            writer.begin({ id: internalUsageId(runId, input.jobId), at, model: 'orphan', purpose: 'digest' })
+            // The terminal job and conservative budget committed; the usage writer lost the final frame.
+            throw Object.assign(new Error('unattributed'), { code: 'digest-response-unattributed' })
+          }, { onDispatch: id => { runId = id } })
+      } })
+      assert.equal(attempt.steps[0].failure, 'response-unattributed')
+      start().close()
+      assert.equal(readSelfUsage(db, 0, Date.now(), { model: 'orphan' }).pendingReceipts, 1)
+      db.close()
+    `, file], { windowsHide: true, encoding: 'utf8', timeout: 20000 })
+    assert.equal(child.status, 0, child.stderr)
+    const { db: peer } = await openDatabase({ file, driverPreference: 'auto', logger: quiet })
+    try {
+      const budget = () => peer.get<{ id: string; state: string; consumption: string }>(
+        "SELECT run_id id,state,consumption FROM activity_budget_runs WHERE action='model-call' ORDER BY rowid DESC LIMIT 1")!
+      const original = budget()
+      assert.equal(original.state, 'unknown')
+      const id = internalUsageId(original.id, jobId)
+      const at = peer.get<{ at: number }>('SELECT started_at at FROM self_usage_calls WHERE call_id=?', [id])!.at
+      const view = () => readSelfUsage(peer, 0, Date.now(), { runKey: original.id })
+      const recover = () => new UsageWriter(peer, () => true, code => assert.fail(code)).close()
+      assert.equal(view().pendingReceipts, 1)
+      // Simulate an unrelated writer during activation. No receipt writes or
+      // new digest turns should be needed to finish orphan reconciliation.
+      const notices: string[] = []
+      const timeout = peer.get<{ timeout: number }>('PRAGMA busy_timeout')!.timeout
+      peer.exec('PRAGMA busy_timeout = 25')
+      db.exec('BEGIN IMMEDIATE')
+      let waiting: UsageWriter
+      try {
+        waiting = new UsageWriter(peer, () => true, code => notices.push(code))
+        assert.equal(view().pendingReceipts, 1)
+        assert.equal(peer.get<{ timeout: number }>('PRAGMA busy_timeout')!.timeout, 25)
+        assert.equal(waiting.deferred, 0)
+      } finally {
+        db.exec('ROLLBACK')
+        peer.exec('PRAGMA busy_timeout = ' + timeout)
+      }
+      try {
+        for (let i = 0; i < 60 && view().pendingReceipts; i++) await new Promise(resolve => setTimeout(resolve, 25))
+        assert.deepEqual([view().pendingReceipts, view().unconfirmedDispatches], [0, 1])
+        assert.equal(waiting.incomplete, false)
+        assert.deepEqual(notices, [])
+        assert.equal(peer.get<{ timeout: number }>('PRAGMA busy_timeout')!.timeout, timeout)
+      } finally { waiting.close() }
+      recover()
+      recover()
+      assert.deepEqual([view().pendingReceipts, view().unconfirmedDispatches, view().samples.length], [0, 1, 0])
+      const late = { id, at, purpose: 'digest', model: 'orphan', usage: { inputTokens: 5, outputTokens: 2 } }
+      recordSelfCall(peer, late)
+      recordSelfCall(peer, late)
+      recover()
+      assert.deepEqual([view().unconfirmedDispatches, view().categories[0].calls, view().categories[0].tokens], [0, 1, 7])
+      assert.deepEqual(budget(), original)
+      assert.equal(jobRow(jobId)?.error_code, 'digest-response-unattributed')
+      assert.equal(jobRow(jobId)?.attempts, 1)
+      assert.equal(claimDigestJob({ db: peer, now: new Date(Date.now() + LEASE) }), null)
+      assert.equal(successfulWatermark(peer, bindingId), 0)
+    } finally { peer.close() }
   })
 
   await test('旧领取者迟到失败：B 成功后 A 抛错也改不动 B', async () => {

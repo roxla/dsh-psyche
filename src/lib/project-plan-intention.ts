@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
 import { abandonIntention, listIntentions, evidenceDigestOf, normalizeIntentionStatement as persistedStatement, readCheckpoint, scanAttention, type Db,
   type OpenItemSignal } from 'dsh-psyche-core'
+import { continuitySection, type ContinuityGrant } from './continuity-surface.js'
+import { personalIntentionProjection, type IntentionProjection } from './intention-context.js'
 import { checkpointEvidenceVisible } from './checkpoint-evidence.js'
 import { readActiveProjectBinding, sessionProjectBranch } from './project-brief.js'
 
@@ -59,13 +61,13 @@ export function retireSupersededPlans(db: Db, now: string): void {
 }
 
 /** Read back only the current project head and the exact materialized evidence. */
-export function readProjectPlanIntention(db: Db, access: ProjectPlanAccess, now: number): string | null {
+function projectIntentionProjection(db: Db, access: ProjectPlanAccess, now: number): IntentionProjection | null {
   const plans = readOpenProjectPlans(db, access)
   const scope = plans[0]?.scope
   if (scope?.kind !== 'project' || !Number.isFinite(now)) return null
   const visible = scanAttention({ now: new Date(now).toISOString(), plans }).items
-  const rows = db.all<{ statement: string; evidenceDigest: string; attentionId: string }>(
-    `SELECT statement, evidence_digest AS evidenceDigest, attention_id AS attentionId FROM intentions
+  const rows = db.all<IntentionProjection & { attentionId: string }>(
+    `SELECT intention_id AS intentionId, revision, statement, evidence_digest AS evidenceDigest, attention_id AS attentionId FROM intentions
       WHERE persona_id='main' AND scope=? AND type='open-plan' AND status='internal'
         AND expires_at>? AND created_at<=? AND updated_at<=?
       ORDER BY score DESC, updated_at DESC, intention_id ASC LIMIT 3`,
@@ -73,5 +75,30 @@ export function readProjectPlanIntention(db: Db, access: ProjectPlanAccess, now:
   )
   const chosen = rows.find(row => visible.some(item => item.attentionId === row.attentionId &&
     row.statement === persistedStatement(item.title) && row.evidenceDigest === evidenceDigestOf(item.evidenceIds)))
-  return chosen && access.isCurrent() ? `本项目待跟进：${chosen.statement}` : null
+  return chosen && access.isCurrent() ? { ...chosen, statement: '本项目待跟进：' + chosen.statement } : null
+}
+
+export function readProjectPlanIntention(db: Db, access: ProjectPlanAccess, now: number): string | null {
+  return projectIntentionProjection(db, access, now)?.statement ?? null
+}
+
+export function intentionGrant(db: Db, project: ProjectPlanAccess | null, current: () => boolean,
+  now: () => number = Date.now): ContinuityGrant | null {
+  const read = () => {
+    const at = now()
+    return (project && projectIntentionProjection(db, project, at)) ?? personalIntentionProjection(db, at)
+  }
+  if (!current()) return null
+  const bound = read()
+  if (!bound) return null
+  return {
+    section: continuitySection(bound.statement),
+    requiresAdmission: true,
+    current() {
+      if (!current()) return false
+      const latest = read()
+      return latest?.intentionId === bound.intentionId && latest.revision === bound.revision &&
+        latest.evidenceDigest === bound.evidenceDigest && latest.statement === bound.statement
+    },
+  }
 }

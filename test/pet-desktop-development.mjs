@@ -16,9 +16,17 @@ import { createEcosystemSettingsStore } from '../dist/lib/ecosystem-settings-sto
 
 using profile = mkdtempDisposableSync(join(tmpdir(), 'psyche-pet-profile-'))
 let settingsRoot = profile.path
+const settings = createEcosystemSettingsStore(() => settingsRoot)
+let characterOwner
 const runtime = new EcosystemRuntime({ ready: () => true, permits: () => true,
   desktopPlacementWritable: () => !writesFrozen,
-  profileSettings: createEcosystemSettingsStore(() => settingsRoot) })
+  profileSettings: {
+    ...settings,
+    write(identity, field, value) {
+      settings.write(identity, field, value)
+      if (field.key === 'character') characterOwner = identity
+    },
+  } })
 const signals = []
 const dialogueModes = []
 const audio = []
@@ -137,8 +145,23 @@ try {
     assert.deepEqual(await readInput(), { text: '前手输改尾', undo: false })
     await change('character', 'cloud')
     assert.equal((await controls()).fields.find(field => field.key === 'character').value, 'cloud')
-    await assert.rejects(runtime.writeSetting(row().id, row().instanceId, row().revision, 'character', 'sprout', AbortSignal.abort()),
-      /ECOSYSTEM_TASK_CANCELLED/)
+    const beforeExpired = row().revision
+    const changeCharacter = (signal, current) => runtime.writeSetting(
+      row().id, row().instanceId, row().revision, 'character', 'sprout', signal, current)
+    const checkCloud = async () => {
+      assert.equal((await controls()).fields.find(field => field.key === 'character').value, 'cloud')
+      assert.equal(settings.readScalar(characterOwner, 'character'), 'cloud')
+    }
+    await assert.rejects(changeCharacter(AbortSignal.abort()), /ECOSYSTEM_OWNER_RESULT_EXPIRED/)
+    await assert.rejects(changeCharacter(undefined, () => false), /ECOSYSTEM_OWNER_RESULT_EXPIRED/)
+    assert.equal(row().revision, beforeExpired)
+    await checkCloud()
+    const owner = new AbortController()
+    const pending = changeCharacter(owner.signal)
+    assert.ok(row().revision > beforeExpired)
+    owner.abort()
+    await assert.rejects(pending, /ECOSYSTEM_TASK_CANCELLED/)
+    await checkCloud()
     settingsRoot = join(profile.path, 'blocked')
     await writeFile(settingsRoot, 'not a directory')
     await assert.rejects(change('character', 'sprout'), /ECOSYSTEM_SETTING_PERSIST_FAILED/)

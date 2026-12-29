@@ -9,6 +9,7 @@
 import assert from 'node:assert/strict'
 import {
   collectQqDiagnosticSummary,
+  createQqDigestPlanView,
   maskTargetKey,
   quotaCapabilityRows,
 } from '../dist/lib/qq-diagnostic-summary.js'
@@ -195,6 +196,71 @@ test('DG-07 摘要生产接线未完成时不得显示正常', () => {
     digest: () => ({ status: 'ready', pendingTurns: 8, blockingReason: null, lastPlanAt: null, workerWired: true }),
   }).find((section) => section.id === 'digest')
   assert.equal(wired?.state, 'ok')
+})
+
+test('DG-07b 摘要派发结果待核对时显示原因，未接线仍保留告警', () => {
+  for (const workerWired of [true, false]) {
+    const digest = collectQqDiagnosticSummary({
+      digest: () => ({
+        status: 'blocked-by-uncommitted-range', pendingTurns: 8,
+        blockingReason: '摘要派发结果待核对，未自动重发', workerWired,
+      }),
+    }).find(section => section.id === 'digest')
+    assert.equal(digest?.state, 'warn')
+    assert.match(digest?.summary ?? '', /派发结果待核对，未自动重发/)
+    if (!workerWired) assert.match(digest?.note ?? '', /没有消费摘要任务的 worker/)
+  }
+})
+
+test('DG-07c QQ 规划只返回当前账号、原访问代次与当前项目的最小字段', () => {
+  const view = createQqDigestPlanView()
+  const ref = 'qq-private-101-201'
+  const scope = (id: string, session: string) => id === 'active-binding' && session === ref
+  const plan = {
+    status: 'blocked-by-uncommitted-range', pendingTurns: 8, blockingReason: '摘要派发结果待核对，未自动重发',
+    lastPlanAt: '2026-12-26T15:00:00.000Z',
+  }
+  const valid = { accountId: '101', accountEpoch: 1, accessEpoch: 1 }
+  let access: typeof valid | null = valid
+  const bridge = { accessProof: () => access }
+  const remember = () => view.remember(bridge, 'active-binding', ref, { ...plan, sessionRef: ref } as typeof plan)
+  remember()
+  assert.deepEqual(view.read(bridge, scope), plan)
+  assert.deepEqual(view.read(bridge, scope), plan)
+  for (const changed of [null, { ...valid, accountId: '102' }, { ...valid, accountEpoch: 2 }, { ...valid, accessEpoch: 2 }]) {
+    remember()
+    access = changed
+    assert.equal(view.read(bridge, scope), null)
+    access = valid
+    assert.equal(view.read(bridge, scope), null, '失效的旧记录不能因重新授权而复活')
+  }
+  remember()
+  assert.equal(view.read({ ...bridge }, scope), null)
+  remember()
+  assert.equal(view.read(bridge, () => false), null)
+  remember()
+  assert.equal(view.read(bridge, () => { throw Error('offline') }), null)
+  remember()
+  view.clear()
+  assert.equal(view.read(bridge, scope), null)
+})
+
+test('DG-07d 旧会话、桌面会话与错号不能记录，群会话按原群重新核验', () => {
+  const view = createQqDigestPlanView()
+  const targets: unknown[] = []
+  const bridge = { accessProof: (target: unknown) => {
+    targets.push(target)
+    return { accountId: '101', accountEpoch: 1, accessEpoch: 1 }
+  } }
+  const plan = { status: 'ready', pendingTurns: 8, blockingReason: null, lastPlanAt: '2026-12-26T15:00:00.000Z' }
+  for (const session of ['qq-private-201', 'desktop', 'qq-private-102-201', 'qq-group-102-202']) {
+    view.remember(bridge, 'binding', session, plan)
+    assert.equal(view.read(bridge, () => true), null)
+  }
+  targets.length = 0
+  view.remember(bridge, 'binding', 'qq-group-101-202', plan)
+  assert.deepEqual(view.read(bridge, () => true), plan)
+  assert.deepEqual(targets, [{ kind: 'group', groupId: '202' }, { kind: 'group', groupId: '202' }])
 })
 
 test('DG-08 累计与当前值口径必须分开写明', () => {

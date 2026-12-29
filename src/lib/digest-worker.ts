@@ -24,10 +24,13 @@
  * `fromSeq` / `toSeq` / `turns` / `provider` / `model` 供审计。
  */
 
+import { CODE, PsycheError } from './errors.js'
 import {
   andExternalSourceActive,
   sourceCanBeDerived,
+  DIGEST_LEASE_MS,
   claimDigestJob,
+  reserveDigestDispatch,
   completeDigestJob,
   failDigestJobResult,
   type DigestDb,
@@ -70,7 +73,9 @@ export interface DigestRoute {
 }
 
 /** 生产实现由 `src/index.ts` 接到当前 provider/model；测试注入替身。 */
-export type DigestSummarizer = (input: DigestWorkerInput, route: DigestRoute) => Promise<DigestSummary>
+export type DigestSummarizer = (
+  input: DigestWorkerInput, route: DigestRoute, recheck?: () => void,
+) => Promise<DigestSummary>
 
 export interface DigestWorkerOptions {
   readonly db: DigestDb
@@ -104,7 +109,10 @@ export type DigestWorkerFailure =
   | 'summarize-failed'
   | 'activity-budget'
   | 'foreground-busy'
+  | 'binding-busy'
   | 'summary-invalid'
+  | 'response-unattributed'
+  | 'dispatch-unresolved'
   | 'empty-summary'
   | 'lease-lost'
 
@@ -248,10 +256,14 @@ function targetSessionRef(db: DigestDb, job: DigestJobRow): string {
  * 条件全部写进 WHERE：只有还握着同一次领取、且仍 `running` 的行才会被改。
  * 改到 0 行说明租约已经属于别人，调用方按 `lease-lost` 收手。
  */
-function releaseClaim(db: DigestDb, job: DigestJobRow, errorCode: string, now: () => Date): boolean {
+function releaseClaim(db: DigestDb, job: DigestJobRow, errorCode: string, now: () => Date, deniedBeforeSend = false): boolean {
   // 退路的延后只留一个轮询间隔：这两种情况是「现在还不能跑」，不是「跑失败了」。
   // 之前写成 10 分钟，会让「Agent 刚加载好」也白等十分钟——第 17 轮裁定要求
   // 观察到的必须是 worker 真去核对了路由，而不是被自己的退避挡住。
+  // A rejected transport admission proves no hand-off, even at expiry.
+  // Otherwise a late revocation must leave an expired dispatch to reconciliation.
+  // In either case, never release a newer claim reusing the same attempt count.
+  const at = now()
   const result = db.run(
     `UPDATE digest_jobs
         SET status = 'pending',
@@ -260,8 +272,10 @@ function releaseClaim(db: DigestDb, job: DigestJobRow, errorCode: string, now: (
             next_retry_at = ?,
             claimed_at = NULL,
             updated_at = ?
-      WHERE job_id = ? AND status = 'running' AND attempts = ?`,
-    [errorCode, new Date(now().getTime() + 60_000).toISOString(), now().toISOString(), job.jobId, job.attempts],
+      WHERE job_id = ? AND binding_id = ? AND mode = 'range' AND status = 'running' AND attempts = ?
+        AND claimed_at = ? AND (? = 1 OR claimed_at > ?)`,
+    [errorCode, new Date(at.getTime() + 60_000).toISOString(), at.toISOString(), job.jobId, job.bindingId,
+      job.attempts, job.claimedAt, deniedBeforeSend ? 1 : 0, new Date(at.getTime() - DIGEST_LEASE_MS).toISOString()],
   )
   return result.changes > 0
 }
@@ -278,11 +292,15 @@ async function runOne(
   const fail = (failure: DigestWorkerFailure, errorCode: string): DigestWorkerStep => {
     const spent = Math.max(0, job.attempts)
     // 用尽既定次数就转终态：否则一条永远解析不了的作业会一直占着队列。
-    if (spent > delays.length) {
+    // A completed but unattributable reply may already have been billed.
+    if (failure === 'response-unattributed' || failure === 'dispatch-unresolved' || spent > delays.length) {
+      const at = now()
       const result = options.db.run(
-        `UPDATE digest_jobs SET status = 'failed', error_code = ?, next_retry_at = NULL, updated_at = ?
-         WHERE job_id = ? AND status = 'running' AND attempts = ?`,
-        [errorCode, now().toISOString(), job.jobId, job.attempts],
+        `UPDATE digest_jobs SET status = 'failed', error_code = ?, next_retry_at = NULL, updated_at = ?, finished_at = ?
+         WHERE job_id = ? AND mode = 'range' AND status = 'running' AND attempts = ?
+           AND claimed_at = ? AND claimed_at > ?`,
+        [errorCode, at.toISOString(), at.toISOString(), job.jobId, job.attempts, job.claimedAt,
+          new Date(at.getTime() - DIGEST_LEASE_MS).toISOString()],
       )
       if (result.changes === 0) return { jobId: job.jobId, status: 'lease-lost', digestChars: 0 }
       return { jobId: job.jobId, status: 'failed', failure, digestChars: 0 }
@@ -328,21 +346,63 @@ async function runOne(
   const beforeRequest = checkAuthorization()
   if (beforeRequest) return beforeRequest
 
+  const sealed = JSON.stringify(loaded.input)
+  // Called by the host admission callback under the same write reservation
+  // as the transport hand-off. No authorization survives a retry by itself.
+  const recheck = () => {
+    const active = options.db.get(
+      `SELECT 1 FROM digest_jobs WHERE job_id = ? AND binding_id = ? AND status = 'running'
+       AND attempts = ? AND claimed_at = ? AND claimed_at > ?`,
+      [job.jobId, job.bindingId, job.attempts, job.claimedAt, new Date(now().getTime() - DIGEST_LEASE_MS).toISOString()],
+    )
+    const liveRoute = options.resolveRoute?.(target)
+    const latest = loadInput(options.db, job)
+    if (!active || options.authorize?.(target) !== true ||
+        liveRoute?.provider !== route.provider || liveRoute.model !== route.model ||
+        !latest.ok || JSON.stringify(latest.input) !== sealed) {
+      throw new PsycheError(CODE.finalCheck, '摘要任务、模型或素材授权已变化')
+    }
+  }
+  // The authorized provider may hand off before its stream settles or
+  // before the host transaction commits. Persist the intent independently
+  // of that transaction. The local, non-authorized adapter has no transport.
+  if (options.authorize) {
+    const intent = reserveDigestDispatch(options.db, job, now())
+    if (intent === 'deferred') return { jobId: job.jobId, status: intent, failure: 'binding-busy', digestChars: 0 }
+    if (intent === 'lease-lost') return { jobId: job.jobId, status: intent, digestChars: 0 }
+  }
   let summary: DigestSummary
   try {
-    summary = await summarize(loaded.input, route)
+    summary = await summarize(loaded.input, route, recheck)
   } catch (error) {
-    const authorization = checkAuthorization()
-    if (authorization) return authorization
+    const code = typeof (error as { code?: unknown })?.code === 'string' ? String((error as { code: string }).code) : ''
+    // An unattributable response follows dispatch. Revocation must not turn
+    // this into a pre-dispatch deferral that refunds and retries the attempt.
+    if (code === 'digest-dispatch-unresolved') {
+      options.warn?.('DIGEST_DISPATCH_UNRESOLVED')
+      return fail('dispatch-unresolved', code)
+    }
+    if (code === 'digest-response-unattributed') {
+      options.warn?.('DIGEST_RESPONSE_UNATTRIBUTED')
+      return fail('response-unattributed', code)
+    }
     if (error instanceof Error && (error.message === 'ECOSYSTEM_UNIFIED_ACTIVITY_BUDGET' ||
         error.message === 'ECOSYSTEM_ACTIVITY_FOREGROUND_BUSY')) {
       const failure = error.message === 'ECOSYSTEM_ACTIVITY_FOREGROUND_BUSY' ? 'foreground-busy' : 'activity-budget'
-      const released = releaseClaim(options.db, job, `digest-${failure}`, now)
+      const released = releaseClaim(options.db, job, `digest-${failure}`, now, true)
       return released
         ? { jobId: job.jobId, status: 'deferred', failure, digestChars: 0 }
         : { jobId: job.jobId, status: 'lease-lost', digestChars: 0 }
     }
-    const code = typeof (error as { code?: unknown })?.code === 'string' ? String((error as { code: string }).code) : ''
+    if (code === CODE.finalCheck) {
+      options.warn?.('DIGEST_ADMISSION_DENIED')
+      const released = releaseClaim(options.db, job, 'digest-admission-denied', now, true)
+      return released
+        ? { jobId: job.jobId, status: 'deferred', failure: 'not-authorized', digestChars: 0 }
+        : { jobId: job.jobId, status: 'lease-lost', digestChars: 0 }
+    }
+    const authorization = checkAuthorization()
+    if (authorization) return authorization
     if (code === 'digest-summary-invalid') {
       options.warn?.('DIGEST_SUMMARY_INVALID')
       return fail('summary-invalid', 'digest-summary-invalid')
@@ -371,7 +431,7 @@ async function runOne(
     authorize() {
       if (options.authorize && !options.authorize(target)) return false
       const currentInput = loadInput(options.db, job)
-      if (currentInput.ok) return true
+      if (currentInput.ok) return JSON.stringify(currentInput.input) === sealed
       denial = currentInput.failure
       return false
     },
@@ -461,7 +521,7 @@ function loadInput(db: DigestDb, job: DigestJobRow): Loaded {
               OR NOT json_valid(evidence_source.quoted_source_refs)
               OR substr(ltrim(evidence_source.quoted_source_refs),1,1)<>'['
               OR NOT (${andExternalSourceActive('evidence_source')})
-              OR NOT (${sourceCanBeDerived('evidence_source')})
+              OR NOT (${sourceCanBeDerived('evidence_source', 'handoff')})
               OR EXISTS (SELECT 1 FROM quarantined_sources q WHERE q.source_id=e.source_id)
           )`,
       [sourceId],

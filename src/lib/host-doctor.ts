@@ -1,8 +1,22 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { dirname, join } from 'node:path'
 import type { HttpRequest, HttpResponse, HttpRoute } from '@deepseek-ai/cordis'
 import { DesktopRegionComparison, type RegionCall } from './desktop-region.js'
+import type { ContextPressure } from './context-pressure.js'
 import { sendJson } from './bootstrap-http.js'
+
+// Resolve from the running host entry, never from the plugin's dependency tree.
+export function hostRuntimeVersion(): string | null {
+  try {
+    const entry = createRequire(process.argv[1]!).resolve('@deepseek-ai/dsh-app-boot')
+    const manifest = JSON.parse(readFileSync(join(dirname(entry), '../package.json'), 'utf8'))
+    if (manifest.name === '@deepseek-ai/dsh-app-boot' && typeof manifest.version === 'string' &&
+        /^\d+\.\d+\.\d+[\w.+-]*$/u.test(manifest.version)) return manifest.version
+  } catch { /* The host can run without a resolvable app-boot entry. */ }
+  return null
+}
 
 // 在模块加载时取证。只返回摘要，安装包清单还需由宿主外部与原始归档逐项比对。
 export function loadedBuild(entry: string, schemaVersion: number) {
@@ -347,6 +361,7 @@ export class DesktopObservationPolicy {
 }
 
 interface SessionInventory {
+  contextPressure?: ContextPressure
   registered: string[]
   overlap: boolean
   policy?: NonNullable<ReturnType<DesktopObservationPolicy['inspect']>>
@@ -356,6 +371,7 @@ export function sessionInventory(id: unknown, options: {
   agent(id: string): { session?: { id?: string } } | undefined
   session(id: string): unknown
   desktopBinding(agent: object): object | null
+  pressure?(session: object): ContextPressure | undefined
   tools: unknown
   policy?: DesktopObservationPolicy
 }, change?: DesktopChange): SessionInventory | null {
@@ -385,6 +401,8 @@ export function sessionInventory(id: unknown, options: {
     }
     const result: SessionInventory = { registered: inventory.registered, overlap: inventory.overlap }
     if (policy) result.policy = policy
+    const pressure = options.pressure?.(session)
+    if (pressure) result.contextPressure = pressure
     return result
   } catch { return null }
 }

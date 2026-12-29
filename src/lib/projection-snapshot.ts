@@ -5,6 +5,7 @@ import type { MemoryAccess } from './qq-memory-access.js'
 import type { PendingActivityState } from './web-activity-schedule.js'
 
 export interface ProjectionProject {
+  readonly wakeStamp?: string
   readonly text: string
   readonly checkpointId: string | null
   readonly revision: number | null

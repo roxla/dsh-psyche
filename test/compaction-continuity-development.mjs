@@ -42,6 +42,14 @@ assert.equal(retiredContext(legacy).content[0].text, legacyText + '\n\n其他插
 assert.equal(retiredContext({ ...legacy, source: { kind: 'user' } }), null)
 assert.equal(retiredContext({ ...tagged, content: [{ type: 'text', text: legacyGrowth }] }), null)
 assert.equal(continuityAllowed([legacy]), false)
+const oldPrompt = '心灵记忆（本机 SQLite）：\n- 记忆不确定就用 psyche_recall 查，不要凭印象编。'
+for (const line of ['此刻的念头：整理旧资料', '本项目待跟进：旧任务']) {
+  const oldContext = { ...tagged, content: [{ type: 'text', text: oldPrompt + '\n\n' + line + '\n\n其他插件' }] }
+  assert.equal(continuityAllowed([oldContext]), false)
+  assert.equal(retiredContext(oldContext).content[0].text, oldPrompt + '\n\n其他插件')
+  assert.equal(retiredContext({ ...oldContext, source: { kind: 'user' } }), null)
+  assert.equal(retiredContext({ ...tagged, content: [{ type: 'text', text: line }] }), null)
+}
 const continuity = new CompactionContinuity()
 const authority = {}
 const point = { projectId: 'project-a', bindingId: 'binding-a', generation: 'generation-a', checkpointId: 'checkpoint', revision: 2 }
@@ -69,6 +77,27 @@ sequence('wrong-range', { owner: 7, sources: [20, 21, 2, 5, 6] })
 assert.equal(continuity.hint('wrong-range', authority, point), '')
 sequence('failure', { owner: 7, error: true })
 assert.equal(continuity.hint('failure', authority, point), '')
+
+// Duplicate callbacks with the same seq are harmless. A second distinct
+// summary for one operation, or a replaced span from another turn, isn't.
+for (const variant of ['duplicate', 'other-turn', 'closed-turn', 'repeated-callback']) {
+  const saved = []
+  const tracker = new CompactionContinuity({ save: (_id, proof) => saved.push(proof), supersede() {}, turn() {} })
+  const push = e => tracker.observe(variant, authority, e, () => point, 'turn@10')
+  const data = { compactionId: 'live', turn: 7 }
+  push({ type: 'compaction/start', seq: 20, data })
+  const summary = { type: 'compaction/summary', seq: 21,
+    data: { ...data, turn: variant === 'other-turn' ? 8 : 7, shadowedSeqs: [6, 2, 4], shadowedRange: { start: 6, end: 4 },
+      get summary() { throw Error('body must stay private') } } }
+  push(summary)
+  push({ type: 'user/message', seq: 22, surfaceOp: { op: 'replace', startSeq: 6, endSeq: 4 }, sourceEventSeqs: [20, 21, 6, 2, 4] })
+  if (variant === 'duplicate') push({ ...summary, seq: 23 })
+  if (variant === 'closed-turn') push({ type: 'turn/end', seq: 23, data: { turn: 7 } })
+  if (variant === 'repeated-callback') push(summary)
+  const confirmed = push({ type: 'compaction/end', seq: 24, data })
+  assert.equal(saved.length, variant === 'repeated-callback' ? 1 : 0, variant)
+  assert.equal(confirmed, variant === 'repeated-callback' ? true : undefined, variant)
+}
 
 sequence('standalone')
 assert.equal(continuity.hint('standalone', authority, point), '')
@@ -106,6 +135,7 @@ const short = composeProjections({ memoryDiscipline: '既有记忆约定', perso
 assert.equal(short.text, '既有记忆约定')
 assert.ok(short.dropped.includes('wakeCard'))
 assert.equal(continuity.initialHint(authority, null, point), '')
+assert.equal(continuity.initialHint(authority, 'unverified', point), '')
 assert.equal(continuity.initialHint(authority, 'turn@14', null), '')
 assert.match(continuity.initialHint(authority, 'turn@14', point), /项目检查点 r2/u)
 assert.match(continuity.initialHint(authority, 'turn@14', point), /项目检查点 r2/u)
@@ -124,9 +154,11 @@ let personaHash = 'a'.repeat(64)
 const sessionRef = 'persistent-desktop-project'
 const persistentAuthority = {}
 const project = { projectId: 'prj_persistent', bindingId: 'bdg_persistent', generation: 'project-grant', checkpointId: '', revision: 1 }
+const events = new Map()
+const history = () => ({ session: { id: sessionRef, eventAt: seq => events.get(seq) }, through: Math.max(...events.keys()) })
 let persistenceError
 const tracker = () => {
-  const store = createCompactionProofStore(() => db, () => personaHash)
+  const store = createCompactionProofStore(() => db, () => personaHash, history)
   return new CompactionContinuity({ ...store, save(...args) {
     try { store.save(...args) }
     catch (error) { persistenceError = error; throw error }
@@ -137,7 +169,14 @@ function feed(active, startSeq, compactionId, ownerTurn = null, turnId = null, c
   shadowed = [2, 4, 6], replaced = shadowed) {
   const start = shadowed[0]
   const end = shadowed.at(-1)
-  const push = event => active.observe(sessionRef, persistentAuthority, event, () => project, turnId)
+  if (turnId) {
+    const seq = Number(turnId.slice(5))
+    events.set(seq, { type: 'turn/start', seq, data: { turn: ownerTurn } })
+  }
+  const push = event => {
+    events.set(event.seq, event)
+    return active.observe(sessionRef, persistentAuthority, event, () => project, turnId)
+  }
   push({ type: 'compaction/start', seq: startSeq, data: { compactionId, turn: ownerTurn } })
   push({ type: 'compaction/summary', seq: startSeq + 1, data: { compactionId, summary: [{ type: 'text', text: 'RAW COMPACTION NEVER STORED' }],
     shadowedRange: { start, end }, shadowedSeqs: shadowed } })
@@ -182,6 +221,7 @@ try {
   const foreground = new ActivityForeground()
   const hostSession = { id: sessionRef }
   const firstAfterRestart = { type: 'turn/start', seq: 34, data: { turn: 8 } }
+  events.set(firstAfterRestart.seq, firstAfterRestart)
   foreground.observe(hostSession, firstAfterRestart)
   assert.equal(foreground.turnId(hostSession, 9), null)
   recovered.observe(sessionRef, hostSession, firstAfterRestart, () => null, foreground.turnId(hostSession))
@@ -199,11 +239,31 @@ try {
   assert.equal(db.get('SELECT compaction_id FROM project_compaction_receipts').compaction_id, 'confirmed')
   assert.ok(db.get('SELECT consumed_at FROM project_compaction_receipts').consumed_at)
 
+  // A newer start supersedes a pending wake even when the host is killed
+  // before the next replacement or end. Keep the old receipt for audit.
+  feed(tracker(), 37, 'awaiting-wake')
+  const start = (seq, id) => tracker().observe(sessionRef, persistentAuthority,
+    { type: 'compaction/start', seq, data: { compactionId: id, turn: null } }, () => project)
+  start(37, 'awaiting-wake')
+  assert.equal(db.get('SELECT consumed_at FROM project_compaction_receipts').consumed_at, null)
+  start(41, '')
+  tracker().observe('unrelated', persistentAuthority,
+    { type: 'compaction/start', seq: 41, data: { compactionId: 'parallel', turn: null } }, () => null)
+  assert.equal(db.get('SELECT consumed_at FROM project_compaction_receipts').consumed_at, null)
+  start(41, 'interrupted')
+  db.close()
+  db = (await openDatabase({ file })).db
+  tracker().observe(sessionRef, persistentAuthority, { type: 'turn/start', seq: 42, data: { turn: 9 } }, () => project, 'turn@42')
+  assert.equal(tracker().hint(sessionRef, {}, project, 'turn@42'), '',
+    'an interrupted compaction must not wake an earlier summary on restart')
+  assert.equal(db.get('SELECT compaction_id FROM project_compaction_receipts').compaction_id, 'awaiting-wake')
+
   // DSH emits replaced runtime contexts in surface order. The endpoints can exclude interior sequence numbers.
   const manual = [8, 9, 24, 11, 12, 17, 26, 27]
-  assert.equal(feed(tracker(), 39, 'manual-replaced', null, null, true, manual), true)
-  tracker().observe(sessionRef, persistentAuthority, { type: 'turn/start', seq: 43, data: { turn: 10 } }, () => project, 'turn@43')
-  assert.match(tracker().hint(sessionRef, {}, project, 'turn@43'), /8 个上下文节点/u)
+  assert.equal(feed(tracker(), 43, 'manual-replaced', null, null, true, manual), true)
+  events.set(47, { type: 'turn/start', seq: 47, data: { turn: 10 } })
+  tracker().observe(sessionRef, persistentAuthority, { type: 'turn/start', seq: 47, data: { turn: 10 } }, () => project, 'turn@47')
+  assert.match(tracker().hint(sessionRef, {}, project, 'turn@47'), /8 个上下文节点/u)
   for (const invalid of [[35, 29, 29, 43], [35, 50, 43], [35, 51, 43], [35, 0, 43], [35, , 43]]) {
     assert.equal(feed(tracker(), 50, 'invalid', 11, 'turn@49', true, invalid), undefined)
   }
@@ -216,13 +276,25 @@ try {
   const range = db.get('SELECT shadow_first, shadow_last FROM project_compaction_receipts')
   assert.deepEqual([range.shadow_first, range.shadow_last], [29, 43])
   assert.match(tracker().hint(sessionRef, {}, project, 'turn@49'), /3 个上下文节点/u)
-  feed(tracker(), 60, 'automatic-without-host-turn', 12)
-  assert.equal(db.get('SELECT compaction_id FROM project_compaction_receipts').compaction_id, 'automatic')
   const stored = db.get('SELECT expires_at FROM project_compaction_receipts')
   db.run('UPDATE project_compaction_receipts SET expires_at=?', [Date.now() - 1])
   assert.equal(tracker().hint(sessionRef, {}, project, 'turn@49'), '')
   db.run('UPDATE project_compaction_receipts SET expires_at=?', [stored.expires_at])
+  assert.match(tracker().hint(sessionRef, {}, project, 'turn@49'), /3 个上下文节点/u)
+  feed(tracker(), 60, 'automatic-without-host-turn', 12)
+  assert.equal(db.get('SELECT compaction_id FROM project_compaction_receipts').compaction_id, 'automatic')
+  assert.equal(tracker().hint(sessionRef, {}, project, 'turn@49'), '', 'missing active turn cannot resurrect the previous proof')
+  const resumed = tracker()
+  assert.equal(feed(resumed, 65, 'next-good', 13, 'turn@64'), true)
+  assert.equal(resumed.hint(sessionRef, persistentAuthority, project), '', 'durable proof needs a verified turn')
+  assert.match(resumed.hint(sessionRef, persistentAuthority, project, 'turn@64'), /3 个上下文节点/u)
+  assert.match(tracker().hint(sessionRef, {}, project, 'turn@64'), /3 个上下文节点/u)
   quarantineSource(db, { sourceId: captured.sourceId, reason: 'test-revoked' })
+  assert.equal(tracker().hint(sessionRef, {}, project, 'turn@64'), '')
+  assert.equal(resumed.hint(sessionRef, persistentAuthority, project, 'turn@64'), '')
+  db.close()
+  db = (await openDatabase({ file })).db
+  assert.equal(tracker().hint(sessionRef, {}, project, 'turn@64'), '', 'revoked evidence remains invisible after restart')
   assert.equal(recovered.hint(sessionRef, persistentAuthority, project, 'turn@49'), '')
   assert.equal(tracker().hint(sessionRef, {}, project, 'turn@49'), '')
   assert.equal(unbindSession(db, { bindingId: project.bindingId }), true)
@@ -234,4 +306,42 @@ try {
   assert.equal(dirname(resolved), realpathSync(tmpdir()))
   assert.ok(basename(resolved).startsWith('psyche-compaction-proof-'))
   rmSync(resolved, { recursive: true, force: true })
+}
+
+// The old host may omit turn/end on interruption. A later verified turn
+// must still revoke the previous grant, including a same-count replacement.
+{
+  const live = new CompactionContinuity(), owner = {}
+  const push = (event, turn = 'turn@10') => live.observe('missing-end', owner, event, () => null, turn)
+  const replace = (n, turnId = 'turn@10') => {
+    const data = { compactionId: 'copy-' + n, turn: 7 }
+    push({ type: 'compaction/start', seq: n, data })
+    push({ type: 'compaction/summary', seq: n+1, data: { ...data, shadowedRange: { start: 2, end: 6 }, shadowedSeqs: [2,4,6] } })
+    push({ type: 'user/message', seq: n+2, surfaceOp: { op: 'replace', startSeq: 2, endSeq: 6 }, sourceEventSeqs: [n,n+1,2,4,6] })
+    push({ type: 'compaction/end', seq: n+3, data }, turnId)
+    return live.desktopWake('missing-end', owner, turnId)
+  }
+  const first = replace(20)
+  assert.match(first.section, /3 个上下文节点/u)
+  const second = replace(24)
+  assert.notEqual(first.section, second.section)
+  assert.equal(first.current(), false)
+  assert.equal(second.current(), true)
+  push({ type: 'turn/start', seq: 28, data: { turn: 8 } }, 'turn@28')
+  assert.equal(second.current(), false, 'stale grant after a lost turn/end')
+  assert.equal(live.hint('missing-end', owner, null, 'turn@10'), '')
+  assert.equal(live.desktopWake('missing-end', owner, 'turn@10'), null)
+  const third = new CompactionContinuity()
+  const now = Date.now
+  try {
+    let clock = now()
+    Date.now = () => clock
+    const wake = replace(31, 'turn@28')
+    assert.ok(wake.current())
+    clock += 3600000
+    assert.equal(wake.current(), false)
+    clock -= 1
+    assert.equal(wake.current(), false, 'expired evidence cannot revive after clock rollback')
+    assert.equal(third.hint('missing-end', owner, null, 'turn@10'), '')
+  } finally { Date.now = now }
 }

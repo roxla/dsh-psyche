@@ -75,7 +75,7 @@ function recentCheckedRevisions(db: Db, scope: ProjectMemoryScope, checkpointId:
 function searchCheckpointEvidence(db: Db, scope: ProjectMemoryScope, view: CheckpointView, query: string) {
   const ids = [...new Set(view.references.flatMap(reference => reference.sourceId ? [reference.sourceId] : []))]
   if (ids.length === 0) return []
-  const visible = derivedSourceVisible('s.source_id', { surface: 'personal' }, scope.projectId)
+  const visible = derivedSourceVisible('s.source_id', { surface: 'personal' }, scope.projectId, { purpose: 'handoff', branchKey: scope.branchKey })
   return db.all<{ sourceId: string; excerpt: string }>(`
     SELECT s.source_id AS sourceId, substr(s.text, MAX(1, instr(lower(s.text), lower(?)) - 40), 240) AS excerpt
       FROM sources s WHERE s.source_id IN (${ids.map(() => '?').join(',')})

@@ -773,14 +773,7 @@ export function isArtifactVisibleInScope(
   return row !== undefined
 }
 
-/**
- * 生产检索：FTS5 找候选 → 硬过滤 head/state/disclosure → 原生 BM25 排序 → 稳定同分。
- *
- * 过滤条件全部放在 SQL 里（D4 修正：先过滤再截断，避免失效候选占满名额）。
- * 披露过滤硬编码为 `disclosure = 'public'`：没有 includeRestricted 开关，
- * 业务调用方拿不到未过滤结果；受限诊断由测试直接读 fts_index 验证，不经过这个入口。
- */
-export function searchFts(db: Db, query: string, options: FtsSearchOptions = {}): FtsHit[] {
+function checkedAnalysis(query: string) {
   const trimmed = String(query ?? '').trim()
   const length = Array.from(trimmed).length
   if (length > MAX_QUERY_CHARS) {
@@ -802,6 +795,27 @@ export function searchFts(db: Db, query: string, options: FtsSearchOptions = {})
       { segments: segmentCount, likeSegments: analysis.likeSegments.length, maxSegments: MAX_QUERY_SEGMENTS, maxLikeSegments: MAX_LIKE_SEGMENTS },
     )
   }
+  return { trimmed, analysis }
+}
+
+// Structured queries supply both anchors. Never relax them or reconstruct
+// a rule from different clauses. Apply the semantic predicate before TopK.
+export function searchConstrainedFts(db: Db, query: string, options: FtsSearchOptions,
+  accepts: (statement: string) => boolean): FtsHit[] {
+  const { analysis } = checkedAnalysis(query)
+  if (analysis.mode === 'like') return []
+  return matchFts(db, buildFtsQuery(analysis), analysis.likeSegments, options, accepts)
+}
+
+/**
+ * 生产检索：FTS5 找候选 → 硬过滤 head/state/disclosure → 原生 BM25 排序 → 稳定同分。
+ *
+ * 过滤条件全部放在 SQL 里（D4 修正：先过滤再截断，避免失效候选占满名额）。
+ * 披露过滤硬编码为 `disclosure = 'public'`：没有 includeRestricted 开关，
+ * 业务调用方拿不到未过滤结果；受限诊断由测试直接读 fts_index 验证，不经过这个入口。
+ */
+export function searchFts(db: Db, query: string, options: FtsSearchOptions = {}): FtsHit[] {
+  const { trimmed, analysis } = checkedAnalysis(query)
   if (analysis.mode === 'like') return searchLike(db, analysis.likeSegments, options)
 
   const expression = buildFtsQuery(analysis)
@@ -833,6 +847,7 @@ function matchFts(
   expression: string,
   likeSegments: string[],
   options: FtsSearchOptions,
+  accepts?: (statement: string) => boolean,
 ): FtsHit[] {
   const limit = Math.max(1, Math.min(options.limit ?? 8, 50))
   const states = options.states ?? FTS_DEFAULT_STATES
@@ -873,8 +888,15 @@ function matchFts(
   params.push(...visible.params)
   params.push(...recorded.params)
   if (options.kind) params.push(options.kind)
-  params.push(limit)
-  return db.all<FtsHit>(sql, params)
+  // Bound work even for very common subjects. Scope, active evidence and
+  // disclosure have already been applied by SQLite to every inspected row.
+  if (!accepts) return db.all<FtsHit>(sql, [...params, limit])
+  const matched: FtsHit[] = []
+  for (const hit of db.all<FtsHit>(sql, [...params, 256])) {
+    if (accepts(hit.statement)) matched.push(hit)
+    if (matched.length === limit) break
+  }
+  return matched
 }
 
 /** LIKE 模式：转义 `%`、`_`、`\` 后包成 `%...%`。 */

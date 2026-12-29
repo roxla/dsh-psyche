@@ -1,3 +1,5 @@
+import { randomBytes } from 'node:crypto'
+import { continuitySection, type ContinuityGrant } from './continuity-surface.js'
 import { dataRecord } from './ecosystem-manifest.js'
 
 export interface ContinuityPoint {
@@ -22,9 +24,10 @@ export interface CompactionProof {
 }
 
 export interface CompactionProofStore {
+  supersede(sessionId: string, startSeq: number): void
   save(sessionId: string, proof: CompactionProof): void
   turn(sessionId: string, type: 'turn/start' | 'turn/end', seq: number, turn: number): void
-  read(sessionId: string, point: ContinuityPoint, wakeStartSeq: number): number | null
+  read(sessionId: string, point: ContinuityPoint, wakeStartSeq: number): { count: number; stamp: string } | null
 }
 
 interface Replacement {
@@ -58,6 +61,33 @@ function positive(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1
 }
 
+// Live callbacks and journal replay must agree on the same ordered surface.
+// Never inspect the summary or the replacement message body.
+export function summaryReferences(startSeq: number, summarySeq: number, data: Record<string, unknown>): Replacement | undefined {
+  const { start, end } = dataRecord(data.shadowedRange)
+  const list = data.shadowedSeqs
+  // DSH orders the span by surface position, including nodes replaced by newer events.
+  // Validate every reference before matching the exact sequence against the replacement.
+  if (!positive(start) || !positive(end) || !Array.isArray(list) || list.length < 1 || list.length > SHADOW_LIMIT ||
+      list[0] !== start || list.at(-1) !== end) return
+  const seen = new Set<number>()
+  for (const seq of list) {
+    if (!positive(seq) || seq >= startSeq || seen.has(seq)) return
+    seen.add(seq)
+  }
+  return { summarySeq, first: start, last: end, shadowed: [...list] as number[], committed: false }
+}
+
+export function confirmsReplacement(startSeq: number, replacement: Replacement, event: Record<string, unknown>): boolean {
+  if (event.seq !== replacement.summarySeq + 1 || event.type !== 'user/message' || !event.surfaceOp) return false
+  const op = dataRecord(event.surfaceOp)
+  const seqs = event.sourceEventSeqs
+  if (op.op !== 'replace' || op.startSeq !== replacement.first || op.endSeq !== replacement.last || !Array.isArray(seqs) ||
+      seqs.length !== replacement.shadowed.length + 2 || seqs[0] !== startSeq || seqs[1] !== replacement.summarySeq ||
+      !replacement.shadowed.every((seq, index) => seq === seqs[index + 2])) return false
+  return true
+}
+
 function turnOf(input: unknown): number | null | undefined {
   return input === null || (typeof input === 'number' && Number.isSafeInteger(input) && input >= 0) ? input : undefined
 }
@@ -77,7 +107,9 @@ function sameScope(before: ContinuityPoint, current: ContinuityPoint | null): bo
 export class CompactionContinuity {
   readonly #sessions = new Map<string, Tracked>()
   readonly #proofs: CompactionProofStore | undefined
+  #activeTurns = new WeakMap<object, number>()
   #desktopTurns = new WeakMap<object, string>()
+  #wakes = new WeakMap<object, { sessionId: string; turnId: string; grant: ContinuityGrant }>()
   #initialTurns = new WeakMap<object, { turnId: string; bindingId: string; generation: string }>()
 
   constructor(proofs?: CompactionProofStore) { this.#proofs = proofs }
@@ -89,6 +121,13 @@ export class CompactionContinuity {
       const turnFact = event.type === 'turn/start' || event.type === 'turn/end' ? event.type : null
       const turn = turnFact ? turnOf(dataRecord(event.data).turn) : null
       if (turnFact === 'turn/start' && turnId !== undefined && turnSequence(turnId) !== event.seq) return
+      if (turnFact === 'turn/start' && turn != null) {
+        const previous = this.#activeTurns.get(authority)
+        if (previous !== undefined && event.seq <= previous) return
+        this.#activeTurns.set(authority, event.seq)
+        const cached = this.#wakes.get(authority)
+        if (cached && turnSequence(cached.turnId) !== event.seq) this.#wakes.delete(authority)
+      }
       if (turnFact && turn != null && this.#proofs) {
         try { this.#proofs.turn(sessionId, turnFact, event.seq, turn) } catch { /* Existing live state can still settle. */ }
       }
@@ -101,6 +140,11 @@ export class CompactionContinuity {
         const ownerTurn = turnOf(turn)
         if (typeof compactionId !== 'string' || !compactionId || compactionId.length > 120 || ownerTurn === undefined) return
         this.#sessions.delete(sessionId)
+        this.#wakes.delete(authority)
+        if (found) this.#wakes.delete(found.authority)
+        // Retire the old proof before reading the checkpoint: it may have
+        // become unavailable since the last successful compaction.
+        this.#proofs?.supersede(sessionId, event.seq)
         if (this.#sessions.size >= TRACK_LIMIT) this.#sessions.delete(this.#sessions.keys().next().value!)
         this.#sessions.set(sessionId, { authority, deadline: Date.now() + MAX_LIFETIME, id: compactionId, startSeq: event.seq,
           lastSeq: event.seq, before: before(), ownerTurn, replacement: null, ready: false, closed: false, wakeTurn: null, wakeStartSeq: null })
@@ -109,7 +153,16 @@ export class CompactionContinuity {
       if (!tracked) return
       tracked.lastSeq = event.seq
       if (turnFact) {
-        if (!tracked.ready || turn == null) return
+        if (!tracked.ready) {
+          if (!tracked.closed && turnFact === 'turn/end' && turn != null && tracked.ownerTurn === turn) this.#discard(tracked)
+          return
+        }
+        if (turn == null) return
+        // The previous turn may have been interrupted without turn/end.
+        if (event.type === 'turn/start' && tracked.wakeTurn !== null) {
+          this.#discard(tracked)
+          return
+        }
         if (event.type === 'turn/start' && tracked.wakeTurn === null) {
           tracked.wakeTurn = turn
           tracked.wakeStartSeq = event.seq
@@ -145,20 +198,59 @@ export class CompactionContinuity {
     } catch { /* Malformed facts produce no continuity hint. */ }
   }
 
+  projectWake(sessionId: string, current: ContinuityPoint, turnId?: string | null) {
+    const sequence = turnSequence(turnId)
+    if (!this.#proofs || sequence === null) return null
+    try {
+      const proof = this.#proofs.read(sessionId, current, sequence)
+      return proof ? { text: this.#message(proof.count, current), stamp: proof.stamp } : null
+    } catch { return null }
+  }
+
   hint(sessionId: string, authority: object, current: ContinuityPoint | null, turnId?: string | null): string {
+    if (this.#proofs && current) return this.projectWake(sessionId, current, turnId)?.text ?? ''
     const tracked = this.#sessions.get(sessionId)
     const sequence = turnSequence(turnId)
+    if (tracked && tracked.deadline <= Date.now()) {
+      this.#sessions.delete(sessionId)
+      this.#wakes.delete(tracked.authority)
+      return ''
+    }
     let count = null
-    if (this.#proofs && current && sequence !== null) {
-      try { count = this.#proofs.read(sessionId, current, sequence) } catch { return '' }
-    } else if (tracked && tracked.authority === authority && tracked.deadline > Date.now() && tracked.ready &&
+    if (tracked && tracked.authority === authority && tracked.deadline > Date.now() && tracked.ready &&
         tracked.wakeTurn !== null && (tracked.before ? sameScope(tracked.before, current) : current === null) &&
         (turnId === undefined || (sequence !== null && sequence === tracked.wakeStartSeq))) {
       count = tracked.replacement?.shadowed.length ?? null
     }
-    if (count === null) return ''
+    return count === null ? '' : this.#message(count, current)
+  }
+
+  #message(count: number, current: ContinuityPoint | null) {
     const checkpoint = current ? `继续以当前项目检查点 r${current.revision} 为准。` : ''
-    return `宿主已将较早的 ${count} 个上下文节点替换为摘要。沿用当前身份和会话。${checkpoint}需要旧细节时查询记忆，缺少证据就保持未知。`
+    return `宿主已将较早的 ${count} 个上下文节点替换为摘要。沿用当前身份和会话。${checkpoint}仅使用当前可见的细节，缺少证据就保持未知。`
+  }
+
+  /** Only the live replacement that supplied this non-project card can authorize it. */
+  desktopWake(sessionId: string, authority: object, turnId: string | null): ContinuityGrant | null {
+    const active = this.#activeTurns.get(authority)
+    const sequence = turnSequence(turnId)
+    if (!turnId || sequence === null || (active !== undefined && active !== sequence)) return null
+    const cached = this.#wakes.get(authority)
+    if (cached?.sessionId === sessionId && cached.turnId === turnId && cached.grant.current()) return cached.grant
+    const first = this.desktopHint(authority, turnId)
+    const proof = this.#sessions.get(sessionId)
+    const hint = this.hint(sessionId, authority, null, turnId)
+    const text = hint || first
+    if (!text) return null
+    // A repeated shadow count produces identical wording. Mark the frame,
+    // never the body, so a stale message cannot match a replacement grant.
+    const grant: ContinuityGrant = {
+      section: continuitySection(text, randomBytes(16).toString('base64url')),
+      current: () => this.#wakes.get(authority)?.grant === grant && this.#sessions.get(sessionId) === proof &&
+        this.hint(sessionId, authority, null, turnId) === hint,
+    }
+    this.#wakes.set(authority, { sessionId, turnId, grant })
+    return grant
   }
 
   /** Record the first trusted desktop turn even when a checkpoint takes priority. */
@@ -167,12 +259,12 @@ export class CompactionContinuity {
     const first = this.#desktopTurns.get(authority)
     if (first && first !== turnId) return ''
     this.#desktopTurns.set(authority, turnId)
-    return '沿用当前身份，与本次桌面会话的用户交流。当前没有可用的项目检查点。需要旧细节时按权限查询记忆，缺少证据就保持未知。'
+    return '沿用当前身份，与本次桌面会话的用户交流。当前没有可用的项目检查点。仅使用当前可见的细节，缺少证据就保持未知。'
   }
 
   /** The same durable checkpoint can ground a newly active desktop session after startup. */
   initialHint(authority: object, turnId: string | null, checkpoint: ContinuityPoint | null): string {
-    if (!turnId || !checkpoint) return ''
+    if (!turnId || turnSequence(turnId) === null || !checkpoint) return ''
     const first = this.#initialTurns.get(authority)
     if (first?.bindingId === checkpoint.bindingId && first.generation === checkpoint.generation) {
       if (first.turnId !== turnId) return ''
@@ -184,7 +276,9 @@ export class CompactionContinuity {
 
   clear(): void {
     this.#sessions.clear()
+    this.#activeTurns = new WeakMap()
     this.#desktopTurns = new WeakMap()
+    this.#wakes = new WeakMap()
     this.#initialTurns = new WeakMap()
   }
 
@@ -197,29 +291,22 @@ export class CompactionContinuity {
 
   #readReplacement(tracked: Tracked, event: Record<string, unknown>): void {
     const data = dataRecord(event.data)
-    if (tracked.replacement || data.compactionId !== tracked.id || !positive(event.seq)) return
-    const { start, end } = dataRecord(data.shadowedRange)
-    const list = data.shadowedSeqs
-    // DSH orders the span by surface position, including nodes replaced by newer events.
-    // Validate every reference before matching the exact sequence against the replacement.
-    if (!positive(start) || !positive(end) || !Array.isArray(list) || list.length < 1 || list.length > SHADOW_LIMIT ||
-        list[0] !== start || list.at(-1) !== end) return
-    const seen = new Set<number>()
-    for (const seq of list) {
-      if (!positive(seq) || seq >= tracked.startSeq || seen.has(seq)) return
-      seen.add(seq)
+    if (data.compactionId !== tracked.id || !positive(event.seq)) return
+    // Callback duplicates were filtered by lastSeq. A second distinct
+    // summary for this operation makes the replacement ambiguous.
+    if (tracked.replacement || (data.turn !== undefined && data.turn !== tracked.ownerTurn)) {
+      this.#discard(tracked)
+      return
     }
-    tracked.replacement = { summarySeq: event.seq, first: start, last: end, shadowed: [...list] as number[], committed: false }
+    const replacement = summaryReferences(tracked.startSeq, event.seq, data)
+    if (!replacement) this.#discard(tracked)
+    else tracked.replacement = replacement
   }
 
   #confirmReplacement(tracked: Tracked, event: Record<string, unknown>): void {
     const replacement = tracked.replacement
-    if (!replacement || replacement.committed || event.seq !== replacement.summarySeq + 1 || !event.surfaceOp) return
-    const op = dataRecord(event.surfaceOp)
-    const seqs = event.sourceEventSeqs
-    if (op.op !== 'replace' || op.startSeq !== replacement.first || op.endSeq !== replacement.last || !Array.isArray(seqs) ||
-        seqs.length !== replacement.shadowed.length + 2 || seqs[0] !== tracked.startSeq || seqs[1] !== replacement.summarySeq ||
-        !replacement.shadowed.every((seq, index) => seq === seqs[index + 2])) return
-    replacement.committed = true
+    if (replacement && !replacement.committed && confirmsReplacement(tracked.startSeq, replacement, event)) {
+      replacement.committed = true
+    }
   }
 }

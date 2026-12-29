@@ -54,8 +54,10 @@ const sendJson = (response: FakeResponse, body: unknown): void => send(response,
 const bodyOf = (response: FakeResponse): any => JSON.parse(response.body || '{}')
 const makeRequest = (method: string, url: string): any => ({ method, url })
 
+let localOnly = false
 let readErrors = 0
 const routes = buildInjectionRoutes({
+  hostLocalRecallOnly: () => localOnly,
   onReadError: () => { readErrors++ },
   ready: Promise.resolve(),
   db: () => db,
@@ -133,6 +135,10 @@ recordRecallCandidates(db, 'run-ok', [
   eq('意识海按可见修订只显示已组装', seaRecallStages(db, binding, visible).get(publicFact), 'composed')
   const verified = { ...binding, manifest: { ...binding.manifest, verifiedAt: new Date().toISOString() } }
   eq('最终复核保留独立阶段', seaRecallStages(db, verified, visible).get(publicFact), 'verified')
+  const delivered = { ...verified, delivery: { accepted: 1, rejected: 1, unknown: 0 } }
+  eq('首发后重试失败仍保留实际交付', seaRecallStages(db, delivered, visible).get(publicFact), 'sent')
+  const uncertain = { ...verified, delivery: { accepted: 0, rejected: 1, unknown: 1 } }
+  eq('不可判断的交付不能记成拒绝', seaRecallStages(db, uncertain, visible).get(publicFact), 'unknown')
   eq('不显示不在画面中的修订', seaRecallStages(db, binding, [{ id: publicFact, revision: 2 }]).size, 0)
   eq('其他请求无高亮', seaRecallStages(db, { ...binding, manifest: { ...binding.manifest, requestId: 'other' } }, visible).size, 0)
   eq('其他会话无高亮', seaRecallStages(db, { ...binding, manifest: { ...binding.manifest, sessionId: 'other' } }, visible).size, 0)
@@ -170,6 +176,12 @@ recordRecallCandidates(db, 'run-old-revision', [
   eq('completed 回执返回 200', response.statusCode, 200)
   eq('found=true', body.found, true)
   eq('runId 正确', body.injection.runId, 'run-ok')
+  eq('有准入能力时不标本地降级', body.hostLocalRecallOnly, undefined)
+  localOnly = true
+  const local = bodyOf(await call('GET', '/api/psyche/injection?session=session-x&turn=1'))
+  eq('宿主当前仅本地可见', local.hostLocalRecallOnly, true)
+  eq('切换宿主能力仍读取同一份历史回执', local.injection, body.injection)
+  localOnly = false
   eq('turn 正确', body.injection.turn, 1)
   eq('returnedCount 正确', body.injection.returnedCount, 1)
   eq('只返回实际注入条目', body.injection.items.length, 1)

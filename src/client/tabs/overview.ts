@@ -671,8 +671,16 @@ function RestoreCard(props: { stamp: number; archives: ArchivesView | null; allo
     setBusy(true)
     setFailure(null)
     setNote(null)
+    const submittedRevision = ownerRevision
     postLocalAdminJson(path, body)
       .then((payload: any) => {
+        // The confirmed restore retires this runtime. A follow-up status
+        // request with its old key would hide the successful confirmation.
+        if (path === '/api/psyche/restore/confirm' && payload?.ok === true &&
+            payload.phase === 'pending' && payload.restoreId === body.restoreId) {
+          if (submittedRevision === ownerRevision) setPsycheOwnerKey(null, 'restore')
+          return
+        }
         const lines: string[] = []
         if (payload && typeof payload.note === 'string' && payload.note) lines.push(payload.note)
         if (payload && Array.isArray(payload.notes)) {
@@ -753,7 +761,8 @@ function RestoreCard(props: { stamp: number; archives: ArchivesView | null; allo
       if (impact) {
         children.push(h('div', { className: 'lb-alert' },
           impact.forgotten || impact.withdrawn || impact.erasures
-            ? line(`备份缺少当前的 ${impact.forgotten} 条遗忘记录、${impact.withdrawn} 条来源撤回记录、${impact.erasures} 条擦除记录。`) : null,
+            ? line(`备份缺少当前的 ${impact.forgotten} 条遗忘记录、${impact.withdrawn} 条来源撤回或成长否决记录、${impact.erasures} 条擦除记录。`) : null,
+          impact.restricted ? line(`恢复时会保留本机对 ${impact.restricted} 条记忆收紧的披露范围。`) : null,
           impact.stoppedTopics ? line(`备份缺少 ${impact.stoppedTopics} 条停止关注记录，这些主题可能重新进入活动候选。`) : null,
           line('恢复前会在暂存库中重新应用本机遗忘、撤回和擦除记录。核验失败时停止恢复。'),
           h('label', { style: { display: 'flex', gap: 8, alignItems: 'center' } },

@@ -22,7 +22,7 @@ import {
 } from '../dist/lib/intention-providers.js'
 import { runIntentionTick } from '../dist/lib/intention-tick.js'
 import { sessionProjectBranch } from '../dist/lib/project-brief.js'
-import { readOpenProjectPlans, readProjectPlanIntention } from '../dist/lib/project-plan-intention.js'
+import { intentionGrant, readOpenProjectPlans, readProjectPlanIntention } from '../dist/lib/project-plan-intention.js'
 import { bindSession, ensureProject, saveCheckpoint, unbindSession } from '../packages/core/dist/project-handoff-store.js'
 
 let passed = 0
@@ -380,10 +380,13 @@ async function run(): Promise<void> {
       trusted = true
     })
     await test('来源隔离后立即停止使用已保存的计划意愿', () => {
+      const grant = intentionGrant(db, access, () => trusted, () => planNow)
+      assert.ok(grant?.current() && grant.section.includes('本项目待跟进：核对迁移回执'))
       db.run('INSERT INTO quarantined_sources (source_id,reason,quarantined_at) VALUES (?,?,?)',
         [sourceId, 'fixture revocation', iso(planNow)])
       assert.deepEqual(readOpenProjectPlans(db, access), [])
       assert.equal(readProjectPlanIntention(db, access, planNow), null)
+      assert.equal(grant.current(), false)
       db.run('DELETE FROM quarantined_sources WHERE source_id=?', [sourceId])
       assert.equal(readProjectPlanIntention(db, access, planNow), '本项目待跟进：核对迁移回执')
     })

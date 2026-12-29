@@ -236,6 +236,7 @@ function truncate(text: string, maxText: number): string {
 export interface ClassifiedSessionEvent {
   role: 'user' | 'assistant'
   text: string
+  textTruncated?: boolean
   interrupted: boolean
   messageId: string | null
   /** 可信桥接随消息带来的非正文元数据（当前只有 QQ 媒体类型/数量）。 */
@@ -287,6 +288,7 @@ export function classifySessionEvent(
     return {
       role: 'user',
       text: truncate(text, maxText),
+      textTruncated: text.length > maxText,
       interrupted: false,
       messageId: typeof data.id === 'string' ? data.id : null,
       ...(media ? { metadata: { media } } : {}),
@@ -449,7 +451,7 @@ export function normalizeSessionEvent(
           // 第 22 轮：可信事件时间必须可追溯。标成 event 就得把那个时刻写下来，
           // 只有标记没有时刻的旧行按「时间来源未知」处理。
           ...(timeSource === 'event' && safeMs !== null ? { eventAt: new Date(safeMs).toISOString() } : {}),
-          ...(isUser ? {} : { interrupted: classified.interrupted }),
+          ...(isUser ? { textTruncated: classified.textTruncated } : { interrupted: classified.interrupted }),
         },
         ...(classified.metadata ?? {}),
         ...(qqAccountId ? { qqAccountId } : {}),
@@ -465,13 +467,24 @@ export function normalizeSessionEvent(
  * 队列满时记 dropped/overflow，不静默丢；消费失败记 failed/lastError（1c 再做持久化重试）。
  */
 /** 队列元素：已归一化的采集输入，或「身份待补」的原始事件（消费器里异步解析）。 */
-type QueuedCapture =
+type UserCapture = { sourceId: string | null; afterCommit?: () => void }
+type QueuedCapture = (
   | { readonly kind: 'input'; readonly input: CaptureInputLike }
   | { readonly kind: 'pending'; readonly session: SessionLike; readonly event: SessionEventLike }
+) & { user?: UserCapture }
 
 export class CaptureHost {
   #options: CaptureHostOptions
   #queue: QueuedCapture[] = []
+  readonly #users = new WeakMap<object, UserCapture>()
+
+  latestUser(session: unknown) {
+    return session && typeof session === 'object' ? this.#users.get(session) : undefined
+  }
+
+  release(session: object) {
+    this.#users.delete(session)
+  }
   readonly #turns = new Map<string, { turn: number; startSeq: number }>()
   /**
    * `turn` 号 → 该轮 `turn/start` 的宿主 seq（每会话一张表，只留最近 64 轮）。
@@ -545,6 +558,17 @@ export class CaptureHost {
       this.#stats.skipped += 1
       return
     }
+    // Advance even for filtered input. A rejected or queued message must not
+    // turn the preceding user's text into the latest task.
+    let user: UserCapture | undefined
+    if (session && typeof session === 'object' && event?.type === 'user/message') {
+      const data = asRecord(event.data)
+      const source = asRecord(data?.source)
+      if (data && source?.kind === 'user' && !isInjectionMessage(data, source)) {
+        user = { sourceId: null }
+        this.#users.set(session, user)
+      }
+    }
     if (!this.#scopeAllows(session)) {
       this.#stats.skipped += 1
       return
@@ -567,7 +591,7 @@ export class CaptureHost {
       Number.isFinite(event.seq)
     ) {
       // 内存里查不到这一轮 → 交给消费器回读会话历史补身份；补不到就按 unproven 落库。
-      this.#enqueue({ kind: 'pending', session: session as SessionLike, event })
+      this.#enqueue({ kind: 'pending', session: session as SessionLike, event, user })
       return
     }
     const normalized = normalizeSessionEvent(session, event, {
@@ -587,7 +611,7 @@ export class CaptureHost {
     // 谁先到。持久化幂等在 Core：`platform + sessionRef + captureKey` 唯一，内容一致重放
     // 原行、不一致抛 E_CAPTURE_CONFLICT（原行不动），所以先到者的时间与可信度不会被后到
     // 者改写，写入失败时重试也不会被本层挡住。
-    this.#enqueue({ kind: 'input', input: normalized.input })
+    this.#enqueue({ kind: 'input', input: normalized.input, user })
   }
 
   /** 入队（带容量上限）；满了记 overflow + dropped，不静默丢。 */
@@ -680,6 +704,14 @@ export class CaptureHost {
         try {
           const result = await this.#options.sink.capture(input)
           this.#stats.captured += 1
+          if (queued.user && result?.sourceId && !this.#stopped) {
+            queued.user.sourceId = result.sourceId
+            const notify = queued.user.afterCommit
+            delete queued.user.afterCommit
+            try { notify?.() } catch {
+              this.#options.logger?.warn?.('[psyche] 消息已记录，接续进度保存失败')
+            }
+          }
           if (result && typeof result === 'object' && result.replayed === true) {
             this.#stats.replayed += 1
           }

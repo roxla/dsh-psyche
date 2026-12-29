@@ -43,8 +43,13 @@ context.mockFetch = async (path, init) => {
   peak = Math.max(peak, ++active)
   await gate.promise
   active--
-  return Response.json({ ok: true, found: true, injection: {
-    turn, items: [{ kind: 'fact', useStage: turn === 2 ? 'confirmed' : turn === 3 ? 'response' : undefined, statement: 'receipt-' + query.get('session') + '-' + turn }],
+  return Response.json({ ok: true, found: true, hostLocalRecallOnly: turn === 1 ? true : undefined, injection: {
+    turn, delivery: turn === 4 ? { accepted: 1, rejected: 1, unknown: 0 } :
+      turn === 5 ? { accepted: 0, rejected: 0, unknown: 1 } :
+      turn === 6 ? { accepted: 0, rejected: 1, unknown: 0 } :
+      turn === 7 ? { accepted: 1, rejected: 0, unknown: 1 } :
+      turn === 8 ? { accepted: 0, rejected: -1, unknown: 1 } : undefined,
+    items: [{ kind: 'fact', useStage: [undefined, 'local', 'confirmed', 'response', 'sent', 'unknown', 'denied'][turn], statement: 'receipt-' + query.get('session') + '-' + turn }],
   } })
 }
 vm.runInContext('ownerHttpFetch = mockFetch; setPsycheOwnerKey({})', context)
@@ -66,8 +71,18 @@ try {
   assert.equal(peak, 4)
   assert.equal(document.body.textContent.match(/receipt-a-1/g)?.length, 2)
   assert.match(document.body.textContent, /已组装/)
+  assert.equal(document.body.textContent.match(/当前宿主仅支持本地召回/g)?.length, 2)
   assert.equal(document.body.textContent.match(/用户已确认使用/g)?.length, 1)
   assert.equal(document.body.textContent.match(/模型有响应/g)?.length, 1)
+  assert.match(document.body.textContent, /已交付，响应待核/)
+  assert.match(document.body.textContent, /交付 1 次，拒绝 1 次，结果未知 0 次/)
+  assert.match(document.body.textContent, /发送结果未知/)
+  assert.match(document.body.textContent, /交付 0 次，拒绝 0 次，结果未知 1 次/)
+  assert.match(document.body.textContent, /交付 0 次，拒绝 1 次，结果未知 0 次/)
+  assert.equal(document.body.textContent.match(/请先核对回执/g)?.length, 1)
+  assert.equal(document.body.textContent.match(/交付 \d+ 次/g)?.length, 3)
+  assert.match(document.body.textContent, /已拒绝发送/)
+  assert.equal(document.body.textContent.match(/仅本地组装/g)?.length, 2)
   await act(async () => vm.runInContext('clearMemoryReceipts()', context))
   assert.doesNotMatch(document.body.textContent, /receipt-/)
   assert.deepEqual(messages, [])
@@ -82,6 +97,8 @@ try {
   assert.doesNotMatch(document.body.textContent, /receipt-/)
   await expand()
   assert.match(document.body.textContent, /receipt-new-7/)
+  assert.match(document.body.textContent, /交付 1 次，拒绝 0 次，结果未知 1 次/)
+  assert.match(document.body.textContent, /请先核对回执/)
   await act(async () => channel.onmessage({ data: 'other' }))
   assert.match(document.body.textContent, /receipt-new-7/)
   await act(async () => channel.onmessage({ data: 'invalidate' }))
@@ -90,6 +107,7 @@ try {
   await render('other', [8])
   await expand()
   assert.match(document.body.textContent, /receipt-other-8/)
+  assert.doesNotMatch(document.body.textContent, /拒绝 -1|请先核对回执/)
   await act(async () => channel.onmessage({ data: 'lock' }))
   assert.equal(vm.runInContext('psycheOwnerKey', context), null)
   assert.deepEqual(messages, ['invalidate'], 'remote lock never echoes')

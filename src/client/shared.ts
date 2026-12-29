@@ -421,12 +421,19 @@ function validPrefs(value: any): value is PanelData['prefs'] {
 
 /** 同一页面生命周期内保留逐项写状态；旧 panel/完整 POST 响应不能覆盖其他项。 */
 let psycheOwnerKey: CryptoKey | null = null
-const ownerSessions = new Map<string, { token: string; until: number }>()
+// A new token within this epoch is a renewal. An epoch change retires the
+// authorization even when this page missed another window's lock message.
+let ownerProofEpoch: string | undefined
+type OwnerSession = { token: string; until: number }
+type OwnerTransport = (path: string, init?: any) => Promise<any>
+const ownerSessions = new Map<string, WeakMap<OwnerTransport, OwnerSession>>()
+const ownerRenewals = new Map<string, WeakMap<OwnerTransport, { pending: Promise<OwnerSession> }>>()
+const ownerBrowserFetch: OwnerTransport = (target, options) => browser.fetch(target, options)
 let ownerBusyUntil = 0
 
 let ownerRevision = 0
 let ownerRequests: AbortController | undefined
-let ownerLockReason: 'initial' | 'locking' | 'locked' | 'unconfirmed' | 'invalid' | 'host' = 'initial'
+let ownerLockReason: 'initial' | 'locking' | 'locked' | 'unconfirmed' | 'invalid' | 'host' | 'changed' | 'restore' = 'initial'
 const ownerSubscribers = new Set<() => void>()
 const memoryAccessSubscribers = new Set<() => void>()
 
@@ -475,6 +482,7 @@ function setPsycheOwnerKey(key: CryptoKey | null, reason: typeof ownerLockReason
   ownerLockReason = key ? 'initial' : reason
   clearMemoryReceipts()
   psycheOwnerKey = key
+  ownerProofEpoch = undefined
   ownerSessions.clear()
   ownerBusyUntil = 0
   notifyOwnerChange()
@@ -482,6 +490,7 @@ function setPsycheOwnerKey(key: CryptoKey | null, reason: typeof ownerLockReason
 
 function notifyOwnerChange(): void {
   ownerRevision++
+  ownerRenewals.clear()
   ownerRequests?.abort()
   ownerRequests = undefined
   for (const refresh of ownerSubscribers) refresh()
@@ -517,13 +526,17 @@ function ownerBase64Url(value: string): string {
 
 async function ownerProofFor(key: CryptoKey, request: { method: string; target: string; scope: string; body: unknown },
   transport: (path: string, init?: any) => Promise<any>, signal?: AbortSignal): Promise<string> {
+  const revision = ownerRevision
   const response = await transport('/api/psyche/owner/challenge', { method: 'POST', body: '{}', signal,
     headers: { 'content-type': 'application/json', 'x-psyche-admin-session': '1' } })
   if (response.status === 401) throw new Error('HTTP 401')
   const { epoch, deadline, error, fingerprint } = await response.json()
   if (!response.ok || typeof epoch !== 'string' || typeof deadline !== 'number') throw new Error(error?.code ?? 'E_OWNER_CHALLENGE')
+  if (revision !== ownerRevision || psycheOwnerKey !== key || signal?.aborted) throw new Error('E_OWNER_KEY_CHANGED')
   const expected = ownerKeyDigests.get(key)
   if (expected && fingerprint !== undefined && fingerprint !== expected) throw new Error('E_OWNER_PROOF_REJECTED')
+  if (ownerProofEpoch !== undefined && epoch !== ownerProofEpoch) throw new Error('E_OWNER_EPOCH_CHANGED')
+  ownerProofEpoch = epoch
   const nonce = globalThis.crypto.randomUUID()
   const payload = new TextEncoder().encode(JSON.stringify(['psyche-ecosystem-owner/v1', epoch, deadline, nonce, request]))
   const signed = new Uint8Array(await globalThis.crypto.subtle.sign('Ed25519', key, payload))
@@ -532,8 +545,67 @@ async function ownerProofFor(key: CryptoKey, request: { method: string; target: 
   return ownerBase64Url(JSON.stringify({ epoch, deadline, nonce, signature }))
 }
 
+// An explicit page fetch and the default adapter share the current fetch
+// identity. Replacing it must not transfer tokens to the new transport.
+function ownerAuthority(send: OwnerTransport): OwnerTransport {
+  return send === ownerBrowserFetch ? browser.fetch : send
+}
+
+// Share only a session renewal within the current page, authority and scope.
+// Business requests always receive their own challenge and signature. A tab
+// dismissing a single request cannot cancel another view's pending renewal.
+async function ownerSessionFor(scope: string, send: OwnerTransport, signal?: AbortSignal): Promise<OwnerSession> {
+  if (signal?.aborted) throw new Error('E_OWNER_KEY_CHANGED')
+  const authority = ownerAuthority(send)
+  let entry = ownerRenewals.get(scope)?.get(authority)
+  if (!entry) {
+    const revision = ownerRevision
+    const path = scope === 'bootstrap' ? '/api/psyche/owner/bootstrap-session' : '/api/psyche/qq/admin/session'
+    // One deadline covers the challenge, session exchange and body read.
+    // An adapter can ignore abort, so race the read and publish only the winner.
+    const controller = typeof browser.AbortController === 'function' ? new browser.AbortController() : undefined
+    const request = ownerHttpFetch(path, { method: 'POST', body: '{}', signal: controller?.signal }, send)
+      .then(async response => ({ response, result: await response.json() }))
+    let timer: number | undefined
+    const deadline = new Promise<never>((_, reject) => {
+      if (typeof browser.setTimeout !== 'function' || ownerLockReason === 'locking') return
+      timer = browser.setTimeout(() => {
+        reject(new Error('E_OWNER_RENEWAL_TIMEOUT'))
+        controller?.abort()
+      }, 8000)
+    })
+    const pending = Promise.race([request, deadline]).then(({ response, result }) => {
+      if (authority !== ownerAuthority(send)) throw new Error('E_OWNER_KEY_CHANGED')
+      if (!response.ok || typeof result.token !== 'string' || result.scope !== scope) throw new Error(result.error?.code ?? 'E_OWNER_SESSION')
+      if (revision !== ownerRevision) throw new Error('E_OWNER_KEY_CHANGED')
+      const lifetime = typeof result.expiresInMs === 'number' && Number.isFinite(result.expiresInMs)
+        ? Math.max(0, Math.min(600_000, result.expiresInMs) - 1_000) : 20_000
+      const session = { token: result.token, until: Date.now() + lifetime }
+      const sessions = ownerSessions.get(scope) ?? new WeakMap<OwnerTransport, OwnerSession>()
+      sessions.set(authority, session)
+      ownerSessions.set(scope, sessions)
+      return session
+    }).finally(() => {
+      if (timer !== undefined) browser.clearTimeout(timer)
+      const active = ownerRenewals.get(scope)
+      if (active?.get(authority)?.pending === pending) active.delete(authority)
+    })
+    entry = { pending }
+    const active = ownerRenewals.get(scope) ?? new WeakMap<OwnerTransport, { pending: Promise<OwnerSession> }>()
+    active.set(authority, entry)
+    ownerRenewals.set(scope, active)
+  }
+  if (!signal) return entry.pending
+  const pending = entry.pending
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(new Error('E_OWNER_KEY_CHANGED'))
+    signal.addEventListener('abort', abort, { once: true })
+    pending.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
+  })
+}
+
 async function ownerHttpFetch(path: string, init: any = {},
-  transport: (path: string, init?: any) => Promise<any> = (target, options) => browser.fetch(target, options),
+  transport: OwnerTransport = ownerBrowserFetch,
   retried = false): Promise<any> {
   const key = psycheOwnerKey
   const revision = ownerRevision
@@ -557,17 +629,11 @@ async function ownerHttpFetch(path: string, init: any = {},
   const session = scopedPath === '/api/psyche/qq/admin/session' || scopedPath === '/api/psyche/owner/bootstrap-session'
   const bootstrap = scopedPath === '/api/psyche/owner/bootstrap-session' || /^\/api\/psyche\/(?:init|restore)(?:\/|$)/u.test(scopedPath)
   const scope = bootstrap ? 'bootstrap' : 'owner'
-  let token = ownerSessions.get(scope)
+  const authority = ownerAuthority(transport)
+  let token = ownerSessions.get(scope)?.get(authority)
   if (!session && (!token || token.until <= Date.now())) {
-    const sessionPath = bootstrap ? '/api/psyche/owner/bootstrap-session' : '/api/psyche/qq/admin/session'
-    const response = await ownerHttpFetch(sessionPath, { method: 'POST', body: '{}', signal: init.signal }, transport)
-    const result = await response.json()
-    if (!response.ok || typeof result.token !== 'string' || result.scope !== scope) throw new Error(result.error?.code ?? 'E_OWNER_SESSION')
-    if (revision !== ownerRevision || psycheOwnerKey !== key) throw new Error('E_OWNER_KEY_CHANGED')
-    const lifetime = typeof result.expiresInMs === 'number' && Number.isFinite(result.expiresInMs)
-      ? Math.max(0, Math.min(600_000, result.expiresInMs) - 1_000) : 20_000
-    token = { token: result.token, until: Date.now() + lifetime }
-    ownerSessions.set(scope, token)
+    token = await ownerSessionFor(scope, transport, callerSignal)
+    if (revision !== ownerRevision || psycheOwnerKey !== key || init.signal?.aborted) throw new Error('E_OWNER_KEY_CHANGED')
   }
   const body = method === 'GET' ? null : JSON.parse(typeof init.body === 'string' ? init.body : '{}')
   let proof: string
@@ -579,14 +645,17 @@ async function ownerHttpFetch(path: string, init: any = {},
     if (revision === ownerRevision && !init.signal?.aborted) {
       if (code === 'HTTP 401' || code === 'E_OWNER_PEER_EXPIRED') setPsycheOwnerKey(null, 'host')
       else if (code === 'E_OWNER_PROOF_REJECTED') setPsycheOwnerKey(null, 'invalid')
+      else if (code === 'E_OWNER_EPOCH_CHANGED') setPsycheOwnerKey(null, 'changed')
     }
     throw error
   }
   if (revision !== ownerRevision || init.signal?.aborted) throw new Error('E_OWNER_KEY_CHANGED')
+  if (authority !== ownerAuthority(transport)) throw new Error('E_OWNER_KEY_CHANGED')
   const response = await transport(path, { ...init, method, ...(method === 'GET' ? {} : { body: JSON.stringify(body) }),
     headers: { ...init.headers, 'content-type': 'application/json', 'x-psyche-owner-proof': proof,
       ...(session ? { 'x-psyche-admin-session': '1' } : { 'x-psyche-admin': token?.token ?? '' }) } })
-  if (revision !== ownerRevision || psycheOwnerKey !== key) throw new Error('E_OWNER_KEY_CHANGED')
+  if (revision !== ownerRevision || psycheOwnerKey !== key ||
+      (session && (init.signal?.aborted || authority !== ownerAuthority(transport)))) throw new Error('E_OWNER_KEY_CHANGED')
   if (response.status === 401) {
     setPsycheOwnerKey(null, 'host')
     throw new Error('HTTP 401')
@@ -602,7 +671,8 @@ async function ownerHttpFetch(path: string, init: any = {},
   if (response.status === 429 || response.status === 403) {
     const payload = await response.clone().json().catch(() => null)
     const code = payload?.error?.code
-    if (revision !== ownerRevision || psycheOwnerKey !== key) throw new Error('E_OWNER_KEY_CHANGED')
+    if (revision !== ownerRevision || psycheOwnerKey !== key ||
+        (session && (init.signal?.aborted || authority !== ownerAuthority(transport)))) throw new Error('E_OWNER_KEY_CHANGED')
     if (response.status === 403 && code === 'E_OWNER_PEER_EXPIRED') {
       setPsycheOwnerKey(null, 'host')
       throw new Error(code)
@@ -616,7 +686,7 @@ async function ownerHttpFetch(path: string, init: any = {},
       ownerBusyUntil = Math.max(ownerBusyUntil, Date.now() + Math.max(1, Math.min(60, seconds || 1)) * 1000)
     }
     if ((code === 'E_OWNER_SESSION_EXPIRED' || code === 'E_OWNER_RESULT_EXPIRED' || code === 'E_ADMIN_token') &&
-        token && ownerSessions.get(scope) === token) ownerSessions.delete(scope)
+        token && ownerSessions.get(scope)?.get(authority) === token) ownerSessions.get(scope)?.delete(authority)
     // 这两种 403 都发生在业务 handler 之前（管理会话校验阶段），只为 GET 换新会话重试一次。
     // E_OWNER_RESULT_EXPIRED 是 handler 已经执行后的结果保护，不能自动重放（尤其 POST）。
     if (!session && method === 'GET' && !retried && !init.signal?.aborted && token !== undefined && (code === 'E_OWNER_SESSION_EXPIRED' || code === 'E_ADMIN_token')) {
@@ -702,6 +772,10 @@ function usePanel(): {
       })
       .catch((cause: any) => {
         if (!alive || generation !== ownerRevision) return
+        if (cause?.message === 'E_OWNER_RENEWAL_TIMEOUT') {
+          setError('本机授权续期超时，请刷新重试。')
+          return
+        }
         if (cause?.message === 'E_OWNER_BUSY') {
           setError('本机会话请求较多，请稍后刷新。')
           return
@@ -867,7 +941,7 @@ interface RestoreStatusView {
         stagingPath: string
         oldPath: string
         preRestoreArchive: string
-        privacyImpact?: { forgotten: number; withdrawn: number; erasures: number; stoppedTopics?: number; fingerprint: string }
+        privacyImpact?: { forgotten: number; withdrawn: number; restricted?: number; erasures: number; stoppedTopics?: number; fingerprint: string }
         mode: 'adopt' | 'overwrite'
         requestedAt: string
       }
@@ -928,6 +1002,7 @@ interface UsageView {
   unpricedCalls?: number
   ledger?: {
     unconfirmedDispatches?: number
+    unverifiedZeros?: number
     pendingReceipts?: number
     legacyCachedCalls?: number
     retention?: { limit: number; earliest: number | null; possiblyIncomplete: boolean }

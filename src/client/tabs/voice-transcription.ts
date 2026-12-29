@@ -46,7 +46,7 @@ interface VoiceProfileView {
   durationMs?: number | null
 }
 
-function VoiceProfileSection({ id, instanceId }: { id: string; instanceId: string }): any {
+function VoiceProfileSection({ id, instanceId, voiceRevision }: { id: string; instanceId: string; voiceRevision?: number }): any {
   const [profile, setProfile]: [VoiceProfileView | null, (value: VoiceProfileView | null) => void] = React.useState(null)
   const [candidate, setCandidate] = React.useState(null as { token: string; label: string; durationMs: number } | null)
   const [authorized, setAuthorized] = React.useState(false)
@@ -58,11 +58,12 @@ function VoiceProfileSection({ id, instanceId }: { id: string; instanceId: strin
   const [notice, setNotice] = React.useState('')
   const [text, setText] = React.useState('你好，这是当前声音档案的试听。')
   const currentPick = React.useRef(null as { token: string | null } | null)
+  const audio = React.useRef(null as HTMLAudioElement | null)
   const previewEpoch = React.useRef(0)
   const previewActive = React.useRef('')
   const alive = React.useRef(true)
   const post = (action: string, body: Record<string, unknown> = {}) =>
-    postLocalAdminJson('/api/psyche/ecosystem', { action: `voice-profile-${action}`, id, instanceId, ...body })
+    postLocalAdminJson('/api/psyche/ecosystem', { action: `voice-profile-${action}`, id, instanceId, voiceRevision, ...body })
   const cancelPick = () => {
     const active = currentPick.current
     currentPick.current = null
@@ -70,6 +71,7 @@ function VoiceProfileSection({ id, instanceId }: { id: string; instanceId: strin
     if (alive.current) { setCandidate(null); setPicking(false); setAuthorized(false) }
   }
   const stopPreview = () => {
+    audio.current?.pause()
     previewEpoch.current++
     const previewId = previewActive.current
     if (previewId) {
@@ -78,7 +80,7 @@ function VoiceProfileSection({ id, instanceId }: { id: string; instanceId: strin
     }
     if (alive.current) { setWave(''); setPlaying(false) }
   }
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     alive.current = true
     return () => { alive.current = false; cancelPick(); stopPreview() }
   }, [])
@@ -86,9 +88,9 @@ function VoiceProfileSection({ id, instanceId }: { id: string; instanceId: strin
     if (saving) return
     setSaving(true)
     setNotice('')
-    if (action !== 'view') stopPreview()
+    stopPreview()
     const check = action === 'view' && id && instanceId
-      ? postLocalAdminJson('/api/psyche/ecosystem', { action: 'voice-clone-status', id, instanceId }).then(result => result.ready === true, () => false)
+      ? postLocalAdminJson('/api/psyche/ecosystem', { action: 'voice-clone-status', id, instanceId, voiceRevision }).then(result => result.ready === true, () => false)
       : Promise.resolve(engineReady)
     void Promise.all([post(action, body), check]).then(([result, ready]) => {
       if (!alive.current) return
@@ -197,12 +199,12 @@ function VoiceProfileSection({ id, instanceId }: { id: string; instanceId: strin
         h('div', { className: 'lb-action-group' }, h('button', { type: 'submit', className: 'lb-button lb-button-primary',
           disabled: playing || saving || !text.trim() }, '试听当前档案'),
         playing ? uiButton('停止试听', stopPreview) : null)) : null,
-    wave ? h('audio', { src: `data:audio/wav;base64,${wave}`, controls: true, preload: 'none', style: { width: '100%' }, 'aria-label': '声音档案试听' }) : null,
+    wave ? h('audio', { ref: audio, src: `data:audio/wav;base64,${wave}`, controls: true, preload: 'none', style: { width: '100%' }, 'aria-label': '声音档案试听' }) : null,
     notice ? h('p', { className: 'lb-help', role: 'status' }, notice) : null))
 }
 
-function VoiceFilePreviewSection({ id, instanceId, mode, canPreload, canInspect }: {
-  id: string; instanceId: string; mode: 'transcribe' | 'clone'; canPreload?: boolean; canInspect?: boolean
+function VoiceFilePreviewSection({ id, instanceId, voiceRevision, mode, canPreload, canInspect }: {
+  id: string; instanceId: string; voiceRevision: number; mode: 'transcribe' | 'clone'; canPreload?: boolean; canInspect?: boolean
 }): any {
   const cloning = mode === 'clone'
   const [recognizers, setRecognizers]: [VoiceRecognizerView[], (value: VoiceRecognizerView[]) => void] = React.useState([])
@@ -219,7 +221,7 @@ function VoiceFilePreviewSection({ id, instanceId, mode, canPreload, canInspect 
   const [error, setError] = React.useState('')
   const active = React.useRef(null as { id: string; signal: AbortController } | null)
   const alive = React.useRef(true)
-  const action = (body: Record<string, unknown>) => postLocalAdminJson('/api/psyche/ecosystem', { id, instanceId, ...body })
+  const action = (body: Record<string, unknown>) => postLocalAdminJson('/api/psyche/ecosystem', { id, instanceId, voiceRevision, ...body })
   const cancel = () => {
     const upload = active.current
     if (!upload || upload.signal.signal.aborted) return

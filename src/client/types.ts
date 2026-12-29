@@ -102,6 +102,7 @@ interface CountsView {
  * 只有 prefs 与 notes 是必定存在的。
  */
 interface PanelData {
+  memoryTransport?: 'local-only' | 'per-attempt'
   ok: boolean
   enabled: boolean
   driver: string | null
@@ -312,6 +313,7 @@ interface QqDiagnosticEventView {
 
 interface QqDiagnosticPageView {
   ok: boolean
+  accountView: string | null
   items: QqDiagnosticEventView[]
   nextBefore: number | null
   matched: number
@@ -352,7 +354,7 @@ interface QqWorkspaceCardView {
 
 /** Authorized sea API projection. The camera never mutates these coordinates. */
 interface SeaNodeView {
-  recallStage?: 'candidate' | 'selected' | 'composed' | 'verified' | 'response' | 'confirmed'
+  recallStage?: keyof typeof SEA_RECEIPTS
   revision: number | null
   id: string
   kind: string

@@ -78,7 +78,7 @@ const answerDiagnostics = url => {
     if (query.get('contactRef') && query.get('contactRef') !== item.contactRef) return false
     return true
   })
-  return { ok: true, available: true, items, matched: items.length, nextBefore: null }
+  return { ok: true, available: true, items, matched: items.length, nextBefore: null, accountView: 'view-1' }
 }
 
 let channelState = {}
@@ -94,7 +94,7 @@ const baseAnswer = url => {
   if (url.includes('/api/psyche/qq')) {
     return {
       ok: true, enabled: true, connection: 'connected', ...channelState,
-      account: { uinMasked: '1****', nickname: 'x', online: true },
+      account: { uinMasked: '1****', nickname: 'x', online: true, view: 'view-1' },
       allowFrom: { ownerConfigured: true, ownerMasked: '1****', extraCount: 1, extraMasked: ['17**22'], groupsCount: 0, groupsMasked: [] },
       counts: { received: 12, delivered: 7, sendErrors: 3, rejected: 2, rejectReplies: 0, rateLimitedDrops: 0, rejectSendErrors: 0, outOfScopeDrops: 0, contactSuppressed: 0 },
       activity: { lastHeartbeatAt: null, lastMessageAt: null, lastSentAt: null },

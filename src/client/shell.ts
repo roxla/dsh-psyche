@@ -250,8 +250,11 @@ function OwnerAccessPage(props: { loading: boolean; reload: () => void; fault?: 
       !newKey ? h('p', { className: 'lb-help', role: 'status', 'data-dsh-part': 'owner-mode' },
         busy ? '正在读取加密凭据…' :
         psycheOwnerKey && props.loading ? '正在恢复严格模式授权…' :
+        ownerLockReason === 'restore' ? h(React.Fragment, null,
+          h('strong', null, '待重启应用'), '。恢复已确认，完全退出 DSH 后重新打开即可应用。取消恢复需重新验证凭据。') :
         ownerLockReason === 'unconfirmed' ? '本地面板已锁定。宿主未确认撤销授权与预约，请重新验证后重试锁定。' :
         ownerLockReason === 'locked' ? '面板已主动锁定。请重新验证凭据。' :
+        ownerLockReason === 'changed' ? '宿主已重启或授权已更改，请重新验证凭据。' :
         ownerLockReason === 'host' ? '宿主身份验证已失效。' :
         ownerLockReason === 'invalid' ? '严格模式 · 凭据无效或已过期。' :
         '严格模式 · 当前宿主需手动验证凭据。') : null,

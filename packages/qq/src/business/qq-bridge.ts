@@ -900,6 +900,7 @@ export class QqBridge {
   /** B-1：出站判定的时钟（生产是 `Date.now`，验收可注入推进）。 */
   readonly #clock: () => number
   readonly #sessions = new Map<string, QqBridgeTarget>()
+  readonly #diagnosticSessions = new Set<string>()
   /**
    * 旧会话被归档且恢复不了时，改用的新会话 id。
    *
@@ -1086,12 +1087,23 @@ export class QqBridge {
   readonly #accountView = randomUUID()
   readonly #echoPrefix = randomUUID()
 
+  get #currentAccountView(): string {
+    return `${this.#accountView}:${this.#accountEpoch}`
+  }
+
+  #advanceAccountEpoch(): void {
+    this.#accountEpoch += 1
+    this.#observedCapabilities.clear()
+    this.#diagnostics.clear()
+    // A session without a current admission may still deliver an old host callback.
+    this.#diagnosticSessions.clear()
+  }
+
   #updateSelfId(id: string | null): void {
     if (id === this.#selfId) return
     const previous = this.#selfId
     this.#selfId = id
-    this.#accountEpoch += 1
-    this.#observedCapabilities.clear()
+    this.#advanceAccountEpoch()
     if (previous !== null) {
       this.#ackAmbiguous = true
       this.#dropPendingSends()
@@ -1366,7 +1378,7 @@ export class QqBridge {
           connectionGeneration: this.#generation, accountGeneration: this.#accountEpoch },
       },
       accountOnline: this.#accountOnline,
-      accountView: `${this.#accountView}:${this.#accountEpoch}`,
+      accountView: this.#currentAccountView,
       selfId: this.#selfId,
       nickname: this.#nickname,
       allowFromValid: this.#effectiveAllow().valid,
@@ -1721,8 +1733,8 @@ export class QqBridge {
   }
 
   /** P4-B-5-1：只读诊断分页；过滤与字段白名单在 `qq-diagnostics.ts` 内完成。 */
-  diagnosticPage(filter: QqDiagnosticFilter): QqDiagnosticPage {
-    return this.#diagnostics.query(filter)
+  diagnosticPage(filter: QqDiagnosticFilter): QqDiagnosticPage & { accountView: string } {
+    return { ...this.#diagnostics.query(filter), accountView: this.#currentAccountView }
   }
 
   #isActive(generation: number): boolean {
@@ -1997,6 +2009,7 @@ export class QqBridge {
     this.#listeners = []
     for (const sessionId of this.#sessions.keys()) this.#deps.adapter.forget(sessionId)
     this.#sessions.clear()
+    this.#diagnosticSessions.clear()
     const settled = await Promise.allSettled([...inbound, this.#replyOutboxWorker?.stop()])
     const failed = settled.filter(result => result.status === 'rejected')
     if (failed.length) throw new AggregateError(failed.map(result => result.reason), 'QQ_BRIDGE_DRAIN_FAILED')
@@ -2360,8 +2373,7 @@ export class QqBridge {
         return
       }
       if (!online && this.#accountOnline !== false) {
-        this.#accountEpoch += 1
-        this.#observedCapabilities.clear()
+        this.#advanceAccountEpoch()
         this.#dropPendingSends()
       }
       this.#accountOnline = online
@@ -3391,6 +3403,7 @@ export class QqBridge {
     const sessionId = await this.#resolveSessionId(qqSessionIdFor(target, trustedAccountId))
     if (!stillAllowed()) return
     this.#sessions.set(sessionId, target)
+    this.#diagnosticSessions.add(sessionId)
     // 12a：在准入这一刻固定授权代次，供这条消息的回复在发送前比对。
     // P0-A：快照跟着**这条入站消息**走（键是「会话 + `msg_qq_<平台 id>`」），不再按 peer 键存——
     // 同一对象后来的入站不能覆盖前一跳的代次与引用目标；不同会话出现同一 id 也不互相覆盖。
@@ -3907,6 +3920,7 @@ export class QqBridge {
       // 配上「新准入的代次」送出门——那正是这条缺陷要挡的东西。
       const admission = turn === null ? null : this.#admissionForTurn(sessionId, turn)
       if (admission === null) {
+        if (!this.#diagnosticSessions.has(sessionId)) return
         this.#deps.logger.warn('[psyche][qq] 回复找不到对应入站的准入快照，失败关闭', {
           sessionId,
           turn,
@@ -4495,7 +4509,8 @@ export class QqBridge {
             if (result.messageId) this.#observeCapability('nativeReceipt', 'send-ack')
             if (result.quote === 'applied') this.#observeCapability('replyQuote', 'send-ack')
           }
-          this.#recordOutbound(target, text, result)
+          // 旧代次回执仍结算原投递的额度，不能作为新账号的诊断事件。
+          if (this.#accountEpoch === sentAccountEpoch) this.#recordOutbound(target, text, result)
           if (quotaReservation !== null) {
             const uncertain = isUnknownQqSendError(result.error)
             const outcome = result.ok ? 'sent' : uncertain ? 'unknown' : 'released'

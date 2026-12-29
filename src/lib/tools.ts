@@ -11,6 +11,7 @@
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { ContentBlock } from '@deepseek-ai/cordis'
 import { jsonSafe, toErrorPayload } from './errors.js'
+import { localReadNotice, readsMemoryBody } from './memory-tool-history.js'
 import { formatDateTime } from './time.js'
 import { NO_REPLY_WINDOW_AT } from './reminder-delivery.js'
 import { INTERACTION_TYPES, KIND_STATES } from './store.js'
@@ -366,11 +367,6 @@ try {
   // 宿主外运行：保持恒等实现
 }
 
-/** 转发到宿主的 defineTool；没有宿主实现时（单测）就是恒等，保证本模块可独立加载。 */
-function defineTool<T>(definition: ToolDefinition<T>): ToolDefinition<T> {
-  return hostDefineTool(definition)
-}
-
 /**
  * 取宿主工具执行上下文里的可信会话 id。
  *
@@ -424,6 +420,7 @@ export function buildTools(
   options: {
     recallScope?: (exec: unknown) => RecallScope
     memoryAccess?: (exec: unknown) => MemoryAccess | null
+    localMemoryOnly?: boolean
     qqRememberEvidence?: (access: Extract<MemoryAccess, { kind: 'qq' }>, explicit: readonly string[]) =>
       { sourceIds: string[]; roomId?: string | null } | null
     /** G5：提醒的接收者，同样只来自宿主会话绑定，模型参数进不到这里。 */
@@ -447,6 +444,15 @@ export function buildTools(
   // 先按名字挂到中间对象上再按固定顺序返回：这样上面定义顺序可以自由排（写完再写读），
   // 而工具表顺序仍由最后那个数组决定，两者不互相绑架。
   const tools: Record<string, unknown> = {}
+  function defineTool<T>(definition: ToolDefinition<T>): ToolDefinition<T> {
+    if (!options.localMemoryOnly || !readsMemoryBody(definition.name)) return hostDefineTool(definition)
+    return hostDefineTool<T>({
+      ...definition,
+      description: '当前不可调用。记忆正文请由用户在本地面板查看。',
+      execute: async () => ({ ok: false, code: 'BLOCKED_HOST', error: localReadNotice }) as T,
+      output: { ...definition.output, render: () => [{ type: 'text', text: localReadNotice }] },
+    })
+  }
 
   // ── 写 ────────────────────────────────────────────────────
 

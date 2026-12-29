@@ -246,6 +246,40 @@ export interface ClaimDigestInput {
   readonly now: Date
 }
 
+// j 是当前候选。同绑定的前段持有有效租约时不能越过它；无派发意图的
+// 后段不妨碍前段补洞。已经派发但结果不明时，整条绑定都要等待核对。
+const dispatchBarrier = `NOT EXISTS (
+  SELECT 1 FROM digest_jobs q
+   WHERE q.binding_id = j.binding_id AND q.mode = 'range' AND q.job_id <> j.job_id
+     AND ((q.status = 'running' AND (
+         q.error_code = 'digest-dispatch-pending'
+         OR ((q.claimed_at IS NULL OR q.claimed_at > ?)
+           AND (q.from_consumption_seq IS NULL OR j.to_consumption_seq IS NULL
+             OR q.from_consumption_seq <= j.to_consumption_seq))))
+       OR (q.status = 'failed' AND (
+         q.error_code LIKE 'sealed_inputs_changed:%'
+         OR q.error_code IN ('digest-dispatch-unresolved', 'digest-response-unattributed')))))`
+
+/** 领取后路由与授权检查期间，另一进程可能已补领前段。写派发意图时原子复核。 */
+export function reserveDigestDispatch(db: DigestDb, job: DigestJobRow, now: Date): 'reserved' | 'deferred' | 'lease-lost' {
+  const staleBefore = new Date(now.getTime() - DIGEST_LEASE_MS).toISOString()
+  const owned = `job_id = ? AND binding_id = ? AND mode = 'range' AND status = 'running'
+    AND attempts = ? AND claimed_at = ? AND claimed_at > ? AND error_code IS NOT 'digest-dispatch-pending'`
+  const args = [job.jobId, job.bindingId, job.attempts, job.claimedAt, staleBefore]
+  return db.transaction(() => {
+    const intent = db.run(
+      `UPDATE digest_jobs AS j SET error_code = 'digest-dispatch-pending', updated_at = ?
+         WHERE ${owned} AND ${dispatchBarrier}`, [now.toISOString(), ...args, staleBefore])
+    if (intent.changes === 1) return 'reserved'
+    // 只能退回自己尚未派发的一次领取。过期、换代和已派发的记录均不得改动。
+    const deferred = db.run(
+      `UPDATE digest_jobs SET status = 'pending', attempts = attempts - 1, claimed_at = NULL,
+         error_code = 'digest-binding-busy', updated_at = ?, next_retry_at = ?
+         WHERE ${owned}`, [now.toISOString(), new Date(now.getTime() + 60_000).toISOString(), ...args])
+    return deferred.changes === 1 ? 'deferred' : 'lease-lost'
+  })
+}
+
 /**
  * 领取一条可跑的任务。
  *
@@ -265,6 +299,15 @@ export function claimDigestJob(input: ClaimDigestInput): DigestJobRow | null {
   const staleBefore = new Date(input.now.getTime() - DIGEST_LEASE_MS).toISOString()
 
   return db.transaction(() => {
+    // Only a fresh claimant reconciles an expired dispatch. A request may
+    // have left the host before its receipt was committed. Never replay it.
+    db.run(
+      `UPDATE digest_jobs SET status = 'failed', error_code = 'digest-dispatch-unresolved',
+          finished_at = ?, updated_at = ?, next_retry_at = NULL
+        WHERE mode = 'range' AND algorithm_version = ? AND status = 'running'
+          AND error_code = 'digest-dispatch-pending' AND claimed_at <= ?`,
+      [nowIso, nowIso, RANGE_VERSION_DEFAULT, staleBefore],
+    )
     const candidate = db.get<RawJobRow>(
       // C1：领取也要核绑定有效性——项目归档、绑定解绑之后，遗留任务不能再被领走。
       // 这与 planEligibleDigestJob / resumeDigestBacklog 的资格判定保持同一口径。
@@ -276,17 +319,12 @@ export function claimDigestJob(input: ClaimDigestInput): DigestJobRow | null {
           AND b.unbound_at IS NULL
           AND p.status = 'active'
           AND b.persona_id = p.persona_id
-          AND NOT EXISTS (
-            SELECT 1 FROM digest_jobs q
-             WHERE q.binding_id = j.binding_id
-               AND q.mode = 'range'
-               AND q.status = 'failed'
-               AND q.error_code LIKE 'sealed_inputs_changed:%')
+          AND ${dispatchBarrier}
           AND ((j.status = 'pending' AND (j.next_retry_at IS NULL OR j.next_retry_at <= ?))
             OR (j.status = 'running' AND j.claimed_at IS NOT NULL AND j.claimed_at <= ?))
         ORDER BY j.created_at, j.job_id
         LIMIT 1`,
-      [RANGE_VERSION_DEFAULT, nowIso, staleBefore],
+      [RANGE_VERSION_DEFAULT, staleBefore, nowIso, staleBefore],
     )
     if (candidate === undefined) return null
     const jobId = String(candidate.job_id ?? '')
@@ -758,6 +796,8 @@ export interface PlanDigestResult {
     readonly fromConsumptionSeq: number | null
     readonly toConsumptionSeq: number | null
     readonly attempts: number
+    /** 已派发但没有可归属的结果，禁止自动重发。 */
+    readonly dispatchUnresolved?: boolean
   }
   readonly diagnostics?: DigestPlanDiagnostics
   /**
@@ -916,6 +956,20 @@ export function verifySealedJobInputs(
  * 等人复查」——水位不再推进，后续任务也不再被领取，直到人处理掉这一行。
  */
 export const SEAL_BROKEN_ERROR_CODE = 'sealed_inputs_changed'
+export const SEAL_DISPATCH_PREFIX = 'sealed_inputs_changed:dispatch-unresolved:'
+
+/** 只读布尔查询，调用方负责当前绑定的可见性检查。 */
+export function hasUnresolvedDigestDispatch(
+  db: { get(sql: string, params: readonly string[]): unknown },
+  bindingId: string,
+): boolean {
+  return !!db.get(
+    `SELECT 1 FROM digest_jobs WHERE binding_id = ? AND mode = 'range' AND status = 'failed'
+       AND (error_code IN ('digest-dispatch-unresolved', 'digest-response-unattributed')
+         OR error_code GLOB ?) LIMIT 1`,
+    [bindingId, SEAL_DISPATCH_PREFIX + '*'],
+  )
+}
 
 const SEAL_BROKEN_PREFIX_LIKE = `${SEAL_BROKEN_ERROR_CODE}:%`
 
@@ -942,13 +996,18 @@ function sealedInputsProblem(db: DigestDb, jobId: string): string | null {
  * 不写 `claimed_at` 的清理：failed 不进候选查询，租约字段自然失效。
  */
 function quarantineSealedJob(db: DigestDb, jobId: string, reason: string, nowIso: string): boolean {
+  // 启动清扫与派发可能交错。根据写入点的派发意图保留两项事实，
+  // 不能让素材失效抹掉待对账的调用，也不能将未派发的任务记成已派发。
   const changed = db.run(
     `UPDATE digest_jobs
-        SET status = 'failed', error_code = ?, finished_at = ?, next_retry_at = NULL, updated_at = ?
+        SET status = 'failed', error_code = CASE
+              WHEN status = 'running' AND error_code = 'digest-dispatch-pending' THEN ?
+              ELSE ? END,
+            finished_at = ?, next_retry_at = NULL, updated_at = ?
       WHERE job_id = ?
         AND mode = 'range'
         AND status IN ('pending', 'running')`,
-    [`${SEAL_BROKEN_ERROR_CODE}:${reason}`, nowIso, nowIso, jobId],
+    [SEAL_DISPATCH_PREFIX + reason, `${SEAL_BROKEN_ERROR_CODE}:${reason}`, nowIso, nowIso, jobId],
   )
   return changed.changes === 1
 }
@@ -1851,7 +1910,6 @@ function planDigestJobInner(input: PlanDigestInput): PlanDigestResult {
       // 说成正常等待，既掩盖任务故障，也让恢复逻辑分不清正常等待与异常阻塞。
       // 现在单独一个状态，并把真实待摘要轮数、阻塞任务与其消费区间一起交出去。
       const aheadMin = Math.min(...aheadSeqs)
-      const aheadMax = Math.max(...aheadSeqs)
       const blockedRow = db.get<{
         job_id: string
         status: string
@@ -1862,14 +1920,16 @@ function planDigestJobInner(input: PlanDigestInput): PlanDigestResult {
         `SELECT job_id, status, from_consumption_seq, to_consumption_seq, attempts
            FROM digest_jobs
           WHERE binding_id = ? AND mode = 'range'
-            AND status IN ('pending', 'running', 'cancelled')
+            AND (status IN ('pending', 'running', 'cancelled')
+              OR (status = 'failed' AND error_code IN ('digest-dispatch-unresolved', 'digest-response-unattributed')))
             AND from_consumption_seq IS NOT NULL AND to_consumption_seq IS NOT NULL
-            AND from_consumption_seq <= ? AND to_consumption_seq >= ?
+            AND ? BETWEEN from_consumption_seq AND to_consumption_seq
           -- 被取消的任务同样会造成空洞：它占掉了消费序号却不提交，必须报出来，
           -- 否则调用方只看到「阻塞」却不知道该恢复哪一条（第 88/8 轮要求返回阻塞任务）。
           ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END, created_at, job_id
           LIMIT 1`,
-        [bindingId, aheadMin, aheadMax],
+        // 多段封存时，先诊断挡住水位的第一段。
+        [bindingId, aheadMin],
       )
       return {
         status: 'blocked-by-uncommitted-range',
@@ -1894,6 +1954,7 @@ function planDigestJobInner(input: PlanDigestInput): PlanDigestResult {
                     ? null
                     : Number(blockedRow.to_consumption_seq),
                 attempts: Number(blockedRow.attempts ?? 0),
+                ...(blockedRow.status === 'failed' ? { dispatchUnresolved: true } : {}),
               },
         latePendingReview,
         latePendingReviewAdded: latePendingReview,
@@ -2264,6 +2325,8 @@ export interface ResumeDigestResult {
   readonly quarantined: number
   /** 本次因入口条件不满足而跳过的绑定数（第 37 轮评审第 2 条）。 */
   readonly skippedByScope?: number
+  /** 在本次准入范围内，因派发结果待核对而停滞的绑定数。 */
+  readonly unresolvedDispatches?: number
   /** 本次恢复顺手登记的「封存后迟到素材」条数（第 85/8 轮 R2）。 */
   readonly latePendingReview: number
   /** 本次启动恢复新补登记的条数（第 86/8 轮补偿入口）。 */
@@ -2344,6 +2407,7 @@ export function resumeDigestBacklog(input: ResumeDigestInput): ResumeDigestResul
   let planned = 0
   let latePendingReview = 0
   let skippedByScope = 0
+  let unresolvedDispatches = 0
   for (const row of rows) {
     const bindingId = String(row.binding_id ?? '')
     const sessionRef = typeof row.session_ref === 'string' ? row.session_ref : ''
@@ -2381,6 +2445,13 @@ export function resumeDigestBacklog(input: ResumeDigestInput): ResumeDigestResul
       minTurns: input.minTurns,
     })
     if (plannedOne.status === 'ready' && plannedOne.job !== null) planned += 1
+    // blockedBy 只描述第一个水位缺口，后段也可能有已派发但未结算的旧任务。
+    // 按已准入绑定计一次；不改变首个阻塞原因、租约或后续规划。
+    if (plannedOne.blockedBy?.dispatchUnresolved ||
+        ((plannedOne.eligibility === 'sealed-inputs-quarantined' || plannedOne.status === 'blocked-by-uncommitted-range') &&
+          hasUnresolvedDigestDispatch(input.db, bindingId))) {
+      unresolvedDispatches += 1
+    }
     if (plannedOne.blocking?.reason === 'legacy-algorithm-version') {
       legacyBlocked.push({
         bindingId,
@@ -2408,6 +2479,7 @@ export function resumeDigestBacklog(input: ResumeDigestInput): ResumeDigestResul
     latePendingCompensated,
     legacyBlocked,
     skippedByScope,
+    unresolvedDispatches,
   }
 }
 

@@ -55,14 +55,19 @@ function sourceAudience(access: DerivedAccess): DerivedCondition {
  * the same message is still valid. Keep the latter searchable, but withhold
  * the unsplit message from automatic derivation until explicit restoration.
  */
-export function sourceCanBeDerived(alias: string): string {
+export function sourceCanBeDerived(alias: string, purpose: 'internal' | 'handoff' = 'internal'): string {
   if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(alias)) throw new Error('E_ALIAS_INVALID')
+  // A handoff can reproduce the entire input in a different session. Check
+  // every current claim tied to the input, including its earlier evidence.
+  const restricted = purpose === 'handoff'
+    ? "fr.disclosure IS NOT 'public' OR fr.state IN ('forgotten','retracted','deprecated','superseded')"
+    : "fr.state IN ('forgotten','retracted','deprecated')"
   return `NOT EXISTS (
-    SELECT 1 FROM artifact_evidence forgotten_basis
-    WHERE forgotten_basis.source_id=${alias}.source_id AND (
-      SELECT fr.state FROM artifact_revisions fr WHERE fr.artifact_id=forgotten_basis.artifact_id
+    SELECT 1 FROM artifact_evidence basis
+    WHERE basis.source_id=${alias}.source_id AND (
+      SELECT ${restricted} FROM artifact_revisions fr WHERE fr.artifact_id=basis.artifact_id
       ORDER BY fr.revision DESC LIMIT 1
-    ) IN ('forgotten','retracted','deprecated')
+    )
   )`
 }
 
@@ -84,6 +89,10 @@ export function sameScopeEvidenceActive(alias: string, purpose: 'conversation' |
         AND v.session_ref IS ${alias}.session_ref AND v.room_id IS ${alias}.room_id
         AND v.sender_contact_id IS ${alias}.sender_contact_id
         AND ${origins}
+        ${purpose === 'growth' ? `AND NOT EXISTS (
+          SELECT 1 FROM operations deny WHERE deny.op_id='growth-revoke:'||v.source_id
+            AND deny.persona_id=v.persona_id AND deny.tool='growth-revoke' AND deny.status='ok'
+        )` : ''}
         AND json_valid(v.quoted_source_refs) AND substr(ltrim(v.quoted_source_refs),1,1)='['
         AND ${andExternalSourceActive('v')} AND ${sourceCanBeDerived('v')}
         AND NOT EXISTS (SELECT 1 FROM quarantined_sources q WHERE q.source_id=v.source_id)
@@ -93,11 +102,16 @@ export function sameScopeEvidenceActive(alias: string, purpose: 'conversation' |
 }
 
 /** Follow quoted sources too. A missing row, malformed link, or weaker authority rejects the whole derivation. */
-export function derivedSourceVisible(sourceId: string, access: DerivedAccess, projectId?: string): DerivedCondition {
+export function derivedSourceVisible(sourceId: string, access: DerivedAccess, projectId?: string,
+  options?: { purpose: 'handoff'; branchKey?: string }): DerivedCondition {
   const audience = sourceAudience(access)
   const refs = "CASE WHEN json_valid(q.quoted_source_refs) THEN q.quoted_source_refs ELSE '[]' END"
   const scope = access.surface === 'group' ? 'room' : access.surface === 'private' ? 'contact' : 'personal'
   const key = scope === 'room' ? access.roomId?.trim() : scope === 'contact' ? access.contactId?.trim() : null
+  const branch = options?.branchKey
+  const branchFilter = branch === undefined ? '' : `AND (s2.platform<>'project-mcp' OR
+    CASE WHEN json_valid(s2.metadata) THEN json_extract(s2.metadata, '$.projectId')=?
+      AND json_extract(s2.metadata, '$.branchKey')=? ELSE 0 END)`
   const project = projectId === undefined
     ? `NOT EXISTS (SELECT 1 FROM project_session_bindings b WHERE b.persona_id=s2.persona_id AND b.session_ref=s2.session_ref)`
     : `EXISTS (SELECT 1 FROM project_session_bindings b
@@ -112,15 +126,16 @@ export function derivedSourceVisible(sourceId: string, access: DerivedAccess, pr
       SELECT 1 FROM provenance p LEFT JOIN sources s2 ON s2.source_id=p.source_id
       WHERE NOT COALESCE((s2.persona_id='main' AND (${audience.sql})
         AND json_valid(s2.quoted_source_refs) AND substr(ltrim(s2.quoted_source_refs),1,1)='['
-        AND ${andExternalSourceActive('s2')} AND ${sourceCanBeDerived('s2')}
+        AND ${andExternalSourceActive('s2')} AND ${sourceCanBeDerived('s2', options?.purpose)}
         AND NOT EXISTS (SELECT 1 FROM quarantined_sources q WHERE q.source_id=s2.source_id)
-        AND (${project})
+        AND (${project}) ${branchFilter}
         AND (s2.origin='user' OR EXISTS (
           SELECT 1 FROM external_sources x WHERE x.source_id=s2.source_id AND s2.origin='external'))
         AND NOT EXISTS (SELECT 1 FROM external_sources x WHERE x.source_id=s2.source_id
           AND (x.disclosure <> 'public' OR x.scope <> ? OR x.scope_ref IS NOT ?))
       ),0))`,
-    params: [...audience.params, ...(projectId === undefined ? [] : [projectId]), scope, key ?? null],
+    params: [...audience.params, ...(projectId === undefined ? [] : [projectId]),
+      ...(branch === undefined ? [] : [projectId ?? null, branch]), scope, key ?? null],
   }
 }
 

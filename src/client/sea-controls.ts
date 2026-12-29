@@ -5,7 +5,8 @@ const SEA_LAYOUT_ERROR = '无法识别意识海布局，请更新宿主中的心
 
 const SEA_RECEIPTS = {
   candidate: '本轮候选', selected: '本轮选中', composed: '本轮已组装',
-  verified: '通过最终复核', response: '模型有响应', confirmed: '用户已确认使用',
+  verified: '已复核，等待交付', local: '仅本地组装', sent: '已交付，响应待核',
+  unknown: '发送结果未知', denied: '已拒绝发送', response: '模型有响应', confirmed: '用户已确认使用',
 } as const
 
 function parseSeaScene(body: any): SeaSceneView {

@@ -36,7 +36,7 @@ const policies: readonly { authority: Authority; methods: readonly Method[]; pat
     '/owner/logout', '/ecosystem', '/host-doctor', '/desktop-policy', '/qq/admin/provider', '/qq/admin/access/clear',
     '/qq/admin/access/reapply', '/qq/admin/access/regrant', '/qq/admin/model/clear', '/qq/admin/blocked/clear',
     '/prefs', '/proposals/decide', '/disclosure/grant', '/disclosure/revoke', '/remember-message',
-    '/project-handoff/preview', '/project-handoff/save',
+    '/project-handoff/preview', '/project-handoff/save', '/project-handoff/continue',
   ] },
   { authority: 'owner', methods: ['GET', 'POST'], paths: [
     '/ops', '/qq/admin/access', '/qq/admin/model', '/qq/admin/workspace', '/qq/admin/bridge', '/qq/admin/snowluma',
@@ -76,13 +76,19 @@ export class OwnerHttpAuthority {
     }
     this.register({ kind: 'exact', path: '/api/psyche/owner/logout', handler: (request, response) => {
       const owner = authenticatedOwner(request)
-      try {
-        if (owner) for (const revoke of this.#logout) revoke(owner.id)
-      } catch {
-        sendJson(response, 503, { ok: false, error: { code: 'E_OWNER_LOGOUT_UNAVAILABLE', message: '无法撤销当前活动，请重试锁定' } })
+      // Retire both sessions even if a durable activity cannot be cancelled.
+      const revocations = [...this.#logout]
+      this.rotate()
+      let failed = false
+      if (owner) {
+        for (const revoke of revocations) {
+          try { revoke(owner.id) } catch { failed = true }
+        }
+      }
+      if (failed) {
+        sendJson(response, 503, { ok: false, error: { code: 'E_OWNER_LOGOUT_UNAVAILABLE', message: '管理会话已失效，部分活动未确认撤销，请重新验证后重试锁定' } })
         return
       }
-      this.rotate()
       sendJson(response, 200, { ok: true })
     } })
   }

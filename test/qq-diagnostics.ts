@@ -174,6 +174,11 @@ const targetGroup = (groupId: string) => ({ kind: 'group' as const, groupId })
       sender: { user_id: userId },
     }
   }
+  const hooks = new Map<string, (...args: any[]) => void>()
+  const lateReply = () => hooks.get('session/event')?.(
+    { id: 'qq-private-99999-10001234' },
+    { type: 'assistant/message', data: { message: { content: 'synthetic diagnostic' } } },
+  )
   const bridge = new QqBridge({
     enabled: true, wsUrl: 'ws://127.0.0.1:1', accessToken: '', provider: 'p', model: 'm',
     allowFrom: { owner: '10001234', extra: [] },
@@ -186,7 +191,10 @@ const targetGroup = (groupId: string) => ({ kind: 'group' as const, groupId })
         resume: async () => { throw new Error('session not found: qq-private-10001') },
         create: async () => ({ agent: { followup() {} } }),
       },
-      on: () => () => {},
+      on: (name: string, handler: (...args: any[]) => void) => {
+        hooks.set(name, handler)
+        return () => hooks.delete(name)
+      },
     },
     adapter: { announce() {}, forget() {}, size() { return 0 } },
     logger: { info() {}, warn() {}, error() {} },
@@ -212,6 +220,34 @@ const targetGroup = (groupId: string) => ({ kind: 'group' as const, groupId })
   eq('F4 诊断流无正文/URL', page.items.every((event) => !('text' in event) && !('url' in event) && !('message' in event)), true)
   eq('F5 结果枚举受控', page.items.every((event) => ['accepted', 'delivered', 'rejected', 'rate_limited', 'out_of_scope', 'deduplicated', 'failed', 'unknown'].includes(event.result)), true)
   eq('F6 导出在无可信鉴权时固定关闭', canExportDiagnostics(), false)
+
+  const heartbeat = (self_id: string, online = true) => {
+    socket.emit({ post_type: 'meta_event', meta_event_type: 'heartbeat', self_id, status: { online, good: true } })
+  }
+  heartbeat('99999')
+  eq('G1 相同账号心跳保留历史事件', bridge.diagnosticPage(all.filter).items, page.items)
+  lateReply()
+  eq('当前会话缺少入站凭证仍保留拒绝诊断', bridge.diagnosticPage(all.filter).items[0]?.errorCode, 'unresolved-inbound')
+  const beforeSwitch = bridge.adminSnapshot().accountView
+  const pending = bridge.sendReplyText(targetPrivate('10001234'), 'pending', 'diag-1')
+  heartbeat('88888')
+  const afterSwitch = bridge.adminSnapshot().accountView
+  ok('G2 切号更新账号视图', afterSwitch !== beforeSwitch)
+  eq('G3 切号清空诊断环', bridge.diagnosticPage(all.filter).matched, 0)
+  eq('G4 切号中的发送按原请求结算', (await pending).error, 'disconnected')
+  eq('G5 旧发送结算不写入新账号诊断', bridge.diagnosticPage(all.filter).items, [])
+  lateReply()
+  eq('切号后旧会话的未匹配回调不能写入新账号诊断', bridge.diagnosticPage(all.filter).matched, 0)
+  socket.emit({ ...privateEvent('30003333'), self_id: '88888' })
+  await new Promise(resolve => setImmediate(resolve))
+  const current = bridge.diagnosticPage(all.filter)
+  eq('G6 分页携带当前视图', current.accountView, afterSwitch)
+  ok('G7 新账号仅有自己的事件', current.matched > 0 && current.items.every(event => event.contactRef === '300****33'))
+  ok('G8 已淘汰账号的游标不复用', current.items.every(event => event.seq > page.items[0].seq))
+  eq('G9 使用旧游标无法找回旧账号事件', bridge.diagnosticPage({ ...all.filter, before: page.items[0].seq }).items, [])
+  heartbeat('88888', false)
+  eq('G10 离线更新代次时清除上个账号视图事件', bridge.diagnosticPage(all.filter).matched, 0)
+  await bridge.stop()
 }
 
 console.log(`[P4-B-5 qq-diagnostics] ${passed} 通过 0 失败`)

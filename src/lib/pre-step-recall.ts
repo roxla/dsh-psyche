@@ -18,6 +18,7 @@
  */
 
 import { hasLegacyMemoryBlock, isHostConversationMessage } from './final-check.js'
+import { memoryToolHistory } from './memory-tool-history.js'
 import { retiredContext } from './continuity-surface.js'
 import { randomUUID } from 'node:crypto'
 
@@ -283,17 +284,32 @@ interface RecallSurfaceSession {
  * 它不进入模型输入，旧块只留在 append-only 日志里供人查看。
  * 返回成功退休的块数；宿主接口缺失或单块替换失败都不抛出。
  */
-export function retireRecallSurfaceBlocks(session: unknown, onFailure?: (error: unknown) => void): number {
+export function retireRecallSurfaceBlocks(session: unknown, onFailure?: (error: unknown) => void,
+  toolProofs?: WeakMap<object, object>): number {
   const s = session as RecallSurfaceSession | null | undefined
   const nodes = s?.surface?.nodes
   const append = s?.append
   if (s === null || s === undefined || !Array.isArray(nodes) || typeof append !== 'function') return 0
   let retired = 0
+  const retireTool = memoryToolHistory(toolProofs, seq => s.eventAt?.(seq))
   for (const seq of [...nodes]) {
     if (typeof seq !== 'number') continue
     let event: unknown
     try { event = typeof s.eventAt === 'function' ? s.eventAt(seq) : undefined } catch (error) { onFailure?.(error); continue }
     const record = event as { type?: unknown; data?: unknown } | null | undefined
+    if (record?.type === 'assistant/message' || record?.type === 'tool/result') {
+      const data = record.data as { message?: unknown } | undefined
+      const message = retireTool(data?.message, seq)
+      if (message) {
+        try {
+          append.call(s, 'tool/result', { ...data, message }, {
+            surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq],
+          })
+          retired++
+        } catch (error) { onFailure?.(error) }
+      }
+      continue
+    }
     if (record?.type !== 'user/message') continue
     if (sourceKindOf(record.data) === 'runtime-context') {
       try {

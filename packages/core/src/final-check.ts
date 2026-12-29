@@ -235,6 +235,24 @@ function checkItems(
   expected: ExpectedScope | undefined,
   groupAllowed: boolean,
 ): void {
+  // A same-turn rebuild reuses run_id. An earlier, still-frozen request
+  // must not inherit its replacement's selections or response attribution.
+  if (manifest.runId) {
+    const selected = db.all<{ artifact_id: string; revision: number }>(
+      `SELECT c.artifact_id, c.revision FROM recall_runs r JOIN recall_candidates c USING (run_id)
+        WHERE r.run_id=? AND r.request_id=? AND r.session_ref IS ? AND r.turn=?
+          AND r.persona_id='main' AND r.query_mode='pre-step' AND r.composition_status='completed'
+          AND r.abstained=0 AND c.eligible=1 AND c.selected=1 AND c.composed=1
+        ORDER BY c.final_rank`,
+      [manifest.runId, manifest.requestId, manifest.sessionId, manifest.turn],
+    )
+    if (selected.length !== manifest.items.length || manifest.items.some((item, index) =>
+      item.artifactId !== selected[index]?.artifact_id || item.revision !== selected[index]?.revision)) {
+      violations.push({ kind: 'content-changed', requestId: manifest.requestId, messageIndex,
+        detail: 'recall composition superseded or no longer available' })
+      return
+    }
+  }
   for (const item of manifest.items) {
     const head = db.get<HeadRow>(
       `SELECT r.revision, r.state, r.disclosure, r.statement, r.subject_refs

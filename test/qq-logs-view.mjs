@@ -63,7 +63,7 @@ const baseAnswer = url => {
   if (url.includes('/api/psyche/qq')) {
     return {
       ok: true, enabled: true, connection: 'connected',
-      account: { uinMasked: '1****', nickname: 'x', online: true },
+      account: { view: 'initial', uinMasked: '1****', nickname: 'x', online: true },
       allowFrom: { ownerConfigured: true, ownerMasked: '1****', extraCount: 0, extraMasked: [], groupsCount: 0, groupsMasked: [] },
       counts: { received: 0, delivered: 0, sendErrors: 0, rejected: 0, rejectReplies: 0, rateLimitedDrops: 0, rejectSendErrors: 0, outOfScopeDrops: 0, contactSuppressed: 0 },
       activity: { lastHeartbeatAt: null, lastMessageAt: null, lastSentAt: null },
@@ -111,10 +111,23 @@ const harness = async () => {
   await flush()
   subTab(qq.render(), '运行日志').props.onClick()
   for (let round = 0; round < 8; round++) { await flush(); qq.render() }
-  return { qq, flush }
+  const refresh = async (view, logs) => {
+    qq.props = { ...qq.props, stamp: (qq.props.stamp ?? 0) + 1 }
+    qq.render()
+    await p.settle()
+    const index = p.requests.findIndex(r => r.url === '/api/psyche/qq')
+    if (index < 0) throw Error('panel refresh missing')
+    const panel = baseAnswer('/api/psyche/qq')
+    panel.account.view = view
+    panel.logs = logs
+    await p.reply(p.requests.splice(index, 1)[0], panel)
+    qq.render()
+    await flush()
+  }
+  return { qq, refresh }
 }
 
-const { qq } = await harness()
+const { qq, refresh } = await harness()
 const tree = () => qq.render()
 
 // ① 全宽表格：容器、三列表头、每行按 seq 有稳定 id。
@@ -181,6 +194,30 @@ const tree = () => qq.render()
   find(tree(), n => n.type === 'button' && String(n.props?.children?.[0] ?? '') === '继续').props.onClick()
   tree()
   ok('恢复后不把位置再写一次（保持用户当前阅读位置）', scroller.scrollTop === 137)
+}
+
+// 相同脱敏账号、相同序号不能证明仍是原来的桥和账号代次。
+{
+  const logs = message => [{ ...LOGS[1], message }]
+  const table = () => deepText(byId(tree(), 'lb-log-table'))
+  const search = () => find(tree(), n => n.props?.['aria-label'] === '搜索日志内容')
+  subTab(tree(), '暂停滚动').props.onClick()
+  search().props.onChange({ target: { value: '联系人' } })
+  await refresh('initial', logs('NEW_IN_INITIAL'))
+  ok('同代刷新保留暂停内容和展开行', table().includes('联系人策略抑制') && !!byId(tree(), 'lb-log-detail-reason'))
+  await refresh('next', logs('NEXT_BRIDGE'))
+  ok('换桥立即舍弃旧快照与筛选', table().includes('NEXT_BRIDGE') && !table().includes('联系人策略抑制') && search().props.value === '')
+  ok('相同序号不复用详情或暂停状态', !byId(tree(), 'lb-log-detail-reason') && !!subTab(tree(), '暂停滚动'))
+  byId(tree(), 'lb-log-row-12')?.props.onClick()
+  byId(tree(), 'lb-log-clear').props.onClick()
+  ok('清空视图同时关闭选中详情', !byId(tree(), 'lb-log-detail-reason'))
+  await refresh('next', logs('ALREADY_CLEARED'))
+  ok('同代继续隐藏已清空的日志', !table().includes('ALREADY_CLEARED'))
+  await refresh(undefined, logs('GLOBAL_ONLY'))
+  ok('停用桥后不继承账号清空位置', table().includes('GLOBAL_ONLY'))
+  byId(tree(), 'lb-log-clear').props.onClick()
+  await refresh('reconnected', logs('RECONNECTED'))
+  ok('重新登录不继承无账号时的清空位置', table().includes('RECONNECTED'))
 }
 
 console.log(`\n[qq-logs-view] ${passed} 通过 / ${failures.length} 失败`)

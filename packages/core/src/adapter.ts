@@ -16,7 +16,7 @@
 // 被谁调用：插件的 store / 各业务模块（持有一个 Db 实例）、测试与诊断脚本、
 // 宿主面板的健康检查（读 health() / stats）。
 import { createRequire } from 'node:module'
-import { mkdirSync, rmSync, statSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { MIGRATIONS, SCHEMA_VERSION } from './schema.js'
@@ -772,8 +772,10 @@ export function runSelfCheck(db: Db): SelfCheck {
       backupMode = 'native'
       push('backup', true, 'Database#backup')
     } else {
-      // 探针名带 pid + 时间戳：并发自检（多进程同开一个库）不会互相覆盖
-      const probe = join(tmpdir(), `psyche-backup-probe-${process.pid}-${Date.now()}.sqlite3`)
+      // Worker 共享 PID，时间戳也可能相同。由文件系统独占分配目录，
+      // 只清理本次创建的探针，避免两个连接写入或删除对方的快照。
+      const probeDir = mkdtempSync(join(tmpdir(), 'psyche-backup-probe-'))
+      const probe = join(probeDir, 'check.sqlite3')
       try {
         // VACUUM INTO 的路径是字面量，不能绑参；单引号转义是这里唯一的注入防线
         db.exec(`VACUUM INTO '${probe.replace(/'/g, "''")}'`)
@@ -783,7 +785,8 @@ export function runSelfCheck(db: Db): SelfCheck {
       } finally {
         // 探针文件必须删：临时目录不该被健康检查漏下几百 KB 的副本
         try {
-          rmSync(probe, { force: true })
+          rmSync(probe, { force: true, maxRetries: 2 })
+          rmdirSync(probeDir)
         } catch {
           /* 探针文件删不掉不影响结论 */
         }

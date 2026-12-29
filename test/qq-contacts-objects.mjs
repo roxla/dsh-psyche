@@ -111,7 +111,7 @@ const EVENTS = {
     { seq: 7, at: '2026-11-28T09:52:00.000Z', direction: 'in', platform: 'qq', target: 'private', contactRef: '170022', roomRef: null, result: 'rejected', errorCode: 'outside-reply-window', quote: null, media: [], textLength: 12 },
     { seq: 3, at: '2026-11-28T09:21:00.000Z', direction: 'in', platform: 'qq', target: 'private', contactRef: '99**99', roomRef: null, result: 'rejected', errorCode: 'access-revoked', quote: null, media: [], textLength: 4 },
   ],
-  nextBefore: null, matched: 3,
+  nextBefore: null, matched: 3, accountView: 'view-1',
 }
 
 // 第 215/8 轮：额度保存要能模拟「已落盘但应用失败」——answer 必须能看到方法与请求体。
@@ -161,7 +161,7 @@ const answer = (url, options = {}) => {
   if (url.includes('/api/psyche/qq')) {
     return {
       ok: true, enabled: true, connection: 'connected',
-      account: { uinMasked: '1****', nickname: 'x', online: true },
+      account: { uinMasked: '1****', nickname: 'x', online: true, view: 'view-1' },
       allowFrom: { ownerConfigured: true, ownerMasked: '1****', extraCount: 0, extraMasked: [], groupsCount: 1, groupsMasked: ['170022'] },
       counts: { received: 0, delivered: 0, sendErrors: 0, rejected: 0, rejectReplies: 0, rateLimitedDrops: 0, rejectSendErrors: 0, outOfScopeDrops: 0, contactSuppressed: 0 },
       activity: { lastHeartbeatAt: null, lastMessageAt: null, lastSentAt: null },

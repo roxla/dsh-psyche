@@ -231,6 +231,11 @@ export class QqDiagnostics {
   readonly #events: QqDiagnosticEvent[] = []
   #seq = 0
 
+  /** 账号代次失效时清空事件，保留递增游标，避免旧页或展开行命中新事件。 */
+  clear(): void {
+    this.#events.length = 0
+  }
+
   record(input: QqDiagnosticInput): QqDiagnosticEvent {
     this.#seq += 1
     const target = input.target.kind === 'private'

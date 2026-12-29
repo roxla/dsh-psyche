@@ -54,10 +54,32 @@ function voiceInfo(value: unknown) {
 }
 
 export function availableLocalVoiceOperation(runtime: EcosystemRuntime, id: string, instanceId: string, operation: string): boolean {
-  return runtime.list().some(item => item.id === id && item.instanceId === instanceId && item.component === VOICE_COMPONENT &&
+  return localVoiceOperation(runtime, id, instanceId, operation) !== undefined
+}
+
+export function localVoiceOperation(runtime: EcosystemRuntime, id: string, instanceId: string,
+  operation: string): { revision: number } | undefined {
+  return runtime.list().find(item => item.id === id && item.instanceId === instanceId && item.component === VOICE_COMPONENT &&
     item.peerFingerprint === null && item.status === 'active' && item.capabilities.some(capability => capability.available &&
       capability.kind === PSYCHE_PROTOCOLS.media.kind && capability.apiVersion === PSYCHE_PROTOCOLS.media.apiVersion &&
       capability.operations.includes(operation)))
+}
+
+// A participant can replace a model or recognizer without changing its instance.
+export function localVoiceLease(runtime: EcosystemRuntime, id: string, instanceId: string,
+  operation: string, expected?: unknown) {
+  const revision = localVoiceOperation(runtime, id, instanceId, operation)?.revision
+  if (revision === undefined || (expected !== undefined && expected !== revision)) {
+    throw new Error('ECOSYSTEM_VOICE_UNAVAILABLE')
+  }
+  const signal = runtime.mediaLifetime(id, instanceId, revision)
+  function check() {
+    if (signal.aborted || localVoiceOperation(runtime, id, instanceId, operation)?.revision !== revision) {
+      throw new Error('ECOSYSTEM_VOICE_UNAVAILABLE')
+    }
+  }
+  if (signal.aborted) throw new Error('ECOSYSTEM_VOICE_UNAVAILABLE')
+  return { revision, signal, check }
 }
 
 function voiceMetrics(value: unknown) {

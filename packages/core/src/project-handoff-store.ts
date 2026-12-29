@@ -14,6 +14,7 @@
 //   - 修订只追加，活动由 project_checkpoints.head_revision 指向；
 //   - head 更新用 CAS（checkpoint_id + expected head_revision），changes !== 1 抛 revisionConflict；
 //   - committed_to_seq 只按「连续覆盖」推进，手动保存留下的空洞不推高它。
+import { randomUUID } from 'node:crypto'
 import { referencesWithdrawnSource } from './erase-projections.js'
 import { nowIso } from './adapter.js'
 import type { Db } from './adapter.js'
@@ -462,6 +463,16 @@ function advanceHandoffSeq(db: Db, bindingId: string): number {
   return current
 }
 
+function newCheckpointId(db: Db, projectId: string, branchKey: string): string {
+  const id = `ckp_${projectId}_${branchKey}`
+  // Legacy names can collide after truncation or when both parts contain "_".
+  // Preserve existing rows and allocate a separate key for a new colliding pair.
+  if (id.length > 160 || db.get('SELECT 1 FROM project_checkpoints WHERE checkpoint_id=?', [id])) {
+    return 'ckp_' + randomUUID()
+  }
+  return id
+}
+
 /**
  * 保存一次项目交接（首次保存 / 重试 / 重放走同一条路径）。
  *
@@ -621,7 +632,7 @@ export function saveCheckpoint(db: Db, input: SaveCheckpointInput): SaveCheckpoi
         'WHERE project_id = ? AND branch_key = ?',
       [input.projectId, branchKey],
     )
-    const checkpointId = stage ? stage.checkpointId : `ckp_${input.projectId}_${branchKey}`.slice(0, 160)
+    const checkpointId = stage?.checkpointId ?? newCheckpointId(db, input.projectId, branchKey)
     const currentHead = stage ? Number(stage.headRevision) : 0
 
     if (input.expectedRevision !== undefined && input.expectedRevision !== currentHead) {
@@ -818,9 +829,8 @@ export function readCheckpointRevision(
   db: Db,
   input: { checkpointId: string; revision: number },
 ): CheckpointView | null {
-  const checkpointId = text(input.checkpointId, 120)
-  const revision = input.revision
-  if (!checkpointId) throw new PsycheError(CODE.validation, 'checkpointId 不能为空')
+  const { checkpointId, revision } = input
+  if (typeof checkpointId !== 'string' || !checkpointId.trim()) throw new PsycheError(CODE.validation, 'checkpointId 不能为空')
   requirePositive(revision, 'revision')
 
   const stage = db.get<{ projectId: string; branchKey: string; updatedAt: string }>(

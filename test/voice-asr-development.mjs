@@ -16,7 +16,7 @@ import { AdminTokenHolder, checkAdminRequest } from '../dist/lib/qq-admin-auth.j
 import { sendJson } from '../dist/lib/bootstrap-http.js'
 import { VoicePreviewUpload } from '../dist/lib/voice-preview-upload.js'
 import { inspectMossConfiguration } from '../packages/voice/dist/moss.js'
-import { createLocalVoiceOutput, localVoiceInput } from '../dist/lib/ecosystem-voice.js'
+import { createLocalVoiceOutput, localVoiceInput, VOICE_MODEL_BINDING } from '../dist/lib/ecosystem-voice.js'
 import { VoiceProfiles } from '../dist/lib/voice-profile.js'
 
 if (process.platform !== 'win32') {
@@ -53,7 +53,7 @@ if (process.platform !== 'win32') {
       sendJson(response, 403, { ok: false })
       return false
     } })
-    authority.register(route)
+    const unregister = authority.register(route)
     const gateway = authority.gateway()
     const dispatch = async (url, method, body, headers = {}) => {
       const response = { statusCode: 0, content: null, end(value) { this.content = JSON.parse(value) } }
@@ -69,6 +69,9 @@ if (process.platform !== 'win32') {
     const fields = { id: voice.id, instanceId: voice.instanceId }
     const list = await call({ action: 'voice-recognizers', ...fields })
     assert.equal(list.status, 200, JSON.stringify(list.body))
+    assert.equal(list.body.voiceRevision, voice.revision)
+    const expired = await call({ action: 'voice-recognizers', ...fields, voiceRevision: voice.revision - 1 })
+    assert.equal(expired.body.error, 'ECOSYSTEM_VOICE_UNAVAILABLE')
     assert.ok(list.body.recognizers.some(item => item.name === recognizer.name))
 
     const cancelledFirst = randomUUID()
@@ -77,6 +80,8 @@ if (process.platform !== 'win32') {
     const begin = { action: 'voice-upload-begin', ...fields, uploadId, recognizer: recognizer.name, size: clip.wave.length }
     assert.equal((await call({ ...begin, uploadId: cancelledFirst })).body.error, 'ECOSYSTEM_TASK_CANCELLED')
     assert.equal((await dispatch(route.path, 'POST', begin)).status, 403)
+    const staleFile = { ...begin, voiceRevision: voice.revision - 1, uploadId: randomUUID() }
+    assert.equal((await call(staleFile)).body.error, 'ECOSYSTEM_VOICE_UNAVAILABLE')
     const microphoneKey = localVoiceInput(runtime).key
     assert.equal((await call({ ...begin, microphoneKey: microphoneKey + '-stale' })).body.error, 'ECOSYSTEM_VOICE_UNAVAILABLE')
     assert.deepEqual((await call({ ...begin, microphoneKey })).body, { ok: true, uploadId, received: 0 })
@@ -102,14 +107,32 @@ if (process.platform !== 'win32') {
     // Hold the provider instance constant while its selection revision changes.
     let generation = voice.revision
     const reply = Promise.withResolvers()
+    // Advertise reference preview in this isolated transport even on a machine without MOSS.
+    const capabilities = voice.capabilities.map(item => item.kind === 'Media'
+      ? { ...item, operations: [...item.operations, 'clone-voice-preview'] } : item)
     const changing = new VoicePreviewUpload({
-      list: () => [{ ...voice, revision: generation }],
-      mediaLifetime: () => new AbortController().signal,
+      list: () => [{ ...voice, capabilities, revision: generation }],
+      mediaLifetime: (id, instanceId, revision) => {
+        assert.equal(revision, generation)
+        return new AbortController().signal
+      },
       invokePublic: () => reply.promise,
     })
     const recordingOwner = new AbortController().signal
     const recording = { ...begin, microphoneKey, uploadId: randomUUID(), size: 44 }
     const packetData = clip.wave.subarray(0, 44).toString('base64')
+    // A file preview has an explicitly chosen provider, independent of the microphone.
+    for (const purpose of ['transcribe', 'clone']) {
+      const file = { ...begin, voiceRevision: generation, purpose, uploadId: randomUUID(), size: 44,
+        text: '试听', referenceAuthorized: true }
+      changing.begin(recordingOwner, file)
+      assert.equal(changing.begin(recordingOwner, file).received, 0)
+      generation++
+      assert.throws(() => changing.begin(recordingOwner, { ...file, voiceRevision: undefined }), /VOICE_BUSY/)
+      assert.throws(() => changing.append(recordingOwner, file.uploadId, 0, packetData), /UPLOAD_EXPIRED/)
+      generation--
+      assert.throws(() => changing.begin(recordingOwner, file), /TASK_CANCELLED/)
+    }
     changing.begin(recordingOwner, recording)
     generation++
     assert.throws(() => changing.append(recordingOwner, recording.uploadId, 0, packetData), /UPLOAD_EXPIRED/)
@@ -160,6 +183,8 @@ if (process.platform !== 'win32') {
     for (const operation of ['voice-model-state', 'voice-model-release']) {
       await assert.rejects(outsider.requestPublic(PSYCHE_PROTOCOLS.media, operation, null), /ECOSYSTEM_PERMISSION_DENIED/u)
     }
+    const staleClone = await call({ action: 'voice-clone-status', ...fields, voiceRevision: voice.revision - 1 })
+    assert.equal(staleClone.body.error, 'ECOSYSTEM_VOICE_UNAVAILABLE')
     const cloneStatus = await call({ action: 'voice-clone-status', ...fields })
     assert.equal(cloneStatus.status, 200)
     const hasMoss = Boolean(process.env.PSYCHE_MOSS_PYTHON && process.env.PSYCHE_MOSS_ENGINE && process.env.PSYCHE_MOSS_MODELS)
@@ -310,6 +335,38 @@ if (process.platform !== 'win32') {
     assert.equal((await call({ ...fresh, microphoneKey })).body.error, 'ECOSYSTEM_VOICE_UNAVAILABLE')
     assert.equal((await call(fresh)).status, 202)
     assert.equal((await call({ action: 'voice-upload-cancel', uploadId: fresh.uploadId })).body.cancelled, true)
+    // Exercise the signed route on a delayed, synthetic status response even without MOSS.
+    unregister()
+    const [provider, engine, model] = VOICE_MODEL_BINDING.split('/')
+    let approvals = 0
+    let probes = 0
+    let changeDuringProbe = true
+    const statusRuntime = {
+      list: () => [{ ...voice, revision: generation }],
+      mediaLifetime: () => new AbortController().signal,
+      async invokePublic(id, instance, protocol, operation) {
+        assert.equal(operation, 'voice-clone-status')
+        probes++
+        if (changeDuringProbe) generation++
+        return { output: { provider, model, runtime: engine, ready: true, reason: null }, authorize() {} }
+      },
+    }
+    authority.register(ecosystemRoute({ runtime: statusRuntime, current: () => true, owner,
+      guard: request => checkAdminRequest(request, { token: holder.token }).ok,
+      voiceProfiles: { change(auth, coordinate) {
+        approvals++
+        assert.equal(coordinate.voiceRevision, generation)
+        return { dailyCurrent: true }
+      } },
+    }))
+    const dailyRequest = { action: 'voice-profile-change', ...fields, transition: 'use-daily', revision: 'fixture' }
+    assert.equal((await call({ ...dailyRequest, voiceRevision: generation - 1 })).body.error, 'ECOSYSTEM_VOICE_UNAVAILABLE')
+    assert.equal(probes, 0)
+    assert.equal((await call(dailyRequest)).body.error, 'ECOSYSTEM_VOICE_UNAVAILABLE')
+    assert.equal(approvals, 0)
+    changeDuringProbe = false
+    assert.equal((await call(dailyRequest)).body.profile.dailyCurrent, true)
+    assert.equal(approvals, 1)
     console.log(`Voice ASR development PASS: ${recognizer.culture} native recognition, signed multi-chunk upload, cancellation and isolation`)
   } finally {
     await profiles.dispose()

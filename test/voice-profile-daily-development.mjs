@@ -19,6 +19,7 @@ const started = Promise.withResolvers()
 const finish = Promise.withResolvers()
 const runtime = {
   list: () => [item],
+  mediaLifetime: () => owner.signal,
   async invokePublic(id, instance, protocol, op, input, signal) {
     assert.equal(op, 'clone-voice-preview')
     assert.equal(input.wave, bytes.toString('base64'))
@@ -63,6 +64,78 @@ try {
   writeFileSync(sample, Buffer.alloc(128, 13))
   await assert.rejects(output.synthesize(key, '样本已变更', owner.signal), /FILE_CHANGED/)
   writeFileSync(sample, bytes)
+  // A provider can change configuration without changing its instance.
+  let lease = new AbortController()
+  let revision = 4
+  const rotate = () => {
+    revision++
+    lease.abort()
+    lease = new AbortController()
+  }
+  const checked = { durationMs: 1200, bitsPerSample: 16, channels: 1, sampleRate: 24000 }
+  let checks = 0
+  let selectedSignal
+  let picker = async signal => { selectedSignal = signal; return sample }
+  const changing = {
+    list: () => [{ ...item, revision, capabilities: [{ ...item.capabilities[0],
+      operations: [...item.capabilities[0].operations, 'voice-reference-check'] }] }],
+    mediaLifetime(id, instanceId, expected) {
+      assert.equal(expected, revision)
+      return lease.signal
+    },
+    async invokePublic(id, instanceId, protocol, operation, input, signal, prepare, emit) {
+      if (operation === 'voice-reference-check') {
+        checks++
+        return { output: checked, authorize() {} }
+      }
+      assert.equal(operation, 'clone-voice-preview')
+      if (emit) await emit(Buffer.alloc(50), 0, new AbortController().signal)
+      signal.throwIfAborted()
+      throw Error('unexpected completion')
+    },
+  }
+  const sessions = new VoiceProfiles(changing, file, () => identity, signal => picker(signal), () => owner.id)
+  const current = () => ({ ...coordinate, voiceRevision: revision })
+  const stale = { ...coordinate, voiceRevision: revision - 1 }
+  try {
+    assert.throws(() => sessions.start(owner, stale), /VOICE_UNAVAILABLE/)
+    assert.throws(() => sessions.change(owner, stale, profile.revision, 'use-daily'), /VOICE_UNAVAILABLE/)
+    await assert.rejects(sessions.preview(owner, stale, profile.revision, '旧服务'), /VOICE_UNAVAILABLE/)
+    assert.equal(readFileSync(file, 'utf8'), pinned)
+    const token = sessions.start(owner, coordinate).token
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(sessions.poll(owner, token).state, 'selected')
+    rotate()
+    assert.equal(selectedSignal.aborted, true)
+    assert.throws(() => sessions.poll(owner, token), /SELECTION_EXPIRED/)
+    assert.throws(() => sessions.save(owner, current(), { token, revision: profile.revision, referenceAuthorized: true }), /SELECTION_EXPIRED/)
+    const pendingPick = Promise.withResolvers()
+    picker = async () => pendingPick.promise
+    const pendingToken = sessions.start(owner, current()).token
+    rotate()
+    pendingPick.resolve(sample)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(checks, 1)
+    assert.throws(() => sessions.poll(owner, pendingToken), /SELECTION_EXPIRED/)
+    const daily = sessions.daily(coordinate)
+    const frame = Promise.withResolvers()
+    const released = Promise.withResolvers()
+    const playback = assert.rejects(daily.synthesize('播放中切换', owner.signal, async (wave, index, signal) => {
+      frame.resolve(signal)
+      await released.promise
+    }), /TASK_CANCELLED|abort/i)
+    const playing = await frame.promise
+    rotate()
+    assert.equal(playing.aborted, true)
+    assert.equal(daily.signal.aborted, true)
+    released.resolve()
+    await playback
+    await assert.rejects(daily.synthesize('迟到请求', owner.signal), /TASK_CANCELLED/)
+    assert.equal(sessions.change(owner, stale, profile.revision, 'revoke').state, 'revoked')
+  } finally {
+    await sessions.dispose()
+    writeFileSync(file, pinned)
+  }
   const delayed = Promise.withResolvers()
   const entered = Promise.withResolvers()
   const probe = new VoiceProfiles({...runtime, async invokePublic(id, instance, protocol, op, input, signal) {

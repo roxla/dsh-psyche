@@ -23,6 +23,44 @@ async function verifyEraseDownload(receipt: any, sourceId: string, completedAt: 
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('') === receipt.proofDigest
 }
 
+function GrowthSourceCard(): any {
+  const [source, setSource] = React.useState('')
+  const [confirm, setConfirm] = React.useState('')
+  const [message, setMessage] = React.useState('')
+  const [busy, setBusy] = React.useState(false)
+  const id = source.trim()
+  const revoke = async () => {
+    if (!id || busy) return
+    if (confirm !== id) {
+      setConfirm(id)
+      setMessage('永久停止使用该来源及其引用进行成长反思。原始记忆仍按原权限保留。')
+      return
+    }
+    const revision = ownerRevision
+    setBusy(true)
+    try {
+      await postJson('/api/psyche/ops', { action: 'revoke-growth-source', sourceId: id, confirm })
+      if (revision === ownerRevision) {
+        setSource('')
+        setMessage('已撤销该来源的成长授权。')
+      }
+    } catch (error) {
+      if (revision === ownerRevision) setMessage(error instanceof Error ? error.message : '撤销失败，请重试。')
+    } finally {
+      setBusy(false)
+      setConfirm('')
+    }
+  }
+  return consoleCard('成长素材授权', h(React.Fragment, null,
+    h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8 } },
+      h('input', { 'aria-label': '成长素材来源 ID', placeholder: '来源 ID', value: source, disabled: busy,
+        maxLength: 256, style: { flex: '1 1 180px', minWidth: 0, maxWidth: '100%' },
+        onChange: (e: any) => { setSource(e.target.value); setMessage(''); setConfirm('') } }),
+      uiButton(busy ? '正在撤销…' : confirm ? '确认撤销' : '撤销成长授权', () => void revoke(), { disabled: busy || !id }),
+      confirm && !busy ? uiButton('取消', () => { setConfirm(''); setMessage('') }) : null),
+    h('div', { className: 'lb-help', role: 'status' }, message)))
+}
+
 function EraseProofCard(): any {
   const [source, setSource] = React.useState('')
   const [busy, setBusy] = React.useState(false)
@@ -679,6 +717,7 @@ function OwnerOpsTab(props: { stamp: number }): any {
       assemblyCard,
       actionCard,
       backupCard,
+      h(GrowthSourceCard),
       h(EraseProofCard),
       archiveCard,
       h(RestoreCard, { stamp: props.stamp, archives: archives.data }),

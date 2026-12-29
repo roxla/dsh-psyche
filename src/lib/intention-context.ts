@@ -44,7 +44,7 @@ export function normalizeIntentionStatement(statement: string): string {
 export function readPersonalIntention(db: IntentionContextDb, options: {
   now: number; personaId: string; target?: { intentionId: string; revision: number }
 }): string | null {
-  return personalStatement(db, options, 'internal')
+  return personalStatement(db, options, 'internal')?.statement ?? null
 }
 
 /** Deferred and abandoned rows are for Owner history only. Execution always calls readPersonalIntention. */
@@ -56,22 +56,34 @@ export function personalDecisionHistory(db: Db, now: number) {
       AND ((status='deferred' AND expires_at>?) OR (status='abandoned' AND terminal_at>=?))
       AND updated_at<=? ORDER BY updated_at DESC, intention_id LIMIT 12`, [now, now - 7 * 86400000, now])
   return rows.flatMap(row => {
-    const statement = personalStatement(db, { now, personaId: 'main', target: row }, row.status)
+    const statement = personalStatement(db, { now, personaId: 'main', target: row }, row.status)?.statement
     return statement ? [{ statement, status: row.status, reason: row.reason, updatedAt: row.updatedAt,
       reevaluateAt: row.status === 'deferred' ? row.reevaluateAt : null }] : []
   })
 }
 
+export interface IntentionProjection {
+  intentionId: string
+  revision: number
+  evidenceDigest: string
+  statement: string
+}
+
+export function personalIntentionProjection(db: Db, now: number): IntentionProjection | null {
+  const row = personalStatement(db, { now, personaId: 'main' }, 'internal')
+  return row && { ...row, statement: '此刻的念头：' + row.statement }
+}
+
 function personalStatement(db: IntentionContextDb, options: {
   now: number; personaId: string; target?: { intentionId: string; revision: number }
-}, status: 'internal' | 'deferred' | 'abandoned'): string | null {
+}, status: 'internal' | 'deferred' | 'abandoned'): IntentionProjection | null {
   const evidence = "CASE WHEN json_valid(i.evidence_json) AND substr(ltrim(i.evidence_json),1,1)='[' THEN i.evidence_json ELSE '[]' END"
   const target = options.target
   const access = { surface: 'personal' as const }
   const source = derivedSourceVisible('s.source_id', access)
   const artifact = derivedArtifactVisible('a.artifact_id', 'r.revision', access)
-  const row = db.get?.<{ statement: string }>(
-    `SELECT i.statement FROM intentions i
+  const row = db.get?.<IntentionProjection>(
+    `SELECT i.intention_id AS intentionId, i.revision, i.evidence_digest AS evidenceDigest, i.statement FROM intentions i
       WHERE i.persona_id = ? AND i.status = ? AND (i.status='abandoned' OR i.expires_at > ?) AND i.scope = 'personal'
         AND i.created_at <= ? AND i.updated_at <= ?
         ${target ? 'AND i.intention_id=? AND i.revision=?' : ''}
@@ -96,7 +108,8 @@ function personalStatement(db: IntentionContextDb, options: {
     [options.personaId, status, options.now, options.now, options.now, ...(target ? [target.intentionId, target.revision] : []),
       ...artifact.params, ...source.params, ...artifact.params],
   )
-  return row ? normalizeIntentionStatement(row.statement) || null : null
+  const statement = row && normalizeIntentionStatement(row.statement)
+  return row && statement ? { ...row, statement } : null
 }
 
 function parseEvidenceIds(json: string): string[] {

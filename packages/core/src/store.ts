@@ -4657,6 +4657,36 @@ export class Core {
     }
   }
 
+  #revisionContent(head: ArtifactHeadRow) {
+    const artifactId = head.artifact_id
+    return {
+      statement: head.statement,
+      subjectRefs: parseJson<string[]>(head.subject_refs, []),
+      payload: parseJson<Record<string, unknown>>(head.payload, {}),
+      confidence: head.confidence,
+      evidence: this.#evidenceOf(artifactId, head.revision),
+      triggerEvents: this.#triggerEventsOf(artifactId, head.revision),
+      lineage: this.#lineageOf(artifactId, head.revision),
+      relations: this.#relationsOf(artifactId, head.revision),
+      salience: head.salience,
+      temporal: parseJson<Record<string, unknown>>(head.temporal, {}),
+      directExtraction: head.direct_extraction === 1,
+      disclosure: normaliseDisclosure(head.disclosure),
+      disclosureSource: normaliseDisclosureSource(head.disclosure_source),
+    }
+  }
+
+  /** Restore the archived head under the stricter local scope. Append only to the staged database. */
+  static replayDisclosure(db: Db, artifactId: string, disclosure: 'restricted' | 'secret'): void {
+    const core = new Core({ db })
+    const head = core.#head(artifactId)
+    if (dormantState(head.state) || head.disclosure === 'secret' || head.disclosure === disclosure) return
+    core.#insertRevision({
+      artifactId, kind: head.kind, revision: head.revision + 1, state: head.state,
+      ...core.#revisionContent(head), disclosure, disclosureSource: 'explicit',
+    })
+  }
+
   #forgetRevision(input: ForgetInput, opId: string | null): ForgetPayload {
     const artifactId = requireText(input.artifactId ?? input.artifact_id, 'artifactId', 120)
     const head = this.#head(artifactId)
@@ -4681,21 +4711,7 @@ export class Core {
       kind: head.kind,
       revision: head.revision + 1,
       state: target,
-      ...(withdrawn ? { statement: '' } : {
-        statement: head.statement,
-        subjectRefs: parseJson<string[]>(head.subject_refs, []),
-        payload: parseJson<Record<string, unknown>>(head.payload, {}),
-        confidence: head.confidence,
-        evidence: this.#evidenceOf(artifactId, head.revision),
-        triggerEvents: this.#triggerEventsOf(artifactId, head.revision),
-        lineage: this.#lineageOf(artifactId, head.revision),
-        relations: this.#relationsOf(artifactId, head.revision),
-        salience: head.salience,
-        temporal: parseJson<Record<string, unknown>>(head.temporal, {}),
-        directExtraction: head.direct_extraction === 1,
-        disclosure: normaliseDisclosure(head.disclosure),
-        disclosureSource: normaliseDisclosureSource(head.disclosure_source),
-      }),
+      ...(withdrawn ? { statement: '' } : this.#revisionContent(head)),
       opId,
     })
     const payload: ForgetPayload = {

@@ -9,7 +9,7 @@ interface DiversityCandidate {
   statement: string
 }
 
-const NEGATION = /不|无|未|非|禁止|不得|\b(?:no|not|never|cannot|without)\b/giu
+const NEGATION = /不|无|未|非|禁止|严禁|不得|\b(?:no|not|never|cannot|without)\b/giu
 const SIMILARITY_THRESHOLD = 0.72
 
 /** Only join current conflicting revisions already admitted to the same recall. */

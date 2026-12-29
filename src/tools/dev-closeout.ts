@@ -17,6 +17,7 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { openDatabase } from '../lib/adapter.js'
 import type { Db } from '../lib/adapter.js'
+import { checkpointEvidenceVisible } from '../lib/checkpoint-evidence.js'
 import {
   bindSession,
   ensureProject,
@@ -175,55 +176,59 @@ export function revisionOfReport(
 export function runCloseout(db: Db, options: CloseoutOptions): CloseoutResult {
   const report = buildCloseoutReport(options)
   const deps = { personaId: options.personaId }
-  ensureProject(db, {
-    projectId: options.projectId,
-    canonicalName: options.projectId,
-    workspaceKey: report.repo,
-    deps,
-  })
-  const binding = bindSession(db, {
-    bindingId: `bnd_closeout_${options.projectId}`,
-    projectId: options.projectId,
-    platform: options.platform,
-    sessionRef: options.sessionRef,
-    grantGeneration: 'closeout',
-    deps,
-  })
+  // Git 和日志读取在事务外。读取旧步骤、核验并固化依赖与推进分支共用同一写事务。
+  return db.transaction(() => {
+    ensureProject(db, {
+      projectId: options.projectId,
+      canonicalName: options.projectId,
+      workspaceKey: report.repo,
+      deps,
+    })
+    const binding = bindSession(db, {
+      bindingId: `bnd_closeout_${options.projectId}`,
+      projectId: options.projectId,
+      platform: options.platform,
+      sessionRef: options.sessionRef,
+      grantGeneration: 'closeout',
+      deps,
+    })
 
-  const head = readCheckpoint(db, { projectId: options.projectId, branchKey: options.branchKey })
-  const inherited =
-    head === null || head.revision === null ? null : { nextSteps: head.revision.nextSteps }
-  const revision = revisionOfReport(report, inherited)
-  const requestId = `closeout:${report.commit}`
-  const payloadHash = createHash('sha256').update(JSON.stringify(report)).digest('hex')
-  // 工作树脏时，同一个提交可能有很多种「组合」：拿内容指纹做区分，
-  // 否则第二次脏收口会撞上第一次的 requestId、被当成「同一请求换了内容」拒掉。
-  const effectiveRequestId = report.dirty ? `${requestId}:${payloadHash.slice(0, 8)}` : requestId
-  const anchor = binding.committedToSeq + 1
-  const result = saveCheckpoint(db, {
-    projectId: options.projectId,
-    branchKey: options.branchKey,
-    bindingId: binding.bindingId,
-    mode: 'manual',
-    requestId: effectiveRequestId,
-    payloadHash,
-    // manual 不推进水位，区间只是占位（G1-A 要求 fromSeq === toSeq）。
-    fromSeq: anchor,
-    toSeq: anchor,
-    algorithmVersion: 'dev-closeout-v1',
-    digest: { bodyJson: JSON.stringify(report) },
-    revision,
-    expectedRevision: head === null ? undefined : head.headRevision,
+    const head = readCheckpoint(db, { projectId: options.projectId, branchKey: options.branchKey })
+    const sources = new Set<string>()
+    const inherited = head?.revision?.nextSteps.length && checkpointEvidenceVisible(db, head, undefined, sources)
+      ? { nextSteps: head.revision.nextSteps } : null
+    const revision = revisionOfReport(report, inherited)
+    const requestId = `closeout:${report.commit}`
+    const payloadHash = createHash('sha256').update(JSON.stringify(report)).digest('hex')
+    // 工作树脏时，同一个提交可能有很多种「组合」：拿内容指纹做区分，
+    // 否则第二次脏收口会撞上第一次的 requestId、被当成「同一请求换了内容」拒掉。
+    const effectiveRequestId = report.dirty ? `${requestId}:${payloadHash.slice(0, 8)}` : requestId
+    const anchor = binding.committedToSeq + 1
+    const result = saveCheckpoint(db, {
+      projectId: options.projectId,
+      branchKey: options.branchKey,
+      bindingId: binding.bindingId,
+      mode: 'manual',
+      requestId: effectiveRequestId,
+      payloadHash,
+      // manual 不推进水位，区间只是占位（G1-A 要求 fromSeq === toSeq）。
+      fromSeq: anchor,
+      toSeq: anchor,
+      algorithmVersion: 'dev-closeout-v2',
+      digest: { bodyJson: JSON.stringify(report), sourceIds: [...sources] },
+      revision,
+      expectedRevision: head === null ? undefined : head.headRevision,
+    })
+    return {
+      report,
+      checkpointId: result.checkpointId,
+      revision: result.revision,
+      saved: result.saved,
+      replayed: result.replayed,
+      requestId,
+      payloadHash,
+    }
   })
-  return {
-    report,
-    checkpointId: result.checkpointId,
-    revision: result.revision,
-    saved: result.saved,
-    replayed: result.replayed,
-    requestId,
-    payloadHash,
-  }
 }
 
 function argOf(argv: readonly string[], name: string): string | undefined {

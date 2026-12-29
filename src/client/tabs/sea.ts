@@ -308,6 +308,11 @@ function SeaTab(props: { onDisabled: () => void }): any {
     if (!visible || denied) return
     const controller = new browser.AbortController() as AbortController
     sceneRequest.current = controller
+    // Retire the old detail immediately. A refresh must not race a read of a
+    // just-forgotten node against the new scene, or discard its evidence page.
+    currentRequest.current?.abort()
+    setDetail(null)
+    setDetailError('')
     setSceneStatus('读取中')
     const timer = browser.setTimeout(() => {
       const params = new URLSearchParams({ layout: '4' })
@@ -409,7 +414,7 @@ function SeaTab(props: { onDisabled: () => void }): any {
 
   const instance = scene?.instanceKey ?? null
   React.useEffect(() => {
-    if (!picked || !scene || denied || !visible) return
+    if (!picked || !scene || sceneStatus || denied || !visible) return
     const controller = new browser.AbortController() as AbortController
     currentRequest.current = controller
     setDetail(null)
@@ -460,7 +465,7 @@ function SeaTab(props: { onDisabled: () => void }): any {
       controller.abort()
       if (currentRequest.current === controller) currentRequest.current = null
     }
-  }, [picked?.id, instance, Boolean(scene), retry, visible, denied, detailRequest])
+  }, [picked?.id, scene, sceneStatus, visible, denied, detailRequest])
 
   const focusedCluster = scene?.clusters.find((cluster: SeaClusterView) => cluster.key === focus)
   const zoomTo = (x: number, z: number, zoom: number): void => {

@@ -6,6 +6,9 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openDatabase } from '../dist/lib/adapter.js'
+import { readCheckpoint, saveCheckpoint } from '../dist/lib/project-handoff-store.js'
+import { desktopContinuation } from '../dist/lib/desktop-continuation.js'
+import { checkpointEvidenceVisible } from '../dist/lib/checkpoint-evidence.js'
 import {
   buildCloseoutReport,
   parseTestLog,
@@ -136,6 +139,47 @@ try {
   check('脏工作树是新的内容指纹', third.revision === 2, third)
   const revisions = opened.db.get('SELECT COUNT(*) AS n FROM checkpoint_revisions') as { n: number }
   check('两次收口共两条修订', revisions.n === 2, revisions)
+
+  const { db } = opened
+  const bindingId = 'bnd_closeout_psyche'
+  const general = runCloseout(db, { ...base, branchKey: '', logPath: utf16, evidencePaths: [utf8] })
+  const access = { sessionId: base.sessionRef, ownerId: 'owner', personaHash: 'main', stableUserId: 'test',
+    contactId: null, now: Date.now(), projectCurrent: (branch: string) => branch === '' }
+  const draft = desktopContinuation(db, access, { action: 'draft' })
+  const snapshot = draft.project?.closeout
+  check('Git 收口经通用分支接续显示当时的组合与证据', general.saved && snapshot?.dirty === true &&
+    snapshot.commit === report.commit.slice(0, 8) && snapshot.failed === 1 && snapshot.evidence.length === 1)
+  check('项目预览省略绝对路径和提交标题', ![repo, utf16, report.commitSubject].some(value =>
+    JSON.stringify(draft).includes(value)))
+  const captured = db.get('SELECT bound_at AS at FROM project_session_bindings WHERE binding_id=?', [bindingId])
+  db.run(`INSERT INTO sources (source_id, persona_id, platform, channel, origin, kind, text, session_ref, captured_at, created_at)
+    VALUES ('src_step','main','desktop','desktop','user','message','只核对 702 项',?,?,?)`,
+    [base.sessionRef, captured.at, captured.at])
+  const seed = (requestId: string, version: string, nextSteps: string[], sourceIds: string[]) =>
+    saveCheckpoint(db, { ...base, bindingId, mode: 'manual', fromSeq: 1, toSeq: 1, requestId, algorithmVersion: version,
+      digest: { bodyJson: '{}', sourceIds }, revision: { generator: version, nextSteps } })
+  const steps = ['只核对 702 项']
+  seed('manual', 'manual-v1', steps, ['src_step'])
+  seed('old1', 'dev-closeout-v1', steps, [])
+  seed('old2', 'dev-closeout-v1', steps, [])
+  const legacy = readCheckpoint(db, base)!
+  const collected = new Set<string>()
+  check('旧版两次收口通过前序修订找回来源', checkpointEvidenceVisible(db, legacy, undefined, collected) &&
+    collected.has('src_step'))
+  const carried = runCloseout(db, { ...base, logPath: utf16 })
+  const current = readCheckpoint(db, base)!
+  const stored = db.get('SELECT source_ids_json AS ids FROM session_digests WHERE digest_id=?', [current.revision!.originDigestId])
+  check('新收口保留有权下一步及来源', carried.saved && current.revision!.nextSteps[0] === steps[0] &&
+    JSON.parse(stored.ids).includes('src_step'))
+  db.run('INSERT INTO quarantined_sources(source_id,reason,quarantined_at) VALUES (?,?,?)',
+    ['src_step', 'withdrawn', captured.at])
+  check('撤权同时封住新旧修订', !checkpointEvidenceVisible(db, legacy) && !checkpointEvidenceVisible(db, current))
+  const fresh = runCloseout(db, { ...base, evidencePaths: [utf8] })
+  const latest = readCheckpoint(db, base)!
+  check('撤权后仅保存本次独立报告', fresh.saved && latest.revision!.nextSteps.length === 0 &&
+    checkpointEvidenceVisible(db, latest))
+  seed('orphan', 'dev-closeout-v1', steps, [])
+  check('无法对齐前序修订时拒绝回放', !checkpointEvidenceVisible(db, readCheckpoint(db, base)!))
 } finally {
   opened.db.close()
   rmSync(dataDir, { recursive: true, force: true })

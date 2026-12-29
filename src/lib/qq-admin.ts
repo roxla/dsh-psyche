@@ -151,7 +151,8 @@ export function redactQqLog(message: string): string {
 export class QqLogBuffer {
   readonly #limit: number
   #seq = 0
-  #entries: QqLogEntry[] = []
+  // undefined 只用于宿主公共事件；桥未能证明归属时传 null，任何视图都不可读。
+  #entries: { entry: QqLogEntry; view: string | null | undefined }[] = []
 
   constructor(limit: number = QQ_LOG_LIMIT) {
     this.#limit = Math.max(1, Math.floor(limit))
@@ -161,7 +162,7 @@ export class QqLogBuffer {
     return this.#entries.length
   }
 
-  push(level: QqAdminLevel, message: string, at: Date = new Date(), extra: QqLogExtra = {}): QqLogEntry {
+  push(level: QqAdminLevel, message: string, at: Date = new Date(), extra: QqLogExtra = {}, view?: string | null): QqLogEntry {
     const entry: QqLogEntry = {
       seq: ++this.#seq,
       at: at.toISOString(),
@@ -171,14 +172,16 @@ export class QqLogBuffer {
     // 结构化字段同样脱敏；空值不写键，避免界面上出现「原因码：」这种空行。
     if (typeof extra.reason === 'string' && extra.reason !== '') entry.reason = redactQqLog(extra.reason)
     if (typeof extra.object === 'string' && extra.object !== '') entry.object = redactQqLog(extra.object)
-    this.#entries.push(entry)
+    this.#entries.push({ entry, view })
     if (this.#entries.length > this.#limit) this.#entries.splice(0, this.#entries.length - this.#limit)
     return entry
   }
 
   /** 返回副本；调用方不能借此改内部缓冲。 */
-  snapshot(): QqLogEntry[] {
-    return this.#entries.map((entry) => ({ ...entry }))
+  snapshot(accountView?: string): QqLogEntry[] {
+    return this.#entries
+      .filter(({ view }) => view === undefined || (!!accountView && view === accountView))
+      .map(({ entry }) => ({ ...entry }))
   }
 }
 

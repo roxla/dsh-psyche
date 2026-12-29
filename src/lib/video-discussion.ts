@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import type { LlmRuntime, Message } from '@deepseek-ai/dsh-llm'
 import type { RunBudgetedActivity } from 'dsh-psyche-core'
 import type { PersonaProjection } from './persona-runtime.js'
-import { internalUsageId, modelBudgetEstimate, modelBudgetMeasured, recordSelfCall } from './self-usage.js'
+import { StreamUsage, internalUsageId, modelBudgetEstimate, modelBudgetMeasured, recordSelfCall } from './self-usage.js'
 
 type Route = { provider: string; model: string }
 type VideoEvidence =
@@ -115,7 +115,12 @@ export function createVideoDiscussion(options: {
         }
         const receipt = { id: internalUsageId(runId), at, ...route, purpose: 'video-discussion' }
         const recordUsage = options.usageRecorder()
-        let usage: unknown = null
+        const meter = new StreamUsage(result => {
+          try {
+            recordUsage({ ...receipt, usage: result.usage, unverifiedZero: result.unverifiedZero,
+              dispatchUnconfirmed: !result.dispatched })
+          } catch { options.warnUsage() }
+        })
         let answer = ''
         let complete = false
         try {
@@ -128,15 +133,15 @@ export function createVideoDiscussion(options: {
               answer += chunk.text
               if (answer.length > 4096) break
             }
-            if (chunk.type === 'usage') usage = chunk.usage
+            meter.observe(chunk)
             if (chunk.type === 'finish') complete = chunk.reason.kind === 'stop'
           }
         } catch {
           complete = false
         } finally {
-          try { recordUsage({ ...receipt, usage }) } catch { options.warnUsage() }
+          meter.settle()
         }
-        return { answer: complete ? answer.trim() : '', usage }
+        return { answer: complete ? answer.trim() : '', usage: meter.usage }
       }, {
         prepare: check,
         onDispatch: id => { runId = id },

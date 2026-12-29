@@ -18,6 +18,9 @@ const delayedDetail = Promise.withResolvers()
 let playedSpeech
 const delayedSpeech = Promise.withResolvers()
 let holdSpeech = true
+const revisionSpeech = Promise.withResolvers()
+let holdRevision = false
+let revisionSent
 let holdDetail = true
 let batchSignal, stoppedBatch, activeBatch
 const channelLate = Promise.withResolvers()
@@ -42,7 +45,7 @@ let recognizer = 'ready'
 let expiredReview = false
 window.URL.createObjectURL = () => 'blob:clip-' + intervals.length
 window.URL.revokeObjectURL = url => released.push(url)
-window.postVideo = async (_path, { action, atMs, playback, operation, account, generation, digest, confirm, sourceId, batchId, fromMs, toMs, previewId, startMs, transcriptId, transcriptIds, frameRefs, text }, signal) => {
+window.postVideo = async (_path, { action, atMs, playback, operation, account, generation, voiceRevision, digest, confirm, sourceId, batchId, fromMs, toMs, previewId, startMs, transcriptId, transcriptIds, frameRefs, text }, signal) => {
   switch (action) {
     case 'source-withdraw':
       assert.equal(confirm, true)
@@ -68,7 +71,7 @@ window.postVideo = async (_path, { action, atMs, playback, operation, account, g
     case 'video-local-status': return { available: true, discussion:{ provider:'fixture',model:'local' } }
     case 'voice-recognizers':
       if (recognizer === 'denied') throw new window.Error('ECOSYSTEM_VOICE_UNAVAILABLE')
-      return {recognizers:recognizer === 'empty' ? [] : [{ name:'fixture', culture:'zh-CN' }]}
+      return {voiceRevision,recognizers:recognizer === 'empty' ? [] : [{ name:'fixture', culture:'zh-CN' }]}
     case 'video-local-save':
       assert.ok(Array.isArray(frameRefs))
       for (const ref of frameRefs) assert.deepEqual(Object.keys(ref).sort(), ['atMs', 'requestedMs'])
@@ -88,6 +91,8 @@ window.postVideo = async (_path, { action, atMs, playback, operation, account, g
         assert.deepEqual([fromMs,toMs],[14020,17020])
         return playedSpeech.promise
       }
+      revisionSent = voiceRevision
+      if (holdRevision) return revisionSpeech.promise
       if (holdSpeech) return delayedSpeech.promise
       return {transcript:{transcriptId:'audio-1',fromMs:0,toMs:15000,
       text:'旧语音片段',segments:[{startMs:0,durationMs:1000,text:'旧语音片段'}],recognizer:{culture:'zh-CN'}}}
@@ -224,8 +229,8 @@ try {
   assert.equal(approved[0].providerId, 'video')
   await renderPicker(['voice-list'])
   assert.equal(button('授权并启用').disabled, true)
-  const renderVoice = instanceId => React.act(async()=>root.render(React.createElement(window.VideoFixture,
-    {voice:instanceId ? {id:'voice',instanceId} : null})))
+  const renderVoice = (instanceId, voiceRevision = 1) => React.act(async()=>root.render(React.createElement(window.VideoFixture,
+    {voice:instanceId ? {id:'voice',instanceId,voiceRevision} : null})))
   await renderVoice('initial')
   await click('检查视频工具')
   await click('选择视频')
@@ -238,8 +243,21 @@ try {
   await React.act(async()=>delayedSpeech.resolve({transcript:{text:'迟到转写',segments:[]}}))
   assert.doesNotMatch(document.body.textContent,/迟到转写/)
   holdSpeech = false
+  holdRevision = true
+  await click('转写选定范围（最多 15 秒）')
+  assert.equal(revisionSent,1)
+  assert.equal(batchSignal.aborted,false)
+  await renderVoice('initial',2)
+  assert.equal(batchSignal.aborted,true)
+  assert.equal(stoppedBatch,activeBatch)
+  assert.equal(button('转写选定范围（最多 15 秒）'),undefined)
+  await React.act(async()=>revisionSpeech.resolve({transcript:{text:'过期版本转写',segments:[]}}))
+  assert.doesNotMatch(document.body.textContent,/过期版本转写/)
+  holdRevision = false
+  await click('读取识别语言')
   await click('转写选定范围（最多 15 秒）')
   assert.match(document.body.textContent,/旧语音片段/)
+  assert.equal(revisionSent,2)
   await click('校正这句')
   const correction = button('确认校正').closest('form').querySelector('input')
   await React.act(async()=>{

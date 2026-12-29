@@ -353,8 +353,10 @@ if (!loader) {
                     right: 24,
                     bottom: 96,
                     zIndex: 2147482600,
-                    width: 360,
-                    maxHeight: '70vh',
+                    width: 'min(400px, calc(100vw - 48px))',
+                    boxSizing: 'border-box',
+                    maxHeight: 'min(72vh, calc(100vh - 120px))',
+                    overflowWrap: 'anywhere',
                     overflow: 'auto',
                     padding: 12,
                     borderRadius: 10,
@@ -366,15 +368,21 @@ if (!loader) {
                   },
                 },
                 [
+                  h(DesktopContinuationPanel, { key: draft?.draftKey, sessionId, bound: draft?.bound,
+                    suggestion: draft?.suggestion, disabled: phase === 'saving' }),
                   h('div', { key: 'title', style: { fontWeight: 600, marginBottom: 6 } }, '保存开发进度'),
                   h('div', { key: 'meta', style: { opacity: 0.72, marginBottom: 8, lineHeight: 1.6 } }, [
-                    h('div', { key: 'p' }, `项目：${draft?.project?.canonicalName ?? '未绑定（保存时新建）'}`),
+                    h('div', { key: 'p' }, `项目：${draft?.project?.canonicalName ?? '未绑定（保存开发进度时新建）'}`),
                     h('div', { key: 'r' }, `区间：${draft?.range?.fromSeq ?? '?'} → ${draft?.range?.toSeq ?? '?'} · 证据 ${draft?.candidates?.length ?? 0} 条`),
                   ]),
+                  draft?.bound === true && draft.digestDispatchUnresolved === true
+                    ? h('div', { key: 'digest-pending', role: 'status', style: { marginBottom: 8, lineHeight: 1.6 } },
+                      '本会话有一次自动摘要的结果待核对。系统不会重复发送，也不会跳过这段内容。你仍可手动保存进度。')
+                    : null,
                   h('label', { key: 'n', style: labelStyle }, '项目名'),
                   h('input', { key: 'ni', value: form.canonicalName, onChange: field('canonicalName'), style: inputStyle, disabled: phase !== 'ready' }),
                   h('label', { key: 'b', style: { ...labelStyle, marginTop: 6 } }, '分支'),
-                  h('input', { key: 'bi', value: form.branchKey, maxLength: 120, onChange: field('branchKey'), style: inputStyle, disabled: phase !== 'ready', placeholder: '留空 = 通用进度' }),
+                  h('input', { key: 'bi', value: form.branchKey, onChange: field('branchKey'), style: inputStyle, disabled: phase !== 'ready', placeholder: '留空使用通用进度，最多 240 个字符' }),
                   branchChanged ? h('button', { key: 'reload-branch', type: 'button', disabled: phase !== 'ready',
                     style: { ...inputStyle, cursor: 'pointer', marginTop: 6 }, onClick: () => openPreview(form.branchKey.trim()) },
                     '载入目标分支并替换草稿') : h('div', { key: 'branch-hint', style: { marginTop: 4, opacity: 0.72 } },
@@ -393,7 +401,7 @@ if (!loader) {
                   h('input', { key: 'ik', value: form.itemKey, onChange: field('itemKey'), style: inputStyle, disabled: phase !== 'ready', placeholder: 'manual' }),
                   h('div', { key: 'ev', style: { marginTop: 8, opacity: 0.72, lineHeight: 1.6 } }, `证据：${(draft?.candidates ?? []).length} 条将被一并登记`),
                   note !== ''
-                    ? h('div', { key: 'note', style: { marginTop: 6, color: 'var(--dsw-alias-label-danger, rgba(252,165,165,0.95))' } }, note)
+                    ? h('div', { key: 'note', role: 'alert', style: { marginTop: 6, color: 'var(--dsw-alias-label-danger, rgba(252,165,165,0.95))' } }, note)
                     : null,
                   result !== null
                     ? h(
@@ -428,7 +436,7 @@ if (!loader) {
                           fontSize: 12,
                         },
                       },
-                      phase === 'saving' ? '保存中…' : '保存',
+                      phase === 'saving' ? '保存中…' : '保存开发进度',
                     ),
                   ]),
                 ],
@@ -510,6 +518,7 @@ if (!loader) {
               {
                 key,
                 type: 'button',
+                'aria-expanded': onClick === toggle ? open : undefined,
                 onClick: onClick ?? undefined,
                 style: {
                   appearance: 'none',
@@ -524,7 +533,9 @@ if (!loader) {
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: 6,
-                  whiteSpace: 'nowrap',
+                  maxWidth: '100%',
+                  whiteSpace: 'normal',
+                  overflowWrap: 'anywhere',
                 },
               },
               text,
@@ -562,9 +573,9 @@ if (!loader) {
                   { key: 'statement', style: { flex: '1 1 auto', opacity: 0.88, wordBreak: 'break-word' } },
                   typeof item.statement === 'string' ? item.statement : '',
                 ),
-                item.useStage === 'response' || item.useStage === 'confirmed'
+                typeof item.useStage === 'string' && Object.hasOwn(SEA_RECEIPTS, item.useStage)
                   ? h('span', { key: 'usage', style: { fontSize: 11, opacity: 0.75 } },
-                    item.useStage === 'confirmed' ? '用户已确认使用' : '模型有响应')
+                    SEA_RECEIPTS[item.useStage as keyof typeof SEA_RECEIPTS])
                   : null,
                 item.state === 'challenged'
                   ? h('span', { key: 'doubt', style: { flex: '0 0 auto', opacity: 0.6, fontSize: 11 } }, '有争议')
@@ -577,6 +588,13 @@ if (!loader) {
           )
           return h('div', { style: { marginTop: 4, display: 'flex', flexDirection: 'column', gap: 6 } }, [
             head,
+            result.deliverySummary
+              ? h('div', { key: 'attempts', role: 'status', style: { fontSize: 12, lineHeight: 1.55 } }, result.deliverySummary)
+              : null,
+            result.hostLocalRecallOnly
+              ? h('div', { key: 'local', role: 'status', style: { fontSize: 12, lineHeight: 1.55 } },
+                '当前宿主仅支持本地召回，组装的记忆正文不会发给模型。')
+              : null,
             h(
               'div',
               {

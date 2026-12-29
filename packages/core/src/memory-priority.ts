@@ -16,6 +16,22 @@ interface PriorityRow {
 
 const personal = derivedArtifactVisible('a.artifact_id', 'r.revision', { surface: 'personal', platform: 'desktop' })
 
+// Search and direct priority lookup must admit the same live revision and
+// the same chain of sources. A matching raw source is never a search hit.
+const currentPersonal = `r.revision=(SELECT max(h.revision) FROM artifact_revisions h WHERE h.artifact_id=a.artifact_id)
+      AND r.state='active' AND (${personal.sql})`
+
+export function searchPersonalMemories(db: Db, query: unknown) {
+  if (typeof query !== 'string' || !query.trim() || query.length > 80 || /[\u0000-\u001f\u007f]/u.test(query)) {
+    throw new Error('ECOSYSTEM_INVALID_MEMORY_QUERY')
+  }
+  return db.all<Pick<PriorityRow, 'artifactId' | 'revision' | 'statement'>>(`
+    SELECT a.artifact_id AS artifactId, r.revision, r.statement
+    FROM artifacts a JOIN artifact_revisions r ON r.artifact_id=a.artifact_id
+    WHERE instr(lower(r.statement),lower(?))>0 AND ${currentPersonal}
+    ORDER BY r.updated_at DESC, a.artifact_id ASC LIMIT 20`, [query.trim(), ...personal.params])
+}
+
 // The event is a preference on this exact revision. It never grants access or supplies model text.
 function visibleRows(db: Db, artifactId?: string): PriorityRow[] {
   return db.all<PriorityRow>(`
@@ -27,8 +43,7 @@ function visibleRows(db: Db, artifactId?: string): PriorityRow[] {
     LEFT JOIN memory_priority_events e ON e.id=(SELECT id FROM memory_priority_events m
       WHERE m.artifact_id=r.artifact_id AND m.revision=r.revision ORDER BY id DESC LIMIT 1)
     WHERE ${artifactId === undefined ? "e.category <> 'withdraw'" : 'a.artifact_id=?'}
-      AND r.revision=(SELECT max(h.revision) FROM artifact_revisions h WHERE h.artifact_id=a.artifact_id)
-      AND r.state='active' AND (${personal.sql})
+      AND ${currentPersonal}
     ORDER BY e.id DESC LIMIT 20`, [...(artifactId === undefined ? [] : [artifactId]), ...personal.params])
 }
 

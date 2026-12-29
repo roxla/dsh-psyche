@@ -1099,7 +1099,8 @@ function EcosystemSection(): any {
       capability.available && capability.kind === 'Media' && capability.operations.includes('voice-clone-status')))
   const videoRecognizer = items?.find((item: EcosystemItem) => item.status === 'active' && item.component === 'roxla.psyche-voice' &&
     !item.peerFingerprint && item.instanceId && item.capabilities.some(capability =>
-      capability.available && capability.kind === 'Media' && capability.operations.includes('transcribe-preview')))
+      capability.available && capability.kind === 'Media' && capability.operations.includes('voice-recognizers') &&
+      capability.operations.includes('transcribe-preview')))
   return uiSection('能力插件', h('div', { className: 'lb-stack' },
     error ? h('div', { className: 'lb-alert', role: 'alert' }, error) : null,
     notice ? h('p', { className: 'lb-help', role: 'status' }, notice) : null,
@@ -1123,9 +1124,12 @@ function EcosystemSection(): any {
     ownerKey ? h(ProjectSubmissionSection) : null,
     ownerKey ? h(WebLearningSection, { key: ownerRevision }) : null,
     ownerKey ? h(ParticipantSourceHistory, { key: 'source-history-' + ownerRevision }) : null,
-    ownerKey ? h(VoiceProfileSection, { key: profileProvider?.instanceId ?? 'off',
-      id: profileProvider?.id ?? '', instanceId: profileProvider?.instanceId ?? '' }) : null,
-    ownerKey ? h(LocalVideoSection, { voice: videoRecognizer?.instanceId ? { id: videoRecognizer.id, instanceId: videoRecognizer.instanceId } : null }) : null,
+    ownerKey ? h(VoiceProfileSection, {
+      key: [ownerRevision, profileProvider?.id, profileProvider?.instanceId, profileProvider?.revision].join('/'),
+      id: profileProvider?.id ?? '', instanceId: profileProvider?.instanceId ?? '', voiceRevision: profileProvider?.revision }) : null,
+    ownerKey ? h(LocalVideoSection, { voice: videoRecognizer?.instanceId ? {
+      id: videoRecognizer.id, instanceId: videoRecognizer.instanceId, voiceRevision: videoRecognizer.revision,
+    } : null }) : null,
     items === null ? h('p', { className: 'lb-help', role: 'status' }, '能力插件状态暂不可用。') : null,
     items?.length === 0 ? h('p', { className: 'lb-help' }, '暂无已发现的能力插件。') : null,
     ...((items ?? []).map((item: EcosystemItem) => {
@@ -1222,10 +1226,10 @@ function EcosystemSection(): any {
             h('div', { className: 'lb-action-group' }, h('button', { type: 'submit', className: 'lb-button', disabled: busy }, '生成试听'))) : null,
             voices?.wave ? h('audio', { src: `data:audio/wav;base64,${voices.wave}`, controls: true, preload: 'none',
               style: { width: '100%' }, 'aria-label': voices.selected ?? '语音试听' }) : null)) : null,
-        recognitionProvider ? h(VoiceFilePreviewSection, { key: `${item.id}/${item.instanceId}/recognition`,
-          id: item.id, instanceId: item.instanceId, mode: 'transcribe' }) : null,
-        voiceCloneProvider ? h(VoiceFilePreviewSection, { key: `${item.id}/${item.instanceId}/clone`,
-          id: item.id, instanceId: item.instanceId, mode: 'clone',
+        recognitionProvider ? h(VoiceFilePreviewSection, { key: `${ownerRevision}/${item.id}/${item.instanceId}/${item.revision}/recognition`,
+          id: item.id, instanceId: item.instanceId, voiceRevision: item.revision, mode: 'transcribe' }) : null,
+        voiceCloneProvider ? h(VoiceFilePreviewSection, { key: `${ownerRevision}/${item.id}/${item.instanceId}/${item.revision}/clone`,
+          id: item.id, instanceId: item.instanceId, voiceRevision: item.revision, mode: 'clone',
           canInspect: item.capabilities.some(capability => capability.kind === 'Media' && capability.available &&
             capability.operations.includes('voice-model-state') && capability.operations.includes('voice-model-release')),
           canPreload: item.capabilities.some(capability => capability.kind === 'Media' && capability.available &&
@@ -1464,6 +1468,79 @@ function useHostDoctorRead<T>(body: { sessionId?: string }, decode: (result: any
   return { report, busy, read: () => requestReport(), changePolicy: requestReport, message }
 }
 
+interface ContextPressureView {
+  at: string
+  compactionService?: 'available' | 'absent' | 'unknown'
+  autoCompaction: 'enabled' | 'disabled' | 'unknown'
+  compactCommand: boolean | null
+  contextWindow: number | null
+  reservedOutput: number | null
+  availableInput: number | null
+  routeKey?: string | null
+  basis?: 'estimated' | 'usage-delta' | 'measured' | 'projection' | 'text-bytes' | 'unknown'
+  measuredTokens?: number | null
+  toolSchemaTokens?: number | null
+  attachmentDeltaTokens?: number | null
+  projectedTokens: number | null
+  pendingTokens?: number | null
+  pendingTextBytes?: number
+  partialTokens?: number | null
+  thresholdTokens?: number | null
+  remainingTokens?: number | null
+  capacity?: 'normal' | 'near' | 'compact' | 'insufficient' | 'unknown'
+  ratio: number | null
+  warning: 'high' | 'oversized' | 'overflow' | 'failed' | 'unfinished' | 'unavailable' | null
+  verifiedCompactionAt?: string | null
+  lastCompaction: { at: string; result: 'started' | 'ended' | 'failed'; overflowRecovery?: true } | null
+}
+
+function ContextPressureSummary({ value, latest }: { value: ContextPressureView; latest?: boolean }): any {
+  const { contextWindow, reservedOutput, availableInput, projectedTokens, ratio, lastCompaction, warning } = value
+  const auto = value.autoCompaction === 'enabled' ? '已开启' : value.autoCompaction === 'disabled' ? '已关闭' : '未知'
+  const count = (number: number | null) => number == null ? '未知' : number.toLocaleString('zh-CN')
+  const basis = value.basis && {
+    estimated: '宿主估算', 'usage-delta': '上次用量加后续变动', measured: '宿主测量',
+    projection: '宿主预测', 'text-bytes': '文本字节保守估算', unknown: '计量依据待核实',
+  }[value.basis]
+  const cause = warning === 'oversized' ? '待追加内容估算超过输入上限，请拆分本次输入或选择较小片段。' :
+    warning === 'unavailable' ? '本会话无法使用原生自动和手动压缩。' : warning === 'overflow' ? '本轮输入超限，余量待重新核算。直接重试可能再次失败。' :
+    warning === 'unfinished' ? '尚未观察到压缩结束。' : warning === 'failed' ? '上次压缩失败。' :
+      value.capacity === 'insufficient' ? '估算输入已达到可用上限。' : '接近输入上限。'
+  const action = warning === 'overflow' && lastCompaction?.result === 'started'
+    ? '请等待压缩结果。若会话长时间没有响应，请保存检查点并新开会话。'
+    : warning === 'overflow' && lastCompaction?.result === 'failed'
+    ? '最近一次压缩失败。请拆分输入，或保存检查点并新开会话。'
+    : warning === 'failed' && lastCompaction?.overflowRecovery
+    ? '请拆分输入，或保存检查点并新开会话。'
+    : warning === 'oversized' ? '' : warning === 'unavailable' ? '长任务请提前保存进度。' : value.compactCommand && warning !== 'unfinished'
+    ? '可在会话空闲后执行 /compact，或保存检查点并新开会话。' : '请保存检查点并新开会话。'
+  return h('div', { className: 'lb-help', 'data-dsh-part': 'context-pressure', style: { overflowWrap: 'anywhere' } },
+    h('strong', null, latest ? '最近一次会话采样' : '本会话上下文'), ' · ', fmtTime(value.at),
+    h('div', null, value.compactionService === 'absent' ? '预设未加载原生压缩服务' : '自动压缩' + auto, ' · /compact ', value.compactCommand == null ? '未知' : value.compactCommand ? '可用' : '未注册'),
+    h('div', null, '窗口 ', count(contextWindow), ' · 预留输出 ', count(reservedOutput), ' · 可用输入 ', count(availableInput)),
+    projectedTokens == null && value.partialTokens != null
+      ? h('div', null, '可估算部分约 ', count(value.partialTokens), ' tokens，输入总量待核实')
+      : h('div', null, '估算输入 ', count(projectedTokens), ' tokens', warning === 'overflow' || ratio == null ? '' : ' · 已用 ' + Math.round(ratio * 100) + '%'),
+    value.capacity ? h('div', null, { normal: '容量正常', near: '接近压缩水位', compact: '需要压缩',
+      insufficient: '容量不足', unknown: '容量待核实' }[value.capacity],
+      warning === 'overflow' || value.remainingTokens == null ? '' : ' · 估算剩余 ' + count(value.remainingTokens),
+      value.thresholdTokens == null ? '' : ' · 预设压缩水位 ' + count(value.thresholdTokens),
+      value.pendingTokens ? ' · 待追加 ' + count(value.pendingTokens) : '',
+      value.pendingTokens === null ? ' · 部分待追加内容用量未知' : '') : null,
+    basis ? h('details', null,
+      h('summary', null, '估算依据 · ', basis),
+      value.routeKey ? h('div', null, '模型路由标识 ', value.routeKey) : null,
+      value.pendingTextBytes ? h('div', null, '待追加文本按 ', count(value.pendingTextBytes), ' 字节保守估算') : null,
+      value.measuredTokens != null ? h('div', null, '当前上下文 ', count(value.measuredTokens), ' tokens') : null,
+      value.toolSchemaTokens != null ? h('div', null, '其中工具定义 ', count(value.toolSchemaTokens), ' tokens') : null,
+      value.attachmentDeltaTokens ? h('div', null, '已计入图片与文件换算差额 ',
+        value.attachmentDeltaTokens > 0 ? '+' : '', count(value.attachmentDeltaTokens), ' tokens') : null) : null,
+    value.verifiedCompactionAt ? h('div', null, '最近核实压缩替换 · ', fmtTime(value.verifiedCompactionAt)) : null,
+    lastCompaction ? h('div', null, '最近压缩', { started: '已开始', ended: '已结束', failed: '失败' }[lastCompaction.result],
+      ' · ', fmtTime(lastCompaction.at)) : null,
+    warning ? h('div', { className: 'lb-alert', role: 'status' }, cause, action) : null)
+}
+
 function SessionObservationReport({ sessionId }: { sessionId: string }): any {
   const { report, busy, read, message, changePolicy } = useHostDoctorRead({ sessionId }, result => {
     const inventory = result.session
@@ -1485,7 +1562,7 @@ function SessionObservationReport({ sessionId }: { sessionId: string }): any {
       ['unavailable', '本次采样无法比较。'],
     ])
     const region = regionStatus.get(policy?.region)
-    return { status: '本次可见工具 · ' + tools + '。' + detail + (region ?? ''), policy,
+    return { pressure: inventory.contextPressure, status: '本次可见工具 · ' + tools + '。' + detail + (region ?? ''), policy,
       canCompare: policy?.watchOnly && !policy.blockObservation && (inventory.registered.includes('区域指纹') || !!region) }
   }, '当前无法核对，请在已激活的桌面主会话中重试。')
   const status = message || report?.status
@@ -1495,6 +1572,7 @@ function SessionObservationReport({ sessionId }: { sessionId: string }): any {
       color: 'inherit', background: 'transparent', border: 0, cursor: busy ? 'wait' : 'pointer',
       padding: '6px 0', font: 'inherit', textAlign: 'left' } }, busy ? '核对中…' : '检查本会话的观察与控制工具'),
     status ? h('div', { role: 'status', style: { fontSize: 12, lineHeight: 1.6 } }, status) : null,
+    report?.pressure ? h(ContextPressureSummary, { value: report.pressure }) : null,
     policy ? h('div', { style: { display: 'grid', gap: 6, marginTop: 6 } },
       h('button', { type: 'button', disabled: busy, style: { justifySelf: 'start', font: 'inherit' },
         onClick: () => changePolicy({ revision: policy.revision, watchOnly: !policy.watchOnly }) },
@@ -1523,6 +1601,9 @@ function HostDoctorSection(): any {
 
 function HostDoctorReport(): any {
   type Report = { artifactSha256: string | null;
+    contextPressure?: ContextPressureView | null
+    hostRuntime?: string | null
+    memoryTransport?: { mode: 'local-only' | 'per-attempt' }
     build?: { entrySha256: string | null; sourceCommit: string | null; schemaVersion: number; clientSha256: string | null }
     databaseSchema?: number | null
     observation?: { slot:'occupied'|'vacant'|'unknown'; registered:string[] | null; overlap?:boolean }
@@ -1539,6 +1620,12 @@ function HostDoctorReport(): any {
     h('div', { className: 'lb-stack' },
       h('div', { className: 'lb-action-group' }, uiButton(busy ? '读取中…' : '读取当前结果', read, { disabled: busy })),
       message ? h('p', { className: 'lb-help', role: 'status' }, message) : null,
+      report?.memoryTransport ? h('div', { className: 'lb-help', 'data-dsh-part': 'memory-transport' },
+        h('strong', null, 'DSH 运行时 ', report.hostRuntime ?? '版本待核实'),
+        report.memoryTransport.mode === 'per-attempt'
+          ? ' · 宿主已提供逐次准入接口。请在本轮记忆回执中核对实际发送结果。'
+          : ' · 仅本地召回。宿主缺少逐次发送准入，受管记忆未发送给模型。普通聊天可继续。') : null,
+      report?.contextPressure ? h(ContextPressureSummary, { value: report.contextPressure, latest: true }) : null,
       ...(report?.checks ?? []).map((item: { id: string; label: string; status: string; evidence: string }) =>
         h(React.Fragment, { key: item.id }, uiRow(item.label, uiBadge(
           item.status === 'SUPPORTED' ? '已观察' : item.status === 'UNSUPPORTED' ? '当前不支持' : '待验证',

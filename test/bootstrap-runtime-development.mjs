@@ -8,7 +8,7 @@ import { participant as skillParticipant } from '../packages/sdk/examples/skill.
 import { apply, Config } from '../dist/index.js'
 import { Core, createArchive, openDatabase, reconcileIntentions, SCHEMA_VERSION,
   InjectionManifestStore, recordExternalSource, requestExternalSourceDeletion, claimErase, eraseSourceContent,
-  completeErase, eraseProofDigest, eraseStatusOf,
+  completeErase, eraseProofDigest, eraseStatusOf, ensureProject, bindSession, unbindSession, saveCheckpoint,
   appendDecisionItems, createDecision, finalizeDecision } from 'dsh-psyche-core'
 import { OWNER_HTTP_POLICIES, OwnerHttpAuthority } from '../dist/lib/owner-http.js'
 import { createOwnerHttpClient, ownerRequestProof } from '../tools/lib/owner-http-client.mjs'
@@ -58,7 +58,11 @@ function start(dataDir, options = {}) {
       services.set(name, value)
       cleanup.unshift(() => services.delete(name))
     },
-    inject(names, callback) { if (names[0] === 'webServer') callback({ ...this, webServer }) },
+    inject(names, callback) {
+      if (names[0] === 'webServer') callback({ ...this, webServer })
+      if (names[0] === 'agents' && options.agents) callback({ ...this, agents: options.agents })
+      if (names[0] === 'llm' && options.llm) callback({ ...this, llm: options.llm })
+    },
     on(name, listener) {
       const previous = hooks.get(name)
       if (previous && (name === 'agent/created' || name === 'agent/disposed')) {
@@ -69,7 +73,7 @@ function start(dataDir, options = {}) {
     effect(effect, label) {
       if (root || label === 'dsh-psyche.runtime-bindings()' || label === 'dsh-psyche.injection()' ||
           label === 'dsh-psyche.tools()' || label === 'dsh-psyche.final-check()' || label?.startsWith('dsh-psyche.route(') ||
-          label === 'dsh-psyche.lifecycle()' || label === 'dsh-psyche.web-schedule-logout()') {
+          label === 'dsh-psyche.capture()' || label === 'dsh-psyche.lifecycle()' || label === 'dsh-psyche.web-schedule-logout()') {
         const dispose = effect()
         if (typeof dispose === 'function') cleanup.unshift(dispose)
       }
@@ -114,7 +118,10 @@ function start(dataDir, options = {}) {
 
 try {
   const dataDir = join(dir, 'first-run')
-  const profile = start(dataDir)
+  const guards = new WeakMap()
+  const llm = {}
+  const agents = new Map()
+  const profile = start(dataDir, { llm, agents })
   profiles.push(profile)
   const publicStatus = await profile.dispatch('/api/psyche/status', 'GET')
   assert.deepEqual(Object.keys(publicStatus.body).sort(), ['enabled', 'ok', 'ready'])
@@ -136,6 +143,9 @@ try {
   assert.equal((await profile.call('/panel')).body.bootstrap.ready, true)
   const doctor = (await profile.call('/host-doctor', {})).body
   assert.equal(doctor.databaseSchema, SCHEMA_VERSION)
+  assert.equal(doctor.memoryTransport.mode, 'local-only')
+  assert.equal((await profile.call('/panel')).body.memoryTransport, 'local-only')
+  assert.equal(doctor.memoryTransport.protocol, null)
   assert.deepEqual(doctor.build, initial.body.bootstrap.build)
   assert.match(doctor.build.entrySha256, /^[a-f0-9]{64}$/)
   assert.ok(Number.isFinite(Date.parse(doctor.startedAt)))
@@ -346,6 +356,16 @@ try {
     assert.equal(initialPreferences.body.enabled, false)
     assert.deepEqual(initialPreferences.body.items, [])
     const lookup = { action: 'memory-priorities', artifactId: historical.artifactId }
+    const search = { action: 'search-personal-memories', query: '历史入口' }
+    assert.equal((await profile.dispatch('/api/psyche/ecosystem', 'POST', search)).status, 403)
+    for (const query of [undefined, ' ', '%'.repeat(81), ['历史入口']]) {
+      const malformed = query === undefined ? { action: search.action } : { ...search, query }
+      assert.equal((await profile.call('/ecosystem', malformed)).status, 400)
+    }
+    assert.equal((await profile.call('/ecosystem', { ...search, artifactId: historical.artifactId })).status, 400)
+    const results = await profile.call('/ecosystem', search)
+    assert.equal(results.status, 200)
+    assert.deepEqual(results.body.items, [{ artifactId:historical.artifactId, revision:1, statement:'历史入口定向检查' }])
     const initial = await profile.call('/ecosystem', lookup)
     assert.equal(initial.status, 200)
     assert.equal(initial.body.items.length, 1)
@@ -460,30 +480,298 @@ try {
   try {
     profile.hooks.get('agent/created')({ agent })
     const core = new Core({ db: writer, dataDir, config: {} })
+    const material = await core.capture({ origin: 'user', channel: 'desktop', sessionRef: 'owner-growth', text: '成长素材' })
+    const revoke = { action: 'revoke-growth-source', sourceId: material.sourceId, confirm: material.sourceId }
+    assert.equal((await profile.dispatch('/api/psyche/ops', 'POST', revoke)).status, 403)
+    assert.equal((await profile.call('/ops', { ...revoke, confirm: 'wrong' })).status, 400)
+    assert.equal((await profile.call('/ops', { ...revoke, sourceId: 'missing', confirm: 'missing' })).status, 404)
+    for (let i = 0; i < 2; i++) assert.equal((await profile.call('/ops', revoke)).status, 200)
+    assert.equal(writer.get("SELECT count(*) n FROM operations WHERE tool='growth-revoke'").n, 1)
     const text = '琥珀装置采用内部蓝图'
     const { sourceId } = await core.capture({ origin: 'external', channel: 'web', sessionRef: 'external-test', text })
     recordExternalSource(writer, { sourceId, content: text, kind: 'web', provenance: 'test://dispatch',
       scope: 'personal', disclosure: 'public', createdBy: by })
     await core.remember({ sourceIds: [sourceId], kind: 'fact', statement: text, disclosure: 'public' })
     const question = [{ role: 'user', id: 'msg_probe', source: { kind: 'user' }, content: '琥珀装置' }]
-    const assemble = async turn => {
+    const assemble = async (turn, modelSelection) => {
       const step = profile.hooks.get('agent/pre-step')
-      const result = await step({ agent, turn, step: 1, messages: question }, async () => ({ kind: 'enter', messages: question }))
-      return Object.freeze(result.messages)
+      const result = await step({ agent, turn, step: 1, messages: question, modelSelection }, async () => ({ kind: 'enter', messages: question }))
+      return freezeData(result.messages)
     }
-    const dispatch = messages => guard({ sessionId: agent.id, messages }, () => {
-      sent++
-      return (async function* () { yield messages })()
-    })
+    function freezeData(value) {
+      if (value && typeof value === 'object' && !(value instanceof AbortSignal)) {
+        for (const entry of Object.values(value)) freezeData(entry)
+        Object.freeze(value)
+      }
+      return value
+    }
+    const dispatch = messages => {
+      const request = Object.freeze({ provider: 'fixture', model: 'test', sessionId: agent.id, messages })
+      return guard(request, () => (async function* () {
+        const accept = () => { sent++; return true }
+        const effective = Object.freeze({ ...request, messages: freezeData(structuredClone(messages)) })
+        if (messages.length > question.length) guards.get(request)({ id: 'attempt', request, effective, accept })
+        else accept()
+        yield messages
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })())
+    }
     for (let retry = 0; retry < 100 && !profile.bound.has(agent.id); retry++) await delay(10)
     assert.ok(profile.bound.has(agent.id))
-    const first = await assemble(1)
+    agents.set(agent.id, agent)
+    // Host input capture is queued. A turn can end before the source commits.
+    const fast = { id: 'fast-desktop', session: { id: 'fast-desktop', header: {} } }
+    agents.set(fast.id, fast)
+    profile.hooks.get('agent/created')({ agent: fast })
+    for (let retry = 0; retry < 100 && !profile.bound.has(fast.id); retry++) await delay(10)
+    assert.ok(profile.bound.has(fast.id))
+    const resume = async (action, extra = {}) => (await profile.call('/project-handoff/continue',
+      { action, sessionId: fast.id, ...extra })).body
+    const signalEvent = (type, seq, data) => profile.hooks.get('session/event')(fast.session, { type, seq, time: Date.now(), data })
+    const fastTurn = (turn, content) => {
+      signalEvent('turn/start', 3 * turn, { turn })
+      signalEvent('user/message', 3 * turn + 1, { id: 'fast-' + turn, source: { kind: 'user' }, role: 'user', content })
+      signalEvent('turn/end', 3 * turn + 2, { turn })
+    }
+    assert.equal((await resume('policy', { mode: 'ask' })).mode, 'ask')
+    const fastInput = '只读核对 814 个文件，不允许删除。'
+    fastTurn(1, fastInput)
+    const capturedCount = () => writer.get("SELECT COUNT(*) AS n FROM sources WHERE session_ref='fast-desktop'").n
+    for (let retry = 0; retry < 100 && !capturedCount(); retry++) await delay(10)
+    assert.equal(capturedCount(), 1)
+    const points = (await resume('list')).items
+    assert.equal(points.length, 1, 'immediate turn end must save the committed input')
+    assert.equal((await resume('preview', { id: points[0].id })).text, fastInput)
+    fastTurn(2, '请核对 815 个文件，禁止发送。')
+    for (let retry = 0; retry < 100 && capturedCount() < 2; retry++) await delay(10)
+    const secondPoints = (await resume('list')).items
+    assert.equal(secondPoints.length, 2)
+    assert.match((await resume('preview', { id: secondPoints[0].id })).text, /^请核对 815 个文件，禁止发送。/)
+    fastTurn(3, '请先核对 816 个文件。')
+    fastTurn(4, '改口，核对 817 个文件。')
+    for (let retry = 0; retry < 100 && capturedCount() < 4; retry++) await delay(10)
+    assert.equal(capturedCount(), 4)
+    const newest = (await resume('list')).items
+    assert.equal(newest.length, 3, 'a superseded pending save must not publish a stale task')
+    assert.equal((await resume('preview', { id: newest[0].id })).text, '改口，核对 817 个文件。')
+    fastTurn(5, '')
+    assert.equal((await resume('draft')).ok, false, 'a filtered input cannot fall back to the preceding task')
+    assert.equal((await resume('list')).items.length, 3)
+    fastTurn(6, '核对 818 个文件。')
+    profile.hooks.get('session/disposed')(fast.session)
+    for (let retry = 0; retry < 100 && capturedCount() < 5; retry++) await delay(10)
+    assert.equal(capturedCount(), 5)
+    assert.equal((await resume('list')).items.length, 3, 'disposed session cannot publish a pending save')
+    const urgent = { id: 'pressure-only', session: { id: 'pressure-only', header: {} } }
+    agents.set(urgent.id, urgent)
+    profile.hooks.get('agent/created')({ agent: urgent })
+    for (let retry = 0; retry < 100 && !profile.bound.has(urgent.id); retry++) await delay(10)
+    const progress = action => profile.call('/project-handoff/continue', { action, sessionId: urgent.id, mode: 'save' })
+    assert.equal((await progress('policy')).body.mode, 'save')
+    const input = { role: 'user', id: 'urgent-one', source: { kind: 'user' }, content: '保留 819 号目标。' }
+    const event = profile.hooks.get('session/event')
+    event(urgent.session, { type: 'turn/start', seq: 1, time: Date.now(), data: { turn: 1 } })
+    event(urgent.session, { type: 'user/message', seq: 2, time: Date.now(), data: input })
+    const step = profile.hooks.get('agent/pre-step')
+    const entered = await step({ agent: urgent, turn: 1, step: 1, messages: [input] },
+      async () => ({ kind: 'enter', messages: [input] }))
+    const localCount = async () => (await progress('list')).body.items.filter(item => item.local).length
+    assert.equal(await localCount(), 0)
+    const stream = guard({ provider: 'fixture', model: 'test', sessionId: urgent.id, messages: entered.messages },
+      () => (async function* () {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED' } } }
+      })())
+    for await (const chunk of stream) assert.equal(chunk.type, 'finish')
+    assert.equal(await localCount(), 1, 'unexpected overflow must preserve progress before turn/end')
+    event(urgent.session, { type: 'turn/end', seq: 3, time: Date.now(), data: { turn: 1 } })
+    assert.equal(await localCount(), 1)
+    const rejected = (await profile.call('/host-doctor', {})).body.contextPressure
+    assert.equal(rejected.warning, 'overflow', 'turn/end without a reason lost the stream refusal')
+    assert.equal(rejected.remainingTokens, null)
+    agents.delete(urgent.id)
+    agents.delete(fast.id)
+    const local = await assemble(0)
+    assert.equal(JSON.stringify(local).includes(text), false)
+    let attempts = 0
+    const pressureRequest = { provider: 'fixture', model: 'test', sessionId: agent.id, messages: local }
+    const pressureDispatch = async request => {
+      for await (const chunk of guard(request, () => (async function* () {
+        attempts++
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED' } } }
+      })())) assert.equal(chunk.type, 'finish')
+    }
+    await pressureDispatch(pressureRequest)
+    await assert.rejects(pressureDispatch(structuredClone(pressureRequest)), /超限/)
+    assert.equal(attempts, 1)
+    await pressureDispatch({ ...pressureRequest, messages: [] })
+    assert.equal(attempts, 2)
+    // A partial stream on a third input does not settle either overflow.
+    const partial = guard({ ...pressureRequest, messages: [{ role: 'user', content: '短消息' }] },
+      () => (async function* () {
+        yield { type: 'text-delta', text: '部分回答' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })())
+    await partial.next()
+    await partial.return()
+    await assert.rejects(pressureDispatch(structuredClone(pressureRequest)), /超限/)
+    await assert.rejects(pressureDispatch({ ...pressureRequest, messages: [] }), /超限/)
+    assert.equal(attempts, 2)
+    const overlapping = { ...pressureRequest, messages: [{ role: 'user', content: '并行输入' }] }
+    const openStream = (request, code) => guard(request, () => (async function* () {
+      attempts++
+      yield { type: 'text-delta', text: '片段' }
+      yield { type: 'finish', reason: { kind: 'error', failure: { code } } }
+    })())
+    const firstStream = openStream(overlapping, 'CONTEXT_WINDOW_EXCEEDED')
+    const secondStream = openStream({ ...overlapping, provider: 'backup' }, 'TIMEOUT')
+    await firstStream.next()
+    await secondStream.next()
+    assert.equal((await firstStream.next()).value.reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
+    assert.equal((await secondStream.next()).value.reason.failure.code, 'TIMEOUT')
+    await firstStream.next()
+    await secondStream.next()
+    await assert.rejects(pressureDispatch(structuredClone(overlapping)), /超限/)
+    assert.equal(attempts, 4)
+    llm.transportAdmission = {
+      protocol: 'dsh.transport-admission/2',
+      bind(request, admit) {
+        guards.set(request, admit)
+        return () => guards.delete(request)
+      },
+    }
+    const admitted = (await profile.call('/host-doctor', {})).body.memoryTransport
+    assert.equal(admitted.mode, 'per-attempt')
+    assert.equal(admitted.protocol, 'dsh.transport-admission/2')
+    assert.equal((await profile.call('/panel')).body.memoryTransport, 'per-attempt')
+    const gate = llm.transportAdmission
+    delete llm.transportAdmission
+    assert.equal((await profile.call('/panel')).body.memoryTransport, 'local-only')
+    llm.transportAdmission = gate
+    const localReceipt = await profile.call('/injection?session=' + agent.id + '&turn=0')
+    assert.equal(localReceipt.body.injection.items[0].useStage, 'local')
+    const switched = await assemble(1, { provider: 'other', model: 'test' })
+    assert.ok(JSON.stringify(switched).includes(text))
+    await assert.rejects(dispatch(switched).next(), { code: 'E_FINAL_CHECK' })
+    const replaced = await assemble(2, { provider: 'fixture', model: 'test' })
+    llm.transportAdmission = { ...llm.transportAdmission }
+    await assert.rejects(dispatch(replaced).next(), { code: 'E_FINAL_CHECK' })
+    const differentModel = await assemble(3, { provider: 'fixture', model: 'alternate' })
+    await assert.rejects(dispatch(differentModel).next(), { code: 'E_FINAL_CHECK' })
+    assert.equal(sent, 0)
+    // Reassembling the same memories creates a new receipt, not a shorter prompt.
+    const overflowRoute = { provider: 'fixture', model: 'overflow' }
+    let overflowDeliveries = 0
+    const overflowWithMemory = async turn => {
+      const messages = await assemble(turn, overflowRoute)
+      assert.ok(JSON.stringify(messages).includes(text))
+      const request = Object.freeze({ ...overflowRoute, sessionId: agent.id, messages })
+      const effective = Object.freeze({ ...request, messages: freezeData(structuredClone(messages)) })
+      const stream = guard(request, () => (async function* () {
+        guards.get(request)({ id: 'long', request, effective, accept() { overflowDeliveries++; return true } })
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED' } } }
+      })())
+      await Array.fromAsync(stream)
+      assert.equal(guards.has(request), false)
+    }
+    await overflowWithMemory(26)
+    await assert.rejects(overflowWithMemory(27), /超限/)
+    assert.equal(overflowDeliveries, 1)
+    const blockedReceipt = (await profile.call('/injection?session=' + agent.id + '&turn=27')).body.injection
+    assert.deepEqual(blockedReceipt.delivery, { accepted: 0, rejected: 0, unknown: 0 })
+    // After llm/stream preflight the adapter can still queue this request.
+    // A project change on another connection invalidates that exact step.
+    ensureProject(writer, { projectId: 'dispatch-project', canonicalName: '交付时项目' })
+    const bind = id => bindSession(writer, { projectId: 'dispatch-project', bindingId: id,
+      grantGeneration: 'grant-' + id, platform: 'desktop', sessionRef: agent.id })
+    const queued = async (turn, change) => {
+      const messages = await assemble(turn, { provider: 'fixture', model: 'test' })
+      assert.ok(JSON.stringify(messages).includes(text))
+      const request = Object.freeze({ provider: 'fixture', model: 'test', sessionId: agent.id, messages })
+      const effective = Object.freeze({ ...request, messages: freezeData(structuredClone(messages)) })
+      let delivered = 0
+      const stream = guard(request, () => (async function* () {
+        change()
+        guards.get(request)({ id: 'queued', request, effective, accept() { delivered++; return true } })
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })())
+      await assert.rejects(stream.next(), { code: 'E_FINAL_CHECK' })
+      assert.equal(delivered, 0)
+    }
+    await queued(28, () => {
+      bind('temporary-project')
+      assert.ok(unbindSession(writer, { bindingId: 'temporary-project' }))
+    })
+    await queued(30, () => bind('project-1'))
+    await queued(31, () => {
+      assert.ok(unbindSession(writer, { bindingId: 'project-1' }))
+      bind('project-2')
+    })
+    await queued(32, () => saveCheckpoint(writer, {
+      projectId: 'dispatch-project', bindingId: 'project-2', branchKey: 'feature/queued',
+      mode: 'manual', requestId: 'switch-branch', fromSeq: 1, toSeq: 1,
+      algorithmVersion: 'manual-v1', digest: { bodyJson: '{}' },
+      revision: { generator: 'manual-v1', currentGoal: '切换到新分支', confidence: 'medium' },
+    }))
+    await queued(33, () => {
+      for (const [seq, branchKey] of [[2, 'temporary'], [3, 'feature/queued']]) {
+        saveCheckpoint(writer, {
+          projectId: 'dispatch-project', bindingId: 'project-2', branchKey,
+          mode: 'manual', requestId: 'reselect-' + seq, fromSeq: seq, toSeq: seq,
+          algorithmVersion: 'manual-v1', digest: { bodyJson: '{}' },
+          revision: { generator: 'manual-v1', currentGoal: '切换分支后返回原分支', confidence: 'medium' },
+        })
+      }
+    })
+    await queued(34, () => assert.ok(unbindSession(writer, { bindingId: 'project-2' })))
+    const results = []
+    for (const [index, scenario] of ['stop', 'error', 'truncated', 'partial', 'aborted', 'denied-retry',
+      'unmapped-retry', 'mapped-retry', 'stale-text', 'stale-finish', 'split', 'unauthorized'].entries()) {
+      const turn = 40 + index
+      const proof = new WeakMap()
+      const abort = new AbortController()
+      const mapped = ['mapped-retry', 'stale-text', 'stale-finish', 'split', 'unauthorized'].includes(scenario)
+      if (mapped) llm.transportAdmission.attemptFor = (_, chunk) => proof.get(chunk)
+      const messages = await assemble(turn, { provider: 'fixture', model: 'test' })
+      const request = Object.freeze({ provider: 'fixture', model: 'test', sessionId: agent.id, messages, signal: abort.signal })
+      const effective = Object.freeze({ ...request, messages: freezeData(structuredClone(messages)) })
+      const source = guard(request, () => (async function* () {
+        const attempt = id => guards.get(request)({ id, request, effective, accept: () => true })
+        attempt('one')
+        if (scenario === 'denied-retry') assert.throws(() => attempt('one'), { code: 'E_FINAL_CHECK' })
+        if (mapped || scenario === 'unmapped-retry') attempt('two')
+        const delta = { type: 'text-delta', text: '回复', attemptId: 'two' }
+        if (scenario !== 'unauthorized') proof.set(delta, scenario === 'stale-text' ? 'one' : 'two')
+        yield delta
+        if (scenario === 'partial') return
+        if (scenario === 'aborted') abort.abort()
+        if (scenario === 'split') attempt('three')
+        const kind = scenario === 'error' ? 'error' : scenario === 'truncated' ? 'max-tokens' : 'stop'
+        const finish = { type: 'finish', reason: { kind } }
+        proof.set(finish, scenario === 'stale-finish' ? 'one' : scenario === 'split' ? 'three' : 'two')
+        yield finish
+      })())
+      const chunks = await Array.fromAsync(source)
+      assert.equal(chunks.length, scenario === 'partial' ? 1 : 2)
+      const count = writer.get(`SELECT count(*) n FROM recall_use_events e JOIN recall_runs r USING (run_id)
+        WHERE r.session_ref=? AND r.turn=? AND e.kind='response'`, [agent.id, turn]).n
+      const receipt = (await profile.call('/injection?session=' + agent.id + '&turn=' + turn)).body.injection
+      const twice = mapped || scenario === 'unmapped-retry'
+      const accepted = scenario === 'split' ? 3 : twice ? 2 : 1
+      const rejected = scenario === 'denied-retry' ? 1 : 0
+      assert.deepEqual(receipt.delivery, { accepted, rejected, unknown: 0 }, scenario)
+      assert.equal(receipt.items[0].useStage, count ? 'response' : 'sent', scenario)
+      if (count) results.push([scenario, count])
+    }
+    delete llm.transportAdmission.attemptFor
+    assert.deepEqual(results, [['stop', 1], ['mapped-retry', 1]])
+    const first = await assemble(4, { provider: 'fixture', model: 'test' })
     assert.ok(JSON.stringify(first).includes(text), 'trusted pre-step must inject external evidence')
     const allowed = dispatch(first)
     await allowed.next()
-    await allowed.return()
+    assert.equal((await allowed.next()).value.reason.kind, 'stop')
+    assert.equal((await allowed.next()).done, true)
     assert.equal(sent, 1)
-    const frozen = await assemble(2)
+    const frozen = await assemble(5)
     assert.ok(JSON.stringify(frozen).includes(text))
     InjectionManifestStore.prototype.markVerified = function (id) {
       const result = mark.call(this, id)
@@ -498,7 +786,7 @@ try {
     await assert.rejects(dispatch(frozen).next(), { code: 'E_FINAL_CHECK' })
     assert.ok(erased)
     assert.equal(sent, 1)
-    const clean = await assemble(3)
+    const clean = await assemble(6)
     assert.ok(!JSON.stringify(clean).includes(text))
     await dispatch(clean).next()
     assert.equal(sent, 2)

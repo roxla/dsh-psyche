@@ -19,6 +19,47 @@
  *   - DG-09 聚合结果里不得出现令牌、密钥等凭证。
  */
 
+import { qqAccountOfSession, qqTargetOf, sameQqAccessProof, type QqBridge } from './qq-bridge.js'
+
+type DigestBridge = Pick<QqBridge, 'accessProof'>
+type DigestView = {
+  status: string
+  pendingTurns: number | null
+  blockingReason: string | null
+  lastPlanAt: string
+}
+
+/** 只保留一份视图。凭据和绑定信息留在闭包中，读时重新核验。 */
+export function createQqDigestPlanView() {
+  type Allowed = (bindingId: string, sessionRef: string) => boolean
+  let current: ((bridge: DigestBridge | null, allowed: Allowed) => DigestView | null) | null = null
+  return {
+    clear() { current = null },
+    remember(bridge: DigestBridge | null, bindingId: string, sessionRef: string, fields: DigestView) {
+      current = null
+      const account = qqAccountOfSession(sessionRef)
+      const target = qqTargetOf(sessionRef)
+      if (!bridge || !account || !target) return
+      const proof = bridge.accessProof(target)
+      if (!proof || proof.accountId !== account) return
+      const { status, pendingTurns, blockingReason, lastPlanAt } = fields
+      current = (live, allowed) => live === bridge && allowed(bindingId, sessionRef) &&
+        sameQqAccessProof(live.accessProof(target), proof)
+        ? { status, pendingTurns, blockingReason, lastPlanAt } : null
+    },
+    read(bridge: DigestBridge | null, allowed: Allowed) {
+      try {
+        const result = current?.(bridge, allowed) ?? null
+        if (result === null) current = null
+        return result
+      } catch {
+        current = null
+        return null
+      }
+    },
+  }
+}
+
 export type QqSummaryState = 'ok' | 'warn' | 'unavailable'
 
 /** 口径：累计（本进程启动以来）还是当前值（此刻的面）。 */
@@ -341,10 +382,10 @@ export function collectQqDiagnosticSummary(sources: QqSummarySources): QqSummary
       state: !wired ? 'warn' : blocked ? 'warn' : digest.status === 'ready' ? 'ok' : 'warn',
       source: '实际规划结果、blocking 与执行状态',
       window: 'cumulative',
-      summary: !wired
-        ? '规划可用，生产执行接线未完成（C2-2D 待实施）'
-        : blocked
-          ? `受阻：${digest.blockingReason}`
+      summary: blocked
+        ? `受阻：${digest.blockingReason}`
+        : !wired
+          ? '规划可用，生产执行接线未完成（C2-2D 待实施）'
           : `状态 ${digest.status ?? '未知'}`,
       items: [
         { label: '待摘要轮数', value: numberText(digest.pendingTurns) },

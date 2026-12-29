@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 
@@ -39,6 +40,12 @@ export function retireRestoredAuthorizations(dataDir: string, version: number, n
     } else {
       // Schema v7 predates revocation. Expire outstanding grants before the normal upgrade.
       db.prepare('UPDATE disclosure_grants SET expires_at=? WHERE used_at IS NULL').run(new Date(0).toISOString())
+    }
+    // A snapshot cannot prove whether a saved handoff has already been consumed.
+    if (db.prepare("SELECT 1 FROM operations WHERE tool IN ('continuation-save','continuation-policy') LIMIT 1").get()) {
+      const at = now.toISOString()
+      db.prepare(`INSERT INTO operations(op_id,persona_id,tool,args_hash,status,source,created_at,finished_at)
+        VALUES(?, 'main', 'continuation-reset', '', 'ok', 'system:restore', ?, ?)`).run('resume-reset:' + randomUUID(), at, at)
     }
     retireRestoredDeliveries(db, version, now)
     if (version >= 51) {

@@ -27,6 +27,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { resumeDigestOnStartup } from '../dist/lib/digest-resume.js'
 import { migrate, openDatabase } from '../packages/core/dist/adapter.js'
 import {
   DIGEST_RANGE_VERSION,
@@ -169,6 +170,7 @@ try {
     [THRESHOLD_BINDING, THRESHOLD_SESSION],
     [TINY_BINDING, TINY_SESSION],
     [HANDOFF_BINDING, HANDOFF_SESSION],
+    ['bind_hidden_request', 'sess-hidden-request'],
   ] as const) {
     db.run(
       `INSERT INTO project_session_bindings (
@@ -420,6 +422,73 @@ try {
     const next = plan(HANDOFF_BINDING, HANDOFF_SESSION)
     assert.equal(next.status, 'ready', '补上水位后可以继续排下一批')
     assert.equal(next.job?.fromSeq, 9)
+  })
+
+  await test('G10 派发未决：定位首个缺口，重启只报数量，后八轮不覆盖原作业', () => {
+    const bindingId = 'bind_hidden_request'
+    const session = 'sess-hidden-request'
+    seedTurns(session, 1, 8, 'hidden')
+    const first = plan(bindingId, session)
+    assert.ok(first.job)
+    db.run(`UPDATE digest_jobs SET status='failed', attempts=1, error_code='digest-dispatch-unresolved',
+            finished_at=? WHERE job_id=?`, [iso, first.job.jobId])
+    seedTurns(session, 9, 16, 'hidden')
+    const next = plan(bindingId, session)
+    assert.equal(next.status, 'blocked-by-uncommitted-range')
+    assert.equal(next.blockedBy?.jobId, first.job.jobId)
+    assert.equal(next.blockedBy?.dispatchUnresolved, true)
+    assert.equal(next.blockedBy?.fromConsumptionSeq, 1)
+    assert.equal(next.blockedBy?.toConsumptionSeq, 8)
+    assert.equal(next.pendingTurns, 8)
+    const logs: string[] = []
+    const resume = (allowed: boolean) => resumeDigestOnStartup({
+      db, now: NOW, allowBinding: b => allowed && b.bindingId === bindingId, log: line => logs.push(line),
+    })
+    assert.equal(resume(false)?.unresolvedDispatches, 0)
+    assert.equal(logs.some(line => line.includes('摘要派发结果待核对')), false)
+    assert.equal(resume(true)?.unresolvedDispatches, 1)
+    const warnings = logs.filter(line => line.includes('摘要派发结果待核对'))
+    assert.equal(warnings.length, 1)
+    assert.doesNotMatch(warnings[0], /bind_hidden_request|sess-hidden-request|第 1 轮/)
+    assert.equal(warnings[0].includes(first.job.jobId), false)
+    assert.equal(bindingWatermark(bindingId), 0)
+    assert.equal(db.get<{ n: number }>('SELECT count(*) AS n FROM digest_jobs WHERE binding_id=?', [bindingId])?.n, 1)
+  })
+
+  await test('G11 无归属响应同样待核对，普通失败不得误报已派发', () => {
+    const bindingId = 'bind_hidden_request'
+    const session = 'sess-hidden-request'
+    const code = (value: string) => db.run(
+      "UPDATE digest_jobs SET error_code=? WHERE binding_id=? AND status='failed'", [value, bindingId],
+    )
+    assert.equal(code('digest-response-unattributed').changes, 1)
+    assert.equal(plan(bindingId, session).blockedBy?.dispatchUnresolved, true)
+    assert.equal(code('digest-summary-invalid').changes, 1)
+    const ordinary = plan(bindingId, session)
+    assert.equal(ordinary.status, 'blocked-by-uncommitted-range')
+    assert.equal(ordinary.blockedBy?.dispatchUnresolved, undefined)
+    assert.equal(ordinary.job, null)
+    assert.equal(bindingWatermark(bindingId), 0)
+  })
+
+  await test('G12 首段普通失败不掩盖同绑定后段待核，按绑定计数且不越过水位', () => {
+    const bindingId = 'bind_hidden_request'
+    const session = 'sess-hidden-request'
+    const resume = (allowed: boolean) => resumeDigestOnStartup({
+      db, now: NOW, allowBinding: b => allowed && b.bindingId === bindingId, log() {},
+    })
+    assert.equal(resume(true)?.unresolvedDispatches, 0)
+    db.run(`INSERT INTO digest_jobs (job_id,binding_id,from_seq,to_seq,from_consumption_seq,to_consumption_seq,
+      algorithm_version,status,attempts,error_code,created_at,updated_at,mode)
+      VALUES ('later-orphan',?,9,16,9,16,?,'failed',1,'digest-response-unattributed',?,?,'range')`,
+      [bindingId, DIGEST_RANGE_VERSION, iso, iso])
+    assert.equal(resume(false)?.unresolvedDispatches, 0)
+    for (let i = 0; i < 2; i++) {
+      assert.equal(resume(true)?.unresolvedDispatches, 1)
+      assert.equal(plan(bindingId, session).blockedBy?.dispatchUnresolved, undefined)
+      assert.equal(bindingWatermark(bindingId), 0)
+      assert.equal(db.get<{ n: number }>('SELECT count(*) AS n FROM digest_jobs WHERE binding_id=?', [bindingId])?.n, 2)
+    }
   })
 
   console.log(`\n[digest-watermark-gap] ${passed} 通过 / ${failed} 失败`)

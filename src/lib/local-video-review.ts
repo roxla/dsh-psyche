@@ -6,7 +6,7 @@ import { videoPackageAvailable, intervalCoverage, localVideoFile, fileLimit, LOC
   type LocalVideoInfo } from './local-video-engine.js'
 import { selectVideoCandidate, type VideoInterest } from './video-interest.js'
 import { pickLocalMedia, pickVideoCandidates } from './voice-reference-picker.js'
-import { availableLocalVoiceOperation, transcribeEcosystemVoice, VOICE_TRANSCRIBE_OPERATION } from './ecosystem-voice.js'
+import { localVoiceOperation, transcribeEcosystemVoice, VOICE_TRANSCRIBE_OPERATION } from './ecosystem-voice.js'
 import type { EcosystemRuntime } from './ecosystem-runtime.js'
 import type { RunBudgetedActivity } from 'dsh-psyche-core'
 import { VIDEO_QUESTION_LIMIT, type createVideoDiscussion } from './video-discussion.js'
@@ -110,7 +110,7 @@ export class LocalVideoReview {
   readonly #discussion?: ReturnType<typeof createVideoDiscussion>
   readonly #browsing?: Browsing
   // Keep capability bindings out of the serialized observation and transcript.
-  readonly #permits = new WeakMap<Transcript, { id: string; instanceId: string; signal: AbortSignal }>()
+  readonly #permits = new WeakMap<Transcript, { id: string; instanceId: string; revision: number; signal: AbortSignal }>()
   readonly #receipts = new WeakMap<object, { token:string; transcripts:Transcript[]; subtitleId?:string }>()
   #review: Review | null = null
   #work: Promise<unknown> | null = null
@@ -196,7 +196,7 @@ export class LocalVideoReview {
     const transcript = [...review.transcripts.values()].find(t => t.transcriptId === transcriptId)
     const permit = transcript && this.#permits.get(transcript)
     if (!transcript || !permit || permit.signal.aborted ||
-        !availableLocalVoiceOperation(this.#runtime, permit.id, permit.instanceId, VOICE_TRANSCRIBE_OPERATION)) {
+        localVoiceOperation(this.#runtime, permit.id, permit.instanceId, VOICE_TRANSCRIBE_OPERATION)?.revision !== permit.revision) {
       throw new Error('ECOSYSTEM_VIDEO_TRANSCRIPT_UNAVAILABLE')
     }
     return { transcript, signal: permit.signal }
@@ -352,11 +352,14 @@ export class LocalVideoReview {
         typeof recognizer !== 'string' || !recognizer.trim() || recognizer.length > 200 || recognizer.includes('\0')) {
       throw new Error('ECOSYSTEM_VIDEO_INVALID_REQUEST')
     }
-    if (!availableLocalVoiceOperation(this.#runtime, id, instanceId, VOICE_TRANSCRIBE_OPERATION)) throw new Error('ECOSYSTEM_VOICE_UNAVAILABLE')
+    const revision = localVoiceOperation(this.#runtime, id, instanceId, VOICE_TRANSCRIBE_OPERATION)?.revision
+    if (revision === undefined || (body.voiceRevision !== undefined && body.voiceRevision !== revision)) {
+      throw new Error('ECOSYSTEM_VOICE_UNAVAILABLE')
+    }
     const engine = this.#engine
     const startTimeMs = metadata.startTimeMs
     if (startTimeMs === null) throw new Error('ECOSYSTEM_VIDEO_TIMESTAMP_UNCERTAIN')
-    const key = JSON.stringify([fromMs, toMs, id, instanceId, recognizer])
+    const key = JSON.stringify([fromMs, toMs, id, instanceId, revision, recognizer])
     const pending = this.#pending
     if (pending?.kind === 'speech' && pending.review === review && pending.key === key &&
         !pending.lifetime.aborted && !pending.stop.signal.aborted) {
@@ -365,7 +368,7 @@ export class LocalVideoReview {
     if (this.#work) throw new Error('ECOSYSTEM_VIDEO_BUSY')
     const existing = review.transcripts.get(key)
     if (!existing && review.transcripts.size >= speechLimit) throw new Error('ECOSYSTEM_VIDEO_TRANSCRIPT_LIMIT')
-    const lifetime = this.#runtime.mediaLifetime(id, instanceId)
+    const lifetime = this.#runtime.mediaLifetime(id, instanceId, revision)
     const stop = new AbortController()
     const signal = AbortSignal.any([review.controller.signal, lifetime, stop.signal, AbortSignal.timeout(45_000)])
     const work = (async () => {
@@ -373,20 +376,18 @@ export class LocalVideoReview {
       this.#owned(owner, token)
       signal.throwIfAborted()
       if (existing) {
-        if (!availableLocalVoiceOperation(this.#runtime, id, instanceId, VOICE_TRANSCRIBE_OPERATION)) {
-          throw new Error('ECOSYSTEM_VOICE_UNAVAILABLE')
-        }
         this.#requireTranscript(review, existing.transcriptId)
         return existing
       }
       const audio = await this.#budget('video-audio', signal, () => engine.speech(source.path, fromMs, toMs, startTimeMs, signal))
       try {
+        signal.throwIfAborted()
         if (audio.fromMs < fromMs - 1 || audio.fromMs + audio.durationMs > toMs + 2) throw new Error('ECOSYSTEM_VIDEO_TIMESTAMP_UNCERTAIN')
         const recognized = await transcribeEcosystemVoice(this.#runtime, id, instanceId, audio.wave, recognizer, signal)
         if (recognized.durationMs !== audio.durationMs) throw new Error('ECOSYSTEM_VIDEO_TIMESTAMP_UNCERTAIN')
         await checkSource(source, signal)
         this.#owned(owner, token)
-        if (!availableLocalVoiceOperation(this.#runtime, id, instanceId, VOICE_TRANSCRIBE_OPERATION)) {
+        if (localVoiceOperation(this.#runtime, id, instanceId, VOICE_TRANSCRIBE_OPERATION)?.revision !== revision) {
           throw new Error('ECOSYSTEM_VOICE_UNAVAILABLE')
         }
         const { text, recognizer: engineName, segments } = recognized
@@ -394,7 +395,7 @@ export class LocalVideoReview {
           requestedFromMs: fromMs, requestedToMs: toMs, fromMs: audio.fromMs,
           toMs: audio.fromMs + audio.durationMs, segments: segments.map(segment => ({ ...segment, startMs: segment.startMs + audio.fromMs })) }
         signal.throwIfAborted()
-        this.#permits.set(transcript, { id, instanceId, signal: lifetime })
+        this.#permits.set(transcript, { id, instanceId, revision, signal: lifetime })
         lifetime.addEventListener('abort', () => {
           const current = review.transcripts.get(key)
           if (current && this.#permits.get(current)?.signal === lifetime) review.transcripts.delete(key)

@@ -94,7 +94,7 @@ function playbackSamples(spans: PlayedWindow[], frames: LocalVideoImageView[]) {
   return samples
 }
 
-function LocalVideoSection({ voice }: { voice: { id: string; instanceId: string } | null }): any {
+function LocalVideoSection({ voice }: { voice: { id: string; instanceId: string; voiceRevision: number } | null }): any {
   const [minutes, setMinutes] = React.useState(5)
   const [sampleMidpoint, setSampleMidpoint] = React.useState(false)
   const [interest, setInterest] = React.useState(null as LocalVideoInterest | null)
@@ -275,7 +275,7 @@ function LocalVideoSection({ voice }: { voice: { id: string; instanceId: string 
       }
     }
     return () => requests.abort()
-  }, [voice?.id, voice?.instanceId])
+  }, [voice?.id, voice?.instanceId, voice?.voiceRevision])
   React.useEffect(() => {
     if (!view) return
     const timer = browser.setTimeout(() => {
@@ -404,7 +404,7 @@ function LocalVideoSection({ voice }: { voice: { id: string; instanceId: string 
     setMessage('')
     void postLocalAdminJson('/api/psyche/ecosystem', { action: 'voice-recognizers', ...voice }, voiceRequests.current?.signal).then(result => {
       if (!current() || voiceEpoch.current !== epoch) return
-      if (!result.recognizers.length) return recognizerUnavailable()
+      if (result.voiceRevision !== voice.voiceRevision || !result.recognizers.length) return recognizerUnavailable()
       setLanguages(result.recognizers)
       const preferred = result.recognizers.find((item: VoiceRecognizerView) => item.culture === 'zh-CN') ?? result.recognizers[0]
       setLanguage(preferred.name)

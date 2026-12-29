@@ -63,6 +63,8 @@ function UsageSpendTab(props: { stamp: number }): any {
   const invalidRange = hours === -2 && from && to && from > to
   const costs = data.ledger?.pricedTotals ?? []
   const recordedCalls = totals.calls + (data.unavailableCalls ?? 0)
+  const unverifiedZeros = data.ledger?.unverifiedZeros ?? 0
+  const missingReceipts = (data.unavailableCalls ?? 0) - unverifiedZeros
   const costText = (amount: number, count: number | undefined) => count === 0 ? (costs.length > 1 ? '—' : '未知') : moneyText(amount, symbol)
   const priceTotals = data.ledger ? costs.map(entry => `${moneyText(entry.total, entry.symbol)} ${entry.currency}`).join(' · ') || (recordedCalls ? '未知' : '—')
     : moneyText(totals.cost.total, symbol)
@@ -125,7 +127,8 @@ function UsageSpendTab(props: { stamp: number }): any {
     'div',
     { style: { display: 'flex', flexWrap: 'wrap', gap: 14, color: MUTED, fontSize: 12 } },
     h('span', null, `归属于心灵的模型调用 ${recordedCalls} 次`),
-    data.unavailableCalls ? h('span', null, `${data.unavailableCalls} 次缺少用量回执`) : null,
+    missingReceipts > 0 ? h('span', null, `${missingReceipts} 次缺少用量回执`) : null,
+    unverifiedZeros ? h('span', null, `${unverifiedZeros} 次宿主 0/0 待核实`) : null,
     costs.length > 1 ? h('span', null, `分时和用途金额仅统计 ${totals.cost.currency}，分类金额按币种列出。`) : null,
     data.unpricedCalls ? h('span', null, `${data.unpricedCalls} 次价格未知`) : null,
     data.ledger?.pendingReceipts ? h('span', null, `${data.ledger.pendingReceipts} 笔用量待结算，未计入合计`) : null,
@@ -136,7 +139,8 @@ function UsageSpendTab(props: { stamp: number }): any {
   const emptyState =
     totals.calls === 0
       ? card(
-          data.unavailableCalls ? '已有模型调用，缺少用量回执'
+          unverifiedZeros ? '已有模型调用，用量待核实'
+            : data.unavailableCalls ? '已有模型调用，缺少用量回执'
             : data.ledger?.pendingReceipts ? '用量回执尚未结算'
             : data.ledger?.unconfirmedDispatches ? '等待确认模型调用' : '还没有心灵自己的消耗',
           h(

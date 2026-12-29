@@ -24,6 +24,7 @@ import { PREFIX, newId } from './ids.js'
 import { andMemoryActive } from './memory-hygiene.js'
 import { sameScopeEvidenceActive } from './derived-access.js'
 import { desktopExpressionSources, stableExpression } from './expression-preference.js'
+import { growthRenewalAllowed, independentAfterWithdrawal } from './growth-renewal.js'
 import { isGrowthCandidateWorthy } from './growth-candidate-filter.js'
 
 export type GrowthReflectionStatus =
@@ -60,13 +61,14 @@ export interface ReflectGrowthResult {
   reflectionId: string | null
   candidates: number
   reason?: string
-  /** 仅 `below_batch` 时给出：这个会话最早何时够条件再跑。 */
+  /** 未达门槛或配额延期时的下一可用时间。 */
   nextEligibleAt?: string
 }
 
 interface SourceRow {
   source_id: string
   channel: string
+  platform: string
   room_id: string | null
   sender_contact_id: string | null
   independence_key: string | null
@@ -98,6 +100,22 @@ interface ReflectionRow {
 const DAY_MS = 86_400_000
 const DEFAULT_TIMEOUT_MS = 120_000
 const PERSONA = 'main'
+
+/** An Owner withdrawal is purpose-specific and survives replay of an older snapshot. */
+export function revokeGrowthSource(db: Db, sourceId: string, actor: string): boolean {
+  if (!sourceId || sourceId.length > 256 || !actor.startsWith('host:owner:')) throw new Error('E_GROWTH_DENIED')
+  return db.transaction(() => {
+    if (!db.get("SELECT 1 FROM sources WHERE persona_id='main' AND source_id=?", [sourceId])) return false
+    const id = 'growth-revoke:' + sourceId
+    const now = new Date().toISOString()
+    db.run(`INSERT INTO operations(op_id,persona_id,tool,args_hash,status,source,created_at,finished_at)
+      VALUES(?,'main','growth-revoke',?,'ok',?,?,?) ON CONFLICT(op_id) DO NOTHING`,
+      [id, sha256(sourceId), actor, now, now])
+    if (!db.get(`SELECT 1 FROM operations WHERE op_id=? AND persona_id='main'
+        AND tool='growth-revoke' AND status='ok'`, [id])) throw new Error('E_GROWTH_REVOKE_CONFLICT')
+    return true
+  }, { important: true })
+}
 
 /** scope 计算：与 fts.ts 的可见性口径一致（private→contact，group→room，其余→personal）。 */
 function scopeOf(source: SourceRow): string | null {
@@ -183,9 +201,9 @@ export function recoverStaleReflections(db: Db, options: ReflectGrowthOptions = 
     .prepare(
       `UPDATE growth_reflections
           SET status='failed', error_reason='evaluation_timeout', finished_at=?, updated_at=?
-        WHERE status='evaluating' AND started_at < ?`,
+        WHERE persona_id=? AND status='evaluating' AND started_at < ?`,
     )
-    .run(nowText, nowText, cutoff)
+    .run(nowText, nowText, options.personaId ?? PERSONA, cutoff)
   return Number(info.changes)
 }
 
@@ -218,7 +236,7 @@ export function reflectGrowthCandidates(db: Db, options: ReflectGrowthOptions = 
   return db.transaction((): ReflectGrowthResult => {
     const pending = db
       .all<SourceRow>(
-        `SELECT s.source_id, s.channel, s.room_id, s.sender_contact_id,
+        `SELECT s.source_id, s.channel, s.platform, s.room_id, s.sender_contact_id,
                 s.independence_key, s.activity_window_key, s.session_ref, s.created_at
            FROM sources s
           WHERE s.persona_id=? AND s.origin IN ('user','external')
@@ -226,17 +244,22 @@ export function reflectGrowthCandidates(db: Db, options: ReflectGrowthOptions = 
               SELECT 1 FROM growth_reflection_processed_sources p
                WHERE p.persona_id=? AND p.source_id=s.source_id
             )
+            AND (s.origin <> 'external' OR EXISTS (
+              SELECT 1 FROM artifact_evidence e JOIN artifact_revisions r
+                ON r.artifact_id=e.artifact_id AND r.revision=e.revision
+              JOIN artifacts a ON a.artifact_id=r.artifact_id
+              WHERE e.source_id=s.source_id AND a.persona_id=s.persona_id AND r.state='active'
+                AND (a.kind='fact' OR (a.kind='stance' AND r.revision>1))
+                AND r.revision=(SELECT MAX(h.revision) FROM artifact_revisions h WHERE h.artifact_id=r.artifact_id)
+                ${andMemoryActive('a')}
+            ))
+            AND ${sameScopeEvidenceActive('s', 'growth')}
           ORDER BY s.created_at ASC, s.rowid ASC`,
         [personaId, personaId],
       )
       .map((row) => ({ ...row, contact_key: contactKeyOf(row) }) as PendingSource)
 
-    if (pending.length === 0) return { status: 'no_source', reflectionId: null, candidates: 0 }
-
     const bound = pending.filter((source) => source.contact_key !== 'unbound')
-    if (bound.length === 0) {
-      return { status: 'no_source', reflectionId: null, candidates: 0, reason: 'unbound_identity' }
-    }
 
     // 已有未完成的另一个反思：避免同一轮重叠写，下一轮再处理。
     const inFlight = db.get<{ reflection_id: string }>(
@@ -248,152 +271,91 @@ export function reflectGrowthCandidates(db: Db, options: ReflectGrowthOptions = 
       return { status: 'deduplicated', reflectionId: inFlight.reflection_id, candidates: 0, reason: 'in_flight' }
     }
 
-    const skipped = db.get<ReflectionRow>(
+    // Reserve each unfinished snapshot before grouping new material. A second
+    // trigger in the same window must not claim a superset under a new key.
+    const retries = db.all<ReflectionRow>(
       `SELECT reflection_id, trigger_key, status, source_ids, next_eligible_at
-         FROM growth_reflections
-        WHERE persona_id=? AND status='skipped_budget'
-          AND (next_eligible_at IS NULL OR next_eligible_at <= ?)
-        ORDER BY created_at ASC LIMIT 1`,
-      [personaId, nowText],
-    )
-
-    let effective: PendingSource[]
-    let reflectionId: string
-    let triggerKey: string
-    let existing: ReflectionRow | null
-
-    if (skipped) {
-      // 只重试原始集合；预算窗口内新增的 Source 不并入旧任务。
-      const original = new Set(parseSourceIds(skipped.source_ids))
-      effective = bound.filter((source) => original.has(source.source_id))
-      reflectionId = skipped.reflection_id
-      triggerKey = skipped.trigger_key
-      existing = skipped
-      if (effective.length === 0) {
-        db.prepare(
-          `UPDATE growth_reflections
-              SET status='no_change', finished_at=?, error_reason='sources_consumed', updated_at=?
-            WHERE reflection_id=?`,
-        ).run(nowText, nowText, reflectionId)
-        return { status: 'no_change', reflectionId, candidates: 0, reason: 'sources_consumed' }
+         FROM growth_reflections WHERE persona_id=? AND status IN ('skipped_budget','failed')
+         ORDER BY created_at, rowid`, [personaId])
+    const available = new Map(bound.map(source => [source.source_id, source]))
+    const batches: { sources: PendingSource[]; previous?: ReflectionRow }[] = []
+    for (const previous of retries) {
+      const sources: PendingSource[] = []
+      for (const id of parseSourceIds(previous.source_ids)) {
+        const source = available.get(id)
+        if (!source) continue
+        available.delete(id)
+        sources.push(source)
       }
-    } else {
-      // 新任务先分组：不同会话、不同联系人的消息不能凑成同一批，否则会把甲说的话
-      // 提炼成关于乙的结论。分组键复用已有绑定字段，不引入新的批组引擎。
-      const groups = new Map<string, PendingSource[]>()
-      for (const source of bound) {
-        const key = `${source.channel}|${source.contact_key}|${source.session_ref ?? ''}`
-        const list = groups.get(key)
-        if (list === undefined) groups.set(key, [source])
-        else list.push(source)
+      if (sources.length) {
+        sources.sort((a, b) => a.created_at.localeCompare(b.created_at))
+        batches.push({ sources, previous })
+      } else {
+        db.run(`UPDATE growth_reflections SET status='no_change', finished_at=?, updated_at=?,
+          error_reason='sources_consumed', next_eligible_at=NULL WHERE reflection_id=?`,
+          [nowText, nowText, previous.reflection_id])
       }
-      const minBatch = options.minBatch ?? 3
-      const maxWaitMs = (options.maxWaitHours ?? 24) * 3_600_000
-      const nowMs = now.getTime()
-      let chosen: PendingSource[] | null = null
-      let chosenOldest = Number.POSITIVE_INFINITY
-      // 先找已攒够门槛的组；都达标时取等待最久的那组。
-      for (const list of groups.values()) {
-        if (list.length < minBatch) continue
-        const oldest = Date.parse(list[0]?.created_at ?? '')
-        if (Number.isFinite(oldest) && oldest < chosenOldest) {
-          chosen = list
-          chosenOldest = oldest
-        }
-      }
-      // 都不够：只有最老一条已经等够 maxWaitHours 才放行，避免冷会话被饿死。
-      if (chosen === null) {
-        for (const list of groups.values()) {
-          const oldest = Date.parse(list[0]?.created_at ?? '')
-          if (Number.isFinite(oldest) && nowMs - oldest >= maxWaitMs && oldest < chosenOldest) {
-            chosen = list
-            chosenOldest = oldest
-          }
-        }
-      }
-      if (chosen === null) {
-        const oldestAll = bound.reduce((min, source) => {
-          const at = Date.parse(source.created_at)
-          return Number.isFinite(at) && at < min ? at : min
-        }, Number.POSITIVE_INFINITY)
-        return {
-          status: 'below_batch',
-          reflectionId: null,
-          candidates: 0,
-          reason: 'below_batch',
-          ...(Number.isFinite(oldestAll)
-            ? { nextEligibleAt: new Date(oldestAll + maxWaitMs).toISOString() }
-            : {}),
-        }
-      }
-
-      const globalUsed = Number(
-        (
-          db.get<{ n: number }>(
-            `SELECT COUNT(*) AS n FROM growth_reflections
-              WHERE persona_id=? AND created_at >= ? AND status IN ('proposed','no_change')`,
-            [personaId, dayStart],
-          ) as { n: number }
-        ).n,
-      )
-      if (globalUsed >= globalDaily) {
-        const ids = chosen.map((source) => source.source_id)
-        return insertSkipped(db, personaId, triggerKeyOf(personaId, ids), ids, now, dayStart, 'global_budget')
-      }
-
-      const keyUsed = new Map<string, number>()
-      for (const source of chosen) {
-        if (keyUsed.has(source.contact_key)) continue
-        const used = Number(
-          (
-            db.get<{ n: number }>(
-              `SELECT COUNT(DISTINCT reflection_id) AS n FROM growth_reflection_processed_sources
-                WHERE persona_id=? AND contact_key=? AND processed_at >= ? AND reflection_id IS NOT NULL`,
-              [personaId, source.contact_key, dayStart],
-            ) as { n: number }
-          ).n,
-        )
-        keyUsed.set(source.contact_key, used)
-      }
-      effective = chosen.filter((source) => (keyUsed.get(source.contact_key) ?? 0) < perContactDaily)
-      if (effective.length === 0) {
-        const ids = chosen.map((source) => source.source_id)
-        return insertSkipped(db, personaId, triggerKeyOf(personaId, ids), ids, now, dayStart, 'daily_budget')
-      }
-
-      triggerKey = triggerKeyOf(
-        personaId,
-        effective.map((source) => source.source_id),
-      )
-      const found = db.get<ReflectionRow>(
-        `SELECT reflection_id, trigger_key, status, source_ids, next_eligible_at
-           FROM growth_reflections WHERE persona_id=? AND trigger_key=?`,
-        [personaId, triggerKey],
-      )
-      if (found && (found.status === 'proposed' || found.status === 'no_change')) {
-        const count = Number(
-          (
-            db.get<{ n: number }>('SELECT COUNT(*) AS n FROM growth_candidates WHERE reflection_id=?', [
-              found.reflection_id,
-            ]) as { n: number }
-          ).n,
-        )
-        return { status: 'deduplicated', reflectionId: found.reflection_id, candidates: count }
-      }
-      if (found && found.status === 'evaluating') {
-        return { status: 'deduplicated', reflectionId: found.reflection_id, candidates: 0, reason: 'in_flight' }
-      }
-      if (found && found.status === 'failed' && found.next_eligible_at && found.next_eligible_at > nowText) {
-        return {
-          status: 'skipped_budget',
-          reflectionId: found.reflection_id,
-          candidates: 0,
-          reason: 'budget_window',
-        }
-      }
-      existing = found ?? null
-      reflectionId = found?.reflection_id ?? newId(PREFIX.reflection)
     }
+
+    // Close snapshots even if the last remaining source was withdrawn.
+    if (!bound.length) {
+      return { status: 'no_source', reflectionId: null, candidates: 0,
+        ...(pending.length ? { reason: 'unbound_identity' } : {}) }
+    }
+
+    const groups = new Map<string, PendingSource[]>()
+    for (const source of available.values()) {
+      const key = JSON.stringify([source.platform, source.channel, source.contact_key, source.session_ref])
+      const group = groups.get(key)
+      if (group) group.push(source)
+      else groups.set(key, [source])
+    }
+    const maxWaitMs = (options.maxWaitHours ?? 24) * 3_600_000
+    let earliest = Infinity
+    for (const sources of groups.values()) {
+      const deadline = Date.parse(sources[0].created_at) + maxWaitMs
+      if (sources.length >= (options.minBatch ?? 3) || deadline <= now.getTime()) batches.push({ sources })
+      else if (Number.isFinite(deadline)) earliest = Math.min(earliest, deadline)
+    }
+    if (!batches.length) {
+      return { status: 'below_batch', reflectionId: null, candidates: 0, reason: 'below_batch',
+        ...(Number.isFinite(earliest) ? { nextEligibleAt: new Date(earliest).toISOString() } : {}) }
+    }
+    // A matured small session competes by its actual age. Use execution time
+    // for both quotas, including resumed work created on a previous day.
+    batches.sort((a, b) => a.sources[0].created_at.localeCompare(b.sources[0].created_at))
+    const used = db.all<{ contact_key: string; n: number }>(
+      `SELECT contact_key, COUNT(DISTINCT reflection_id) AS n FROM growth_reflection_processed_sources
+        WHERE persona_id=? AND processed_at>=? AND reflection_id IS NOT NULL GROUP BY contact_key`,
+      [personaId, dayStart])
+    const exhausted = new Set(used.filter(row => row.n >= perContactDaily).map(row => row.contact_key))
+    const globalUsed = db.get<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM growth_reflections
+        WHERE persona_id=? AND status IN ('proposed','no_change') AND COALESCE(finished_at,created_at)>=?
+          AND error_reason IS NOT 'sources_consumed'`, [personaId, dayStart])!.n
+    const ready = batches.filter(batch => !batch.previous?.next_eligible_at || batch.previous.next_eligible_at <= nowText)
+    if (!ready.length) {
+      const next = batches[0].previous!
+      return { status: 'skipped_budget', reflectionId: next.reflection_id, candidates: 0, reason: 'budget_window',
+        nextEligibleAt: next.next_eligible_at! }
+    }
+    const eligible = ready.find(batch => perContactDaily > 0 && batch.sources.every(row => !exhausted.has(row.contact_key)))
+    const { sources: effective, previous } = eligible ?? ready[0]
+    const ids = effective.map(source => source.source_id)
+    const triggerKey = previous?.trigger_key ?? triggerKeyOf(personaId, ids)
+    const existing = previous ?? db.get<ReflectionRow>(
+      `SELECT reflection_id, trigger_key, status, source_ids, next_eligible_at
+         FROM growth_reflections WHERE persona_id=? AND trigger_key=?`, [personaId, triggerKey])
+    if (existing && existing.status !== 'failed' && existing.status !== 'skipped_budget') {
+      const count = db.get<{ n: number }>('SELECT COUNT(*) AS n FROM growth_candidates WHERE reflection_id=?',
+        [existing.reflection_id])!.n
+      return { status: 'deduplicated', reflectionId: existing.reflection_id, candidates: count }
+    }
+    if (globalUsed >= globalDaily || !eligible) {
+      return insertSkipped(db, personaId, triggerKey, ids, now, dayStart,
+        globalUsed >= globalDaily ? 'global_budget' : 'daily_budget', existing)
+    }
+    const reflectionId = existing?.reflection_id ?? newId(PREFIX.reflection)
 
     const originalIds = effective.map((source) => source.source_id)
     const snapshot = JSON.stringify([...originalIds].sort())
@@ -415,6 +377,7 @@ export function reflectGrowthCandidates(db: Db, options: ReflectGrowthOptions = 
       ).run(reflectionId, personaId, triggerKey, effective.length, snapshot, nowText, nowText, nowText)
     }
 
+    const batchIds = new Set(originalIds)
     const placeholders = effective.map(() => '?').join(',')
     const revisions = db.all<RevisionRow>(
       `SELECT r.artifact_id, r.revision, r.statement, r.subject_refs, a.kind
@@ -453,26 +416,32 @@ export function reflectGrowthCandidates(db: Db, options: ReflectGrowthOptions = 
         continue
       }
 
-      const evidenceSources = db.all<SourceRow>(
-        `SELECT s.source_id, s.channel, s.room_id, s.sender_contact_id,
+      const basis = db.all<SourceRow>(
+        `SELECT s.source_id, s.platform, s.session_ref, s.channel, s.room_id, s.sender_contact_id,
                 s.independence_key, s.activity_window_key
            FROM artifact_evidence e
            JOIN sources s ON s.source_id = e.source_id
-          WHERE e.artifact_id=? AND e.revision=?
-            AND s.source_id IN (${placeholders})`,
-        [revision.artifact_id, revision.revision, ...originalIds],
+          WHERE e.artifact_id=? AND e.revision=?`,
+        [revision.artifact_id, revision.revision],
       )
+      const evidenceSources = basis.filter(source => batchIds.has(source.source_id))
+      // Scope is determined by ALL evidence, even when a different session
+      // scheduled the other half of this revision.
+      const first = evidenceSources[0]
+      if (!first || basis.some(row => scopeOf(row) !== 'personal' &&
+          (row.platform !== first.platform || row.session_ref !== first.session_ref))) {
+        scopeConflict = true
+        continue
+      }
       if (preference) {
-        const all = db.all<{ source_id: string }>(
-          'SELECT source_id FROM artifact_evidence WHERE artifact_id=? AND revision=?', [revision.artifact_id, revision.revision])
         // Promotion may require separate activity windows. Check the entire
         // artifact but only attribute this reflection's own session below.
-        if (!evidenceSources.length || !desktopExpressionSources(db, all.map(row => row.source_id), revision.statement)) {
+        if (!evidenceSources.length || !desktopExpressionSources(db, basis.map(row => row.source_id), revision.statement)) {
           rejected += 1
           continue
         }
       }
-      const merged = mergeScopes(evidenceSources.map(scopeOf))
+      const merged = mergeScopes(basis.map(scopeOf))
       if (merged.conflict) {
         scopeConflict = true
         continue
@@ -484,15 +453,24 @@ export function reflectGrowthCandidates(db: Db, options: ReflectGrowthOptions = 
 
       const keys = new Set(evidenceSources.map(independenceOf).filter((key): key is string => Boolean(key)))
       const semanticKey = growthSemanticKey(type, revision.artifact_id, merged.scope)
-      const existingCandidate = db.get<{ candidate_id: string; independent_count: number }>(
+      if (!independentAfterWithdrawal(db, personaId, semanticKey, revision.statement, merged.scope,
+        evidenceSources.map(row => row.source_id))) continue
+      let existingCandidate = db.get<{ candidate_id: string; independent_count: number }>(
         `SELECT candidate_id, independent_count FROM growth_candidates
-          WHERE persona_id=? AND semantic_key=? AND status='proposed'
+          WHERE persona_id=? AND semantic_key=? AND status='proposed' AND statement=?
             AND NOT EXISTS (
               SELECT 1 FROM growth_confirmations c WHERE c.candidate_id = growth_candidates.candidate_id
             )`,
-        [personaId, semanticKey],
+        [personaId, semanticKey, revision.statement],
       )
 
+      if (existingCandidate && !growthRenewalAllowed(db, existingCandidate.candidate_id)) {
+        // A proposal created by an older build may already contain a replay.
+        // Keep its audit trail separate from the new independent candidate.
+        db.run("UPDATE growth_candidates SET status='superseded', updated_at=? WHERE candidate_id=? AND status='proposed'",
+          [nowText, existingCandidate.candidate_id])
+        existingCandidate = undefined
+      }
       if (existingCandidate) {
         for (const source of evidenceSources) {
           const independence = independenceOf(source)
@@ -585,10 +563,17 @@ function insertSkipped(
   now: Date,
   dayStart: string,
   reason: string,
+  existing?: ReflectionRow,
 ): ReflectGrowthResult {
   const reflectionId = newId(PREFIX.reflection)
   const nowText = now.toISOString()
   const nextEligible = new Date(new Date(dayStart).getTime() + DAY_MS).toISOString()
+  if (existing) {
+    db.run(`UPDATE growth_reflections SET status='skipped_budget', error_reason=?, next_eligible_at=?, updated_at=?
+      WHERE reflection_id=? AND status IN ('failed','skipped_budget')`,
+      [reason, nextEligible, nowText, existing.reflection_id])
+    return { status: 'skipped_budget', reflectionId: existing.reflection_id, candidates: 0, reason, nextEligibleAt: nextEligible }
+  }
   db.prepare(
     `INSERT INTO growth_reflections
       (reflection_id, persona_id, trigger_key, status, attempt, source_count, candidate_count,
@@ -607,5 +592,5 @@ function insertSkipped(
     nowText,
     nowText,
   )
-  return { status: 'skipped_budget', reflectionId, candidates: 0, reason }
+  return { status: 'skipped_budget', reflectionId, candidates: 0, reason, nextEligibleAt: nextEligible }
 }

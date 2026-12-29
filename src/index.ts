@@ -81,7 +81,7 @@ function reminderView(row: {
 import { startQqGroupRuntime } from './lib/qq-group-runtime.js'
 import { installProductionGroupInputProof } from './lib/group-production-proof.js'
 import type { GroupScheduler } from './lib/group-scheduler.js'
-import type { CaptureInput, ResolveContactInput } from './lib/store.js'
+import type { CaptureInput, DigestDb, ResolveContactInput } from './lib/store.js'
 import { buildTools } from './lib/tools.js'
 import { auditConfigLoad, behaviorOf, type BehaviorState } from './lib/behavior.js'
 import { buildPanel } from './lib/panel.js'
@@ -117,10 +117,11 @@ import type { PersonaInitService } from './lib/persona-init-service.js'
 import { buildBootstrapRoutes, sendJson as sendBootstrapJson } from './lib/bootstrap-http.js'
 import { RuntimeActivation, type ActivationState } from './lib/runtime-activation.js'
 import { buildGrantRoutes } from './lib/grant-routes.js'
-import { buildInjectionRoutes, seaRecallStages, type SeaRecallBinding } from './lib/injection-routes.js'
+import { buildInjectionRoutes, RecallDeliveries, seaRecallStages, type SeaRecallBinding } from './lib/injection-routes.js'
 import { registerRememberRoutes } from './lib/remember-routes.js'
+import { observeContinuation, overflowJournal, type ContinuationAccess } from './lib/desktop-continuation.js'
 import { registerProjectHandoffRoutes } from './lib/project-handoff-routes.js'
-import { buildProjectBrief, readActiveProjectBinding, sessionProjectBranch } from './lib/project-brief.js'
+import { buildProjectBrief, captureStepProject, readActiveProjectBinding, sessionProjectBranch } from './lib/project-brief.js'
 import { findActiveProjectBinding, planDigestScopeFromCapture } from './lib/project-binding.js'
 import { buildConversationRecall, conversationRecallEvidenceCurrent } from './lib/conversation-recall.js'
 import {
@@ -176,7 +177,7 @@ import { createEcosystemSettingsStore } from './lib/ecosystem-settings-store.js'
 import { personaPresence } from './lib/persona-presence.js'
 import { createCoreMemoryParticipant } from './lib/ecosystem-memory.js'
 import { createProjectMemoryAccess } from './lib/ecosystem-project.js'
-import { continuityAllowed, continuitySection, type ContinuityGrant } from './lib/continuity-surface.js'
+import { activeContinuity, continuitySection, type ContinuityGrant } from './lib/continuity-surface.js'
 import { CompactionContinuity, type ContinuityPoint } from './lib/compaction-continuity.js'
 import { createCompactionProofStore } from './lib/compaction-proof-store.js'
 import { importEcosystemSubtitles, importEcosystemWebPage } from './lib/ecosystem-web-intake.js'
@@ -185,7 +186,9 @@ import { ActivityForeground, currentWebActivityProvider, prepareDeferredWebActiv
 import { WebActivitySchedule } from './lib/web-activity-schedule.js'
 import { createQqVoiceInput, createLocalVoiceOutput } from './lib/ecosystem-voice.js'
 import { DurableWebSchedule } from './lib/durable-web-schedule.js'
-import { HostDoctor, hostDoctorRoute, loadedBuild, observationInventory, sessionInventory, installDesktopControlGuard, DesktopObservationPolicy } from './lib/host-doctor.js'
+import { HostContextMonitor } from './lib/context-pressure.js'
+import { blockedInputMessage, observeChatStream } from './lib/context-recovery.js'
+import { HostDoctor, hostDoctorRoute, hostRuntimeVersion, loadedBuild, observationInventory, sessionInventory, installDesktopControlGuard, DesktopObservationPolicy } from './lib/host-doctor.js'
 import { bindDshPageReader } from './lib/ecosystem-dsh-tools.js'
 import { desktopStickerRoots, openDesktopStickerLibrary } from './lib/desktop-sticker-library.js'
 import { createWebParticipant } from 'dsh-psyche-web'
@@ -207,7 +210,7 @@ import { readQqGroupSessions, rememberQqGroupSession } from './lib/qq-session-or
 import { clearSessionCleanup, queueSessionCleanup, readSessionCleanup } from './lib/qq-session-cleanup.js'
 import { groupTriggerSenderIdentity } from './lib/group-host-turn.js'
 import { readDesktopSessions, resolveBackfillAllowlist } from './lib/session-origin-registry.js'
-import { collectQqDiagnosticSummary } from './lib/qq-diagnostic-summary.js'
+import { collectQqDiagnosticSummary, createQqDigestPlanView } from './lib/qq-diagnostic-summary.js'
 import { buildAssemblyInspectBody, parseAssemblyInspectQuery } from './lib/assembly-inspect.js'
 import { parseQqContactPolicies } from './lib/qq-contact-policy.js'
 import {
@@ -240,6 +243,8 @@ import { createQqAdminRoutes } from 'dsh-psyche-qq/business/qq-admin-routes'
 import { PreStepInjector, RECALL_TOKEN_BUDGET, estimateTokens } from './lib/pre-step-injection.js'
 import type { PreStepMessage } from './lib/pre-step-injection.js'
 import { registerRelationshipContext } from './lib/relationship-context.js'
+import { memoryToolHistory } from './lib/memory-tool-history.js'
+import { bindMemoryTransport, transportAdmission } from './lib/transport-admission.js'
 import { observeRecallResponse } from './lib/host-usage.js'
 import { InjectionManifestStore } from './lib/injection-manifest.js'
 import { createLoadDiagnostics, startupDiagnostics } from './lib/load-diagnostics.js'
@@ -247,7 +252,7 @@ import { isHostConversationMessage, validateFinalRequest } from './lib/final-che
 import { MoodTurnBuffer } from './lib/mood-turn-buffer.js'
 import { registerMoodToneContext } from './lib/mood-tone.js'
 import { ACTIVITY_MAX_CONFIGURED_READS, ACTIVITY_MAX_READS, DEFAULT_ACTIVITY_BUDGET, QqReplyOutboxStore, readActivityBudget,
-  readActivityBudgetLimits, readWebActivity, reflectGrowthCandidates, runBudgetedActivity, setActivityBudgetPolicy,
+  readActivityBudgetLimits, readWebActivity, reflectGrowthCandidates, revokeGrowthSource, runBudgetedActivity, setActivityBudgetPolicy,
   type RunBudgetedActivity } from 'dsh-psyche-core'
 import { readPersonaProjection } from './lib/persona-runtime.js'
 import { createExpressionPreferences } from './lib/expression-preferences.js'
@@ -255,9 +260,9 @@ import { TurnExpression } from './lib/turn-expression.js'
 import { ProjectionController, readPersistedGrowthLine, type ProjectionAssembly } from './lib/projection-context.js'
 import { captureProjectionSnapshot, type ProjectionProject } from './lib/projection-snapshot.js'
 import { SlangProjectionBudgetStore } from './lib/slang-projection-budget.js'
-import { readLatestIntentionLine, readPersonalIntention } from './lib/intention-context.js'
+import { readPersonalIntention } from './lib/intention-context.js'
 import { runIntentionTick } from './lib/intention-tick.js'
-import { readProjectPlanIntention, type ProjectPlanAccess } from './lib/project-plan-intention.js'
+import { intentionGrant, type ProjectPlanAccess } from './lib/project-plan-intention.js'
 import { createRelationshipContextProvider } from './lib/relationship-context.js'
 import { createPersonaAgentGate, registerPersonaContext } from './lib/persona-context.js'
 import {
@@ -314,7 +319,7 @@ const PROMPT_SECTION = `心灵记忆（本机 SQLite）：
   主观的东西不要记成 fact；证据不够会返回 promotion.ok=false，攒够独立来源再写。
 - 遇到反证用 psyche_clash，改口用 psyche_revise，复核用 psyche_review，别用 remember 覆盖。
 - 好感只以档位表达（亲近/友善/中立…），不报分数。
-- 记忆不确定就用 psyche_recall 查，不要凭印象编。`
+- 记忆读取工具已停用。只依据当前可见的内容，缺少证据时保留未知。`
 
 /**
  * 插件配置的 TS 形状：与下面的 `ConfigSchema` 手工保持同形（Schema 才是运行时真相）。
@@ -816,6 +821,7 @@ export interface StatusPayload {
  * 而且 `ctx.psyche` 服务、路由、工具桥接共享同一份引用——换对象会让它们看到不同的库。
  */
 interface Runtime {
+  resumeUsage?: () => void
   toolsReady?: boolean
   core: Core | null
   db: Db | null
@@ -1239,6 +1245,7 @@ export function apply(ctx: Context, config: PsycheConfig): void {
           startupFailure = null
         }
         refresh()
+        if (active?.current()) active.runtime.resumeUsage?.()
       },
       onError: warn,
     })
@@ -1294,6 +1301,13 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
   const cfg = config
   const qqAdminToken = ownerHttp.admin
   const hostDoctor = new HostDoctor(import.meta.url)
+  const hostRuntime = hostRuntimeVersion()
+  const contextMonitor = new HostContextMonitor(message => runtime.log.push('warn', '上下文压力', message), session => {
+    const id = (session as SessionLike).id
+    if (!id || !runtime.db || !ecosystemOwner.principalId || digestAgents?.get?.(id)?.session !== session) return
+    const access = continuationAccess(id, ecosystemOwner.principalId)
+    if (access) return overflowJournal(runtime.db, access)
+  })
   const desktopPolicy = new DesktopObservationPolicy(agent => {
     const session = (agent as { session?: { id?: string } }).session
     if (!session?.id || digestAgents?.get?.(session.id) !== agent || !desktopGuard) return null
@@ -1367,7 +1381,10 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
       bootStage = '运行时'
       runtime.core = new Core({ db: opened.db, config: cfg, logger, dataDir })
       usageWriter = new UsageWriter(opened.db, () => runtime.db === opened.db && runtime.core?.writesFrozen === false,
-        code => logger.warn?.(`[psyche][usage] ${code}`))
+        code => logger.warn?.(`[psyche][usage] ${code}`), runtime.personaInit?.identityHash ?? '')
+      runtime.resumeUsage = () => {
+        if (runtimeCurrent() && runtime.db === opened.db && runtime.core?.writesFrozen === false) usageWriter?.resume()
+      }
       if (!runtime.core.writesFrozen) setActivityBudgetPolicy(opened.db, {
         actions: Math.floor(cfg.activity?.totalPer24Hours ?? DEFAULT_ACTIVITY_BUDGET.actions),
         concurrency: Math.floor(cfg.activity?.concurrentTasks ?? DEFAULT_ACTIVITY_BUDGET.concurrency),
@@ -1472,7 +1489,7 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
   // 这里等的是 ready 而不是 core()：库没起来时面板仍要能显示启动记录与失败原因。
   const panel = async (): Promise<PanelPayload> => {
     await ready
-    return buildPanel({
+    const result = await buildPanel({
       dataDir: runtime.dataDir,
       enabled: cfg.enabled !== false,
       driver: runtime.driver,
@@ -1487,6 +1504,11 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
       personaInit: runtime.personaInit,
       personaInitError: runtime.personaInitError,
     })
+    // Report the current capability, never infer a delivered request from it.
+    if (runtimeCurrent() && runtime.core && !runtime.bootError) {
+      result.memoryTransport = transportAdmission(llmApi) ? 'per-attempt' : 'local-only'
+    }
+    return result
   }
 
   const usage = async (hours: number, params: URLSearchParams): Promise<UsagePayload> => {
@@ -1517,8 +1539,13 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
         : ledger.unconfirmedDispatches ? '宿主未提供可核实的派发回执。' : '筛选范围内没有已记录的模型调用。',
     })
     result.notes.push('账本保留最近 5,000 笔记录。旧版本的宿主调用及未留回执的历史没有回填。')
-    if (ledger.unavailable) result.notes.push(`${ledger.unavailable} 次调用缺少有效用量回执。`)
+    const missing = ledger.unavailable - ledger.unverifiedZeros
+    if (missing) result.notes.push(`${missing} 次调用缺少有效用量回执。`)
+    if (ledger.unverifiedZeros) result.notes.push(`${ledger.unverifiedZeros} 次调用的宿主计数为 0/0，来源待核实，费用未知。`)
     if (ledger.unpriced) result.notes.push(`${ledger.unpriced} 次有 token 回执的调用缺少价格快照。`)
+    if (usageWriter?.deferred) result.notes.push(`全库还有 ${usageWriter.deferred} 笔回执等待入账，合计可能暂缺。`)
+    if (usageWriter?.recoveryPaused) result.notes.push('摘要用量核对已暂停。恢复写入后会自动继续，不会重发请求。')
+    if (usageWriter?.incomplete) result.notes.push('部分回执无法可靠保存或恢复，账本可能不完整。')
     result.unavailableCalls = ledger.unavailable
     result.unpricedCalls = ledger.unpriced
     result.ledger = ledger
@@ -1572,10 +1599,17 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
   const runtimeInputs = new RuntimeInputStore()
   const continuityGrants = new WeakMap<object, ContinuityGrant>()
   const growthGrants = new WeakMap<object, ContinuityGrant>()
+  const intentionGrants = new WeakMap<object, ContinuityGrant>()
+  const compactionHeads = new WeakMap<object, number>()
   const compactionContinuity = new CompactionContinuity(createCompactionProofStore(
     () => runtimeCurrent() && runtime.core?.writesFrozen === false ? runtime.db : null,
     () => runtime.personaInit?.state === 'locked' && runtime.personaInit.hashMatches === true && runtime.personaInit.claim === null
       ? runtime.personaInit.identityHash : null,
+    sessionRef => {
+      const session = digestAgents?.get?.(sessionRef)?.session
+      const through = session && typeof session === 'object' ? compactionHeads.get(session) : undefined
+      return session && typeof session === 'object' && through !== undefined ? { session, through } : undefined
+    },
   ))
   const activityForeground = new ActivityForeground()
   const activityExecution = new WebActivityExecution()
@@ -1941,12 +1975,7 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
    * 不做推算——采集计数按 CaptureHost 的 sink 实际调用记，摘要记最近一次规划结论。
    */
   const qqCaptureStats = { received: 0, stored: 0, skipped: 0 }
-  let qqLastDigestPlan: {
-    status: string
-    pendingTurns: number | null
-    blockingReason: string | null
-    lastPlanAt: string
-  } | null = null
+  const qqLastDigestPlan = createQqDigestPlanView()
   /**
    * 覆盖配置的唯一应用入口（第 56/8 轮 QQ-CONFIG-RELOAD）。
    *
@@ -2108,12 +2137,21 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
   // 真正查询放到 GET /api/psyche/qq/admin/model/efforts 时再走；服务缺失时模型页
   // 显示「目录不可用」并禁用保存，而不是给一个能填但校验不了的表单。
   let llmApi: LlmRuntime | null = null
+  let llmGeneration = 0
   const injectLlm = ctx.inject.bind(ctx) as (
     deps: string[],
     callback: (llmCtx: Context) => void,
   ) => unknown
   injectLlm(['llm'], (llmCtx) => {
-    llmApi = (llmCtx as unknown as { llm: LlmRuntime }).llm
+    const api = (llmCtx as unknown as { llm: LlmRuntime }).llm
+    const generation = ++llmGeneration
+    llmApi = api
+    if (!transportAdmission(api)) {
+      diagnostics.report('记忆复核', 'BLOCKED-HOST', '宿主缺少逐次发送准入，召回正文仅供本地查看')
+    }
+    llmCtx.effect(() => () => {
+      if (llmGeneration === generation) llmApi = null
+    }, 'dsh-psyche.release-llm()')
   })
 
   // ── C2-2D D2：摘要执行器的生产接线 ────────────────────────────────
@@ -2196,22 +2234,26 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
     }
   }
 
-  const startDigestWorker = (db: unknown): void => {
+  const startDigestWorker = (db: Db): void => {
     if (digestWorker !== null || db == null) return
     digestWorker = startDigestScheduler({
       onInterval: () => hostDoctor.observe('scheduler'),
       run: async () => {
         const api = llmApi
         // 能力缺失时不领任何作业（规矩 1：不能拿「领取后失败」冒充「能力缺失」）。
-        if (!runtimeCurrent() || api === null || digestAgents === null) return null
+        if (!runtimeCurrent() || !api || !transportAdmission(api) || digestAgents === null) return null
+        const persona = runtime.personaInit?.identityHash
+        if (!persona) return null
         digestWorkerWired = true
         const bridge = qqBridge
         const accessBySession = new Map<string, QqAccessProof>()
         return runDigestWorkerOnce({
-          db: db as never,
+          db: db as DigestDb,
           canStart: () => !activityForeground.signal.aborted,
           summarize: createDigestSummarizer({
             stream: api,
+            admission: { db, current: () => runtimeCurrent() && llmApi === api && runtime.db === db &&
+              runtime.personaInit?.identityHash === persona && !activityForeground.signal.aborted },
             signal: digestAbort.signal,
             activityBudget,
             beforeDispatch: () => {
@@ -3210,10 +3252,18 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
     const qqAdapter = createQqAdapter()
     let releaseAdapter: (() => void) | null = null
     let activeBridge: QqBridge | null = null
+    // 使用产生这条日志的桥；旧桥退出时的异步回调不能借用接替者的身份。
+    const logView = (): string | null => {
+      if (!activeBridge || activeBridge !== qqBridge) return null
+      try { return activeBridge.adminSnapshot().accountView ?? null } catch { return null }
+    }
     groupRuntimeClosed = false
     const stop = async (): Promise<void> => {
       groupRuntimeClosed = true
-      if (qqBridge === activeBridge) qqBridge = null
+      if (qqBridge === activeBridge) {
+        qqLastDigestPlan.clear()
+        qqBridge = null
+      }
       replyOutboxStore = null
       qqSlangStore = null
       reminderTicker?.stop()
@@ -3620,17 +3670,17 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
             // 同时进内存 ring buffer 与 stdout：管理页只能看最近 200 条，stdout 保留排障可见性。
             info: (message, detail) => {
               const line = formatQqLogLine(message, detail)
-              qqLogs.push('info', line, new Date(), logExtraFromDetail(detail))
+              qqLogs.push('info', line, new Date(), logExtraFromDetail(detail), logView())
               console.warn(line)
             },
             warn: (message, detail) => {
               const line = formatQqLogLine(message, detail)
-              qqLogs.push('warn', line, new Date(), logExtraFromDetail(detail))
+              qqLogs.push('warn', line, new Date(), logExtraFromDetail(detail), logView())
               console.warn(line)
             },
             error: (message, detail) => {
               const line = formatQqLogLine(message, detail)
-              qqLogs.push('error', line, new Date(), logExtraFromDetail(detail))
+              qqLogs.push('error', line, new Date(), logExtraFromDetail(detail), logView())
               console.warn(line)
             },
           },
@@ -3958,6 +4008,9 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
     },
     {
       memoryAccess: resolveMemoryAccess,
+      // Tool history lacks a revision manifest. Keep memory text in the
+      // Owner panel until the host can bind tool results to transport attempts.
+      localMemoryOnly: true,
       qqRememberEvidence: createQqRememberEvidence(() => runtime.core),
       // G5：提醒的接收者。QQ 会话按联系人，桌面会话按会话标识；
       // 两者都取不到就返回 null，工具层会拒绝登记——宁可让模型说「记不了」，
@@ -3983,6 +4036,52 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
     return target !== null && bridge !== null && bridge.accessProof(target) !== null &&
       bridge.capabilities()[capability].effective === 'available'
   }
+  function continuationAccess(sessionId: string, ownerId: string): ContinuationAccess | null {
+    const agent = digestAgents?.get?.(sessionId)
+    const identity = agent && desktopBinding(agent, sessionId)
+    const init = runtime.personaInit
+    if (!identity || !runtimeCurrent() || runtime.core?.writesFrozen !== false ||
+        init?.state !== 'locked' || !init.hashMatches || init.claim !== null || !init.identityHash) return null
+    return {
+      sessionId, ownerId, now: Date.now(), personaHash: init.identityHash,
+      latestUserSource: captureHost.latestUser(agent?.session)?.sourceId,
+      stableUserId: identity.stableUserId, contactId: identity.contactId,
+      projectCurrent: branch => {
+        const grant = projectMemory.prepare(sessionId, branch)
+        return !!grant && projectMemory.current(grant)
+      },
+    }
+  }
+
+  function saveDesktopProgress(session: unknown, event: SessionEventLike, expectedRevision?: string, receiptOnly = false) {
+    if (!runtimeCurrent() || !runtime.db || !ecosystemOwner.principalId) return
+    try {
+      const id = (session as SessionLike)?.id
+      if (!id || digestAgents?.get?.(id)?.session !== session) return
+      const access = continuationAccess(id, ecosystemOwner.principalId)
+      if (!access) return
+      const result = observeContinuation(runtime.db, access, event, expectedRevision, receiptOnly)
+      if (result && 'pendingRevision' in result) {
+        const user = captureHost.latestUser(session)
+        if (!user) return
+        // Coalesce pressure, tool and turn events, rechecking the live session
+        // and policy revision after capture. Never replay the tool event.
+        user.afterCommit = () => {
+          if (captureHost.latestUser(session) === user) {
+            saveDesktopProgress(session, { type: 'pressure' }, result.pendingRevision)
+          }
+        }
+      }
+    } catch (error) {
+      // A missing, private or expired reference cannot interrupt normal chat.
+      if (error instanceof Error && error.message === 'E_CONTINUATION_INCOMPLETE') {
+        logger.warn?.('[psyche][context] 原消息可能已截断，请在原会话重新写明目标和限制后再保存进度')
+      } else if (!(error instanceof Error && error.message === 'E_CONTINUATION_UNAVAILABLE')) {
+        logger.warn?.('[psyche][context] 无法保存接续状态，请在原会话核对进度和操作结果')
+      }
+    }
+  }
+
   function desktopBinding(agent: object, id: unknown) {
     const identity = runtimeInputs.readForAgent(agent)
     if (!ecosystemReady() || identity?.sessionId !== id || identity?.platform !== 'desktop' ||
@@ -4207,12 +4306,15 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
         now: new Date(),
       })
       logDigestPlan(planned.bindingId, plannedJob)
-      qqLastDigestPlan = {
+      if (scope.platform !== 'qq' || scope.personaId !== 'main') return
+      qqLastDigestPlan.remember(qqBridge, planned.bindingId, sessionRef, {
         status: plannedJob.status,
         pendingTurns: plannedJob.pendingTurns,
-        blockingReason: plannedJob.blocking?.reason ?? null,
+        blockingReason: plannedJob.blockedBy?.dispatchUnresolved
+          ? '摘要派发结果待核对，未自动重发'
+          : plannedJob.blocking?.reason ?? null,
         lastPlanAt: new Date().toISOString(),
-      }
+      })
     } catch (error) {
       logger.warn?.(`[psyche] 摘要入队检查失败：${error instanceof Error ? error.message : String(error)}`)
     }
@@ -4401,6 +4503,14 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
   // runtimeInputs 在工具构造之前已声明：主动 Recall 与自动注入必须共用同一份绑定。
   // E5.5-D：注入清单与最终检查器共用同一份宿主内存状态——模型与普通消息都创建不了它。
   const injectionManifests = new InjectionManifestStore()
+  const deliveries = new RecallDeliveries()
+  // A new pre-step supersedes the previous admission, even in the same turn.
+  const ordinaryToolProofs = new WeakMap<object, WeakMap<object, object>>()
+  const memorySteps = new WeakMap<object, {
+    turn: number
+    step: number
+    current(options: HostUsageOptions): boolean
+  }>()
   let seaTurn: (() => SeaRecallBinding | null) | null = null
   let preStepInjector: PreStepInjector | null = null
   const ensurePreStepInjector = async (): Promise<PreStepInjector | null> => {
@@ -4563,6 +4673,7 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
       const payload = args[0] as {
         turn: number
         step: number
+        modelSelection?: { provider?: string; model?: string }
         messages?: unknown[]
         agent?: { id?: string; session?: { id?: string } }
         signal?: AbortSignal
@@ -4574,6 +4685,11 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
           return decision
         }
         const agent = (payload.agent ?? this) as { id?: string; session?: { id?: string } }
+        const pressure = runtimeCurrent() && !payload.signal?.aborted
+          ? contextMonitor.step(agent, payload.modelSelection, decision.messages) : undefined
+        if (pressure && ['near', 'compact', 'insufficient'].includes(pressure.capacity)) {
+          saveDesktopProgress(agent.session, { type: 'pressure' })
+        }
         // DSH 的模型请求由会话日志派生并深度冻结，llm/stream 不能再原地删消息。
         // 旧召回块在请求构建前就从模型可见表面退休（换成空的 user 消息，适配器会跳过），只留在日志里。
         const sessionId = agent.session?.id ?? agent.id ?? ''
@@ -4592,9 +4708,13 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
             diagnostics.report('上下文组装', 'expression-read-failed', '跳过本轮表达调整', error)
           }
         }
+        const identity = runtimeInputs.readForAgent(agent)
+        if (identity) memorySteps.delete(identity)
         conversationRecallRequests.delete(sessionId)
+        const toolProofs = new WeakMap<object, object>()
+        if (identity) ordinaryToolProofs.set(identity, toolProofs)
         const retired = retireRecallSurfaceBlocks(agent.session, error =>
-          diagnostics.report('历史清理', 'surface-replace-failed', '等待请求复核', error))
+          diagnostics.report('历史清理', 'surface-replace-failed', '等待请求复核', error), toolProofs)
         if (retired > 0) logger.debug?.(`[psyche] pre-step 已退休旧记忆块=${retired}`)
         let messages = stripPreviousMemory(decision.messages)
         let changed = messages.length !== decision.messages.length
@@ -4632,6 +4752,34 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
           diagnostics.report('记忆库', 'access-unavailable', '跳过本轮召回', error)
           return cleaned()
         }
+        const admission = transportAdmission(llmApi)
+        let projectCurrent: (() => boolean) | undefined
+        if (admission && identity && runtimeInputs.readForAgent(agent) === identity) {
+          const stepDb = runtime.db
+          if (!stepDb) return cleaned()
+          try {
+            projectCurrent = captureStepProject(stepDb, sessionId, identity.platform)
+          } catch (error) {
+            failed = true
+            diagnostics.report('记忆复核', 'project-scope-unavailable', '跳过本轮召回', error)
+            return cleaned()
+          }
+          const generation = llmGeneration
+          const { provider, model } = payload.modelSelection ?? {}
+          const signal = payload.signal
+          memorySteps.set(identity, {
+            turn: payload.turn, step: payload.step,
+            current: options => !signal?.aborted && generation === llmGeneration &&
+              runtime.db === stepDb && access.isCurrent() && projectCurrent?.() === true &&
+              admission === transportAdmission(llmApi) &&
+              (provider === undefined || provider === options.provider) &&
+              (model === undefined || model === options.model),
+          })
+        }
+        if (pressure?.capacity === 'compact' || pressure?.capacity === 'insufficient') {
+          limited = true
+          return cleaned()
+        }
         // ① 记忆注入（既有）。注意这里不再因为「没有注入器」就整体早退——
         //    日常召回走的是另一条链路，早退会把它一起丢掉。
         if (injector !== null) {
@@ -4647,6 +4795,16 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
             searched = result.skipped === 'empty'
             failed = result.skipped === 'access-unavailable'
             limited = result.skipped === 'query-too-long' || result.skipped === 'query-too-complex'
+            if (result.injected && result.manifest?.runId) {
+              deliveries.begin(result.manifest.runId, result.manifest.requestId, !admission)
+            }
+            if (result.injected && !admission) {
+              // Preserve local selection/composition for the Owner receipt. Never
+              // append the body to a host surface that can replay it unguarded.
+              if (result.requestId) injectionManifests.drop(result.requestId)
+              runtime.log.push('warn', '记忆组装', 'BLOCKED-HOST · 已在本地召回，未加入模型请求')
+              return changed ? { ...decision, messages } : decision
+            }
             if (result.injected) {
               const db = runtime.db
               const turn = payload.turn
@@ -4656,20 +4814,19 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
               if (db && persona && activeTurn && requestId && result.manifest?.runId &&
                 access.kind === 'personal' && access.scope.platform === 'desktop' && delegationOfAgent(agent) === false) {
                 try {
-                  const project = readActiveProjectBinding(db, sessionId, 'main', 'desktop')
                   const current = () => {
                     if (!runtimeCurrent() || runtime.db !== db || runtime.core?.writesFrozen !== false ||
                         runtime.personaInit?.identityHash !== persona || !access.isCurrent() ||
                         activityForeground.singleTurn(agent.session, turn) !== activeTurn ||
                         delegationOfAgent(agent) !== false || agent.session?.id !== sessionId) return false
-                    const binding = readActiveProjectBinding(db, sessionId, 'main', 'desktop')
-                    return binding?.bindingId === project?.bindingId && binding?.generation === project?.generation
+                    return projectCurrent?.() === true
                   }
                   const scope = access.scope
                   seaTurn = () => {
                     const manifest = injectionManifests.get(requestId)
                     if (!manifest || manifest.sessionId !== sessionId || manifest.turn !== turn || !current()) return null
-                    return { manifest, current, scope }
+                    const delivery = manifest.runId ? deliveries.get(manifest.runId, requestId) : undefined
+                    return { manifest, current, scope, delivery }
                   }
                 } catch (error) {
                   diagnostics.report('记忆回执', 'sea-binding-failed', '跳过本轮高亮', error)
@@ -4688,6 +4845,7 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
         } else {
           logger.debug?.('[psyche] pre-step: 注入器未启用（injection.enabled=false 或库未就绪）')
         }
+        if (!admission) return cleaned()
         // ② 日常原话召回（Q5-F）。它与记忆注入互不依赖：Composer 拿不到本轮问题，
         //    只有 pre-step 同时有 payload.messages（本轮新增输入）和 decision.messages
         //    （即将提交的完整列表，可以摘旧块）。
@@ -4986,11 +5144,19 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
         const sessionKey = typeof options.sessionId === 'string' ? options.sessionId : null
         const runtimeInput = sessionKey === null ? null : runtimeInputs.read(sessionKey)
         const qqSession = runtimeInput?.platform === 'qq' || isQqSessionId(sessionKey)
-        const projectionsCurrent = () => continuityAllowed(requestMessages,
+        const readProjections = () => activeContinuity(requestMessages,
           runtimeInput ? continuityGrants.get(runtimeInput) : undefined,
-          runtimeInput ? growthGrants.get(runtimeInput) : undefined)
-        if (!projectionsCurrent()) {
-          rejectRequest('continuity-expired', '会话接续信息已失效，已拒绝这次模型调用')
+          runtimeInput ? growthGrants.get(runtimeInput) : undefined,
+          runtimeInput ? intentionGrants.get(runtimeInput) : undefined)
+        const projections = readProjections()
+        if (!projections) return rejectRequest('continuity-expired', '会话接续信息已失效，已拒绝这次模型调用')
+        const projectionsCurrent = () => {
+          const current = readProjections()
+          return current?.length === projections.length && current.every((grant, index) => grant === projections[index])
+        }
+        const toolProofs = runtimeInput ? ordinaryToolProofs.get(runtimeInput) : undefined
+        if (requestMessages.some(memoryToolHistory(toolProofs))) {
+          rejectRequest('memory-tool-history', '旧记忆工具回执无法安全复核，请在新会话继续')
         }
         const grant = db === null || sessionKey === null ? undefined : conversationRecallRequests.get(sessionKey)
         const recall = enforceConversationRecall(requestMessages, grant)
@@ -5047,20 +5213,32 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
           }
           runtime.log.push('info', '记忆组装', '安全降级 · 已清理并复核')
         }
-        // E5.5-D2 收尾：校验通过后释放活动保护，这些清单才允许被环形淘汰。
+        // A preflight is not evidence that any transport accepted the request.
         for (const requestId of result.verifiedRequestIds) injectionManifests.markVerified(requestId)
+        const gate = transportAdmission(llmApi)
+        const persona = runtime.personaInit?.identityHash
+        const needsAdmission = result.verifiedRequestIds.length > 0 || recall.keptGrant ||
+          projections.some(item => item.requiresAdmission)
+        let binding: ReturnType<typeof bindMemoryTransport> | undefined
         const checked = result.verifiedRequestIds.map(id => injectionManifests.get(id))
+        const origin = runtimeInput && memorySteps.get(runtimeInput)
+        const stepCurrent = () => !!origin && !!runtimeInput && memorySteps.get(runtimeInput) === origin &&
+          origin.current(options) && checked.every(item => item?.turn === origin.turn && item.step === origin.step)
+        if (needsAdmission && !stepCurrent()) {
+          rejectRequest('memory-route-changed', '本轮模型或记忆接入已切换，请重新组装后发送')
+        }
         const liveBinding = () => runtimeCurrent() && runtime.db === db && runtime.core?.writesFrozen === false &&
           !options.signal?.aborted && !!sessionKey && !!runtimeInput && runtimeInputs.read(sessionKey) === runtimeInput
         const recordResponse = () => {
-          if (!liveBinding()) return
-          const recheck = verifyFinal()
-          if (!recheck.ok || recheck.strippedBlocks || recheck.strippedMessages) return
-          for (const manifest of checked) {
-            if (!manifest || manifest.sessionId !== sessionKey || !recheck.verifiedRequestIds.includes(manifest.requestId)) continue
-            recordRecallResponse(db, manifest, () => liveBinding() &&
-              injectionManifests.get(manifest.requestId) === manifest && manifest.access?.isCurrent() !== false)
-          }
+          if (!liveBinding() || !stepCurrent() || !binding?.accepted()) return
+          db.transaction(() => {
+            recheckMemory()
+            for (const manifest of checked) {
+              if (!manifest || manifest.sessionId !== sessionKey) continue
+              recordRecallResponse(db, manifest, () => liveBinding() && stepCurrent() &&
+                injectionManifests.get(manifest.requestId) === manifest && manifest.access?.isCurrent() !== false)
+            }
+          })
         }
         const recheckMemory = () => {
           const currentGrant = sessionKey ? conversationRecallRequests.get(sessionKey) : undefined
@@ -5079,22 +5257,56 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
         }
         const initialPurpose = options.purpose
         let enteredHost = false
+        let beginUsage: (() => void) | undefined
         const source = (async function* dispatch() {
           if (options.messages !== requestMessages) rejectRequest('messages-replaced', '模型请求已改变，已阻止发送')
           options.signal?.throwIfAborted()
           // Attribution, budget and stream wrappers run after the initial verification.
           // Re-read the exact request at the last synchronous boundary before next().
-          if (checked.length || recall.keptGrant || (runtimeInput && (continuityGrants.has(runtimeInput) || growthGrants.has(runtimeInput)))) {
+          if (checked.length || recall.keptGrant || projections.length) {
             if (!liveBinding() || options.sessionId !== sessionKey || options.purpose !== initialPurpose) {
               rejectRequest('memory-binding-expired', '本轮记忆授权已变更，请重新发送')
             }
             recheckMemory()
           }
-          enteredHost = true
-          yield* next() as AsyncIterable<unknown>
+          if (needsAdmission) {
+            if (!gate || !persona) rejectRequest('host-admission-unavailable', '当前宿主无法安全发送这次记忆，请重新发送')
+            binding = bindMemoryTransport(gate, db, options, () => liveBinding() && stepCurrent() &&
+              runtime.personaInit?.identityHash === persona && gate === transportAdmission(llmApi) &&
+              options.sessionId === sessionKey && options.purpose === initialPurpose, recheckMemory, outcome => {
+                for (const manifest of checked) {
+                  if (manifest?.runId) deliveries.record(manifest.runId, manifest.requestId, outcome)
+                }
+              })
+          }
+          try {
+            let pressure: ReturnType<HostContextMonitor['beforeRequest']>
+            let pressureSession: object | undefined
+            try {
+              const session = sessionKey ? digestAgents?.get?.(sessionKey)?.session : undefined
+              if (session && typeof session === 'object') {
+                pressureSession = session
+                pressure = contextMonitor.beforeRequest(session, options, () => {
+                  if (!options.signal?.aborted) saveDesktopProgress(session, { type: 'pressure' })
+                }, checked)
+              }
+            } catch {
+              diagnostics.report('上下文组装', 'pressure-unavailable', '请求容量暂不可读')
+            }
+            if (pressure?.blocked) {
+              throw new Error(blockedInputMessage(pressureSession && contextMonitor.forSession(pressureSession)))
+            }
+            beginUsage?.()
+            enteredHost = true
+            yield* observeChatStream(() => next() as AsyncIterable<unknown>, pressure, options.signal)
+          } finally {
+            binding?.close()
+            if (!binding?.accepted()) for (const manifest of checked) if (manifest) injectionManifests.drop(manifest.requestId)
+          }
         })()
         const actual = checked.length && result.mode === 'full' && (options.purpose === undefined || options.purpose === 'chat') && liveBinding()
-          ? observeRecallResponse(source, recordResponse, () => logger.warn?.('[psyche] RECALL_RESPONSE_WRITE_FAILED'))
+          ? observeRecallResponse(source, recordResponse, () => logger.warn?.('[psyche] RECALL_RESPONSE_WRITE_FAILED'),
+              chunk => binding?.attemptFor(chunk) ?? null)
           : source
         let identity: ReturnType<typeof hostUsageIdentity> = null
         if (sessionKey && runtimeInput && runtimeCurrent() && runtime.db === db) {
@@ -5113,7 +5325,7 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
           } catch { logger.warn?.('[psyche][usage] HOST_USAGE_ATTRIBUTION_UNAVAILABLE') }
         }
         const observe = () => identity ? observeHostUsage(actual, options, identity, () => runtime.db === db ? db : null,
-          () => logger.warn?.('[psyche][usage] HOST_USAGE_WRITE_FAILED'), () => enteredHost, usageWriter) : actual
+          () => logger.warn?.('[psyche][usage] HOST_USAGE_WRITE_FAILED'), () => enteredHost, usageWriter, begin => { beginUsage = begin }) : actual
         if (managedPersona) {
           const inputSignal = sessionKey === null ? null : personaTurns.inputSignal(sessionKey, requestMessages)
           if (!sessionKey || !inputSignal || identity?.category !== 'pet' || options.tools?.length) {
@@ -5156,11 +5368,18 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
     const offDisposed = ctx.on('session/disposed', (session: unknown) => {
       const id = (session as { id?: unknown } | null)?.id
       if (typeof id === 'string') {
-        conversationRecallRequests.delete(id)
-        recallMetaBySession.delete(id)
-        recallTurnSeen.delete(id)
+        const live = digestAgents?.get?.(id)?.session
+        if (!live || live === session) {
+          conversationRecallRequests.delete(id)
+          recallMetaBySession.delete(id)
+          recallTurnSeen.delete(id)
+        }
       }
-      if (session && typeof session === 'object') desktopPolicy.endSession(session)
+      if (session && typeof session === 'object') {
+        desktopPolicy.endSession(session)
+        contextMonitor.release(session)
+        captureHost.release(session)
+      }
       turnExpression.drop(session)
       activityForeground.release(session)
     })
@@ -5172,10 +5391,28 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
       modelObserved = true
     })
     const off = ctx.on('session/event', (session: unknown, event: unknown) => {
+      const seq = (event as { seq?: unknown } | null)?.seq
+      if (session && typeof session === 'object' && typeof seq === 'number' && Number.isSafeInteger(seq) &&
+          seq > (compactionHeads.get(session) ?? 0)) compactionHeads.set(session, seq)
       const previousTurn = activityForeground.turnId(session)
       activityForeground.observe(session, event)
       if (activityForeground.turnId(session) !== previousTurn) turnExpression.drop(session)
       const eventType = (event as SessionEventLike)?.type
+      const emittingId = (session as SessionLike)?.id
+      const liveSession = emittingId ? digestAgents?.get?.(emittingId)?.session : undefined
+      const currentSource = !liveSession || liveSession === session
+      if (currentSource && runtimeCurrent() && (eventType === 'turn/start' || eventType === 'tool/result' || eventType === 'turn/end' ||
+          eventType === 'compaction/start' || eventType === 'compaction/end')) {
+        contextMonitor.event(session, event)
+      }
+      const turn = ((event as SessionEventLike)?.data as { turn?: number } | undefined)?.turn
+      const late = eventType === 'turn/end' ? (previousTurn === null || activityForeground.turnId(session) === previousTurn) :
+        typeof turn === 'number' && activityForeground.turnId(session, turn) === null
+      if (currentSource && (eventType === 'tool/result' || eventType === 'compaction/start' ||
+          eventType === 'compaction/end' || (!late && (eventType === 'tool/call' || eventType === 'turn/end')))) {
+        // A late receipt can reconcile its original call, never snapshot the new turn.
+        saveDesktopProgress(session, event as SessionEventLike, undefined, eventType === 'tool/result' && late)
+      }
       if (eventType === 'turn/start' || eventType === 'turn/end') seaTurn = null
       // D-2 owns group Source/outputs. Never duplicate the batch projection via desktop Capture/Ghost.
       if(typeof (session as SessionLike)?.id==='string'&&(session as SessionLike).id!.startsWith('qq-group-'))return
@@ -5209,6 +5446,7 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
               checkpointId: brief.checkpointId, revision: brief.revision }
             : null
         }, activityForeground.turnId(session, typeof compactionTurn === 'number' ? compactionTurn : undefined))) {
+          contextMonitor.verified(session, event)
           hostDoctor.observe('compaction')
         }
       }
@@ -5530,6 +5768,7 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
           if (platform === null || identity?.platform !== 'desktop') return null
           const binding = readActiveProjectBinding(db, sessionId, 'main', platform)
           if (!binding) return null
+          if (!transportAdmission(llmApi)) return { text: '', checkpointId: null, revision: null, binding }
           const brief = buildProjectBrief({ db, sessionId, platform, projectId: binding.projectId,
             branchKey: sessionProjectBranch(db, binding), allowSameSessionManualEvidence: true,
             isCurrentPersonalAccess: access.isCurrent })
@@ -5538,15 +5777,18 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
           }
           const checkpoint: ContinuityPoint = { ...binding, checkpointId: brief.checkpointId, revision: brief.revision }
           const first = compactionContinuity.initialHint(identity, turnId, checkpoint)
-          const wake = compactionContinuity.hint(sessionId, identity, checkpoint, turnId) || first
-          return { text: [wake, brief.text].filter(Boolean).join('\n'), checkpointId: brief.checkpointId, revision: brief.revision, binding }
+          const wake = compactionContinuity.projectWake(sessionId, checkpoint, turnId)
+          return { text: [wake?.text || first, brief.text].filter(Boolean).join('\n'), wakeStamp: wake?.stamp,
+            checkpointId: brief.checkpointId, revision: brief.revision, binding }
         }
         const readGrowth = (db: Db, binding: object, usePreferences: boolean, current?: () => boolean) => {
           const text = readPersistedGrowthLine(db, PHASE_LABELS)
           if (!current) return { text, confirmedCount: null }
           const read = () => {
-            const changes = readConfirmedGrowthChanges(db, { limit: 3, requirePersonalEvidence: true })
-              .map(row => ({ ...row, statement: formatConfirmedGrowthLine(row) }))
+            // Owner-selected style directions use fixed labels only. Free text
+            // from confirmed memories needs the same gate as structured recall.
+            const changes = transportAdmission(llmApi) ? readConfirmedGrowthChanges(db, { limit: 3, requirePersonalEvidence: true })
+              .map(row => ({ ...row, statement: formatConfirmedGrowthLine(row) })) : []
             if (!usePreferences) return changes
             try { return [...changes, ...expressions.select(db)] }
             catch (error) {
@@ -5558,7 +5800,7 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
             const confirmed = read()
             if (!confirmed.length) return { text, confirmedCount: 0 }
             const section = continuitySection(confirmed.map(row => row.statement).join('\n'))
-            growthGrants.set(binding, { section, current: () => {
+            growthGrants.set(binding, { section, requiresAdmission: !!transportAdmission(llmApi), current: () => {
               if (!current()) return false
               const latest = read()
               return latest.length === confirmed.length && latest.every((row, index) =>
@@ -5622,25 +5864,25 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
               const affect = cfg.mood?.enabled === false ? null : readContactAffectSync(db, memory?.scope.contactId, now)
               let project = ownDesktop ? readProjectProjection(db, agent, memory, turnId) : null
               let wakeCard = ''
+              let wake: ContinuityGrant | null = null
               if (ownDesktop && sessionId &&
                   briefPlatformFor(resolveSessionChannel(sessionId, ownerUin(), channelBindingOf(agent))) === 'desktop') {
-                const first = compactionContinuity.desktopHint(identity, turnId)
-                if (!project?.checkpointId) {
-                  wakeCard = compactionContinuity.hint(sessionId, identity, null, turnId) || first
-                }
+                if (project?.checkpointId) compactionContinuity.desktopHint(identity, turnId)
+                else wake = compactionContinuity.desktopWake(sessionId, identity, turnId)
               }
-              const continuity = project?.text || wakeCard
-              if (continuity && sessionId && memory && turnId) {
-                const section = continuitySection(continuity)
+              const section = project?.text ? continuitySection(project.text, project.wakeStamp) : wake?.section
+              if (section && sessionId && memory && turnId) {
                 const original = project
-                continuityGrants.set(identity, { section, current: () => {
+                continuityGrants.set(identity, { section, requiresAdmission: !!project?.text, current: () => {
                   if (!runtimeCurrent() || runtime.db !== db || runtimeInputs.read(sessionId) !== identity ||
                       activityForeground.turnId(agent?.session) !== turnId || !memory.isCurrent() ||
                       delegationOfAgent(agent) !== false || runtime.personaInit?.identityHash !== persona) return false
+                  if (wake && (!wake.current() ||
+                      briefPlatformFor(resolveSessionChannel(sessionId, ownerUin(), channelBindingOf(agent))) !== 'desktop')) return false
                   const latest = readProjectProjection(db, agent, memory, turnId)
                   return latest?.binding.bindingId === original?.binding.bindingId &&
                     latest?.binding.generation === original?.binding.generation && latest?.checkpointId === original?.checkpointId &&
-                    latest?.revision === original?.revision && latest?.text === original?.text
+                    latest?.revision === original?.revision && latest?.wakeStamp === original?.wakeStamp && latest?.text === original?.text
                 } })
                 if (project?.text) project = { ...project, text: section }
                 else wakeCard = section
@@ -5656,28 +5898,37 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
                   runtimeInputs.read(sessionId) === identity && runtime.personaInit?.identityHash === persona &&
                   activityForeground.turnId(agent?.session) === turnId && delegationOfAgent(agent) === false &&
                   memory.isCurrent() : undefined) : null
-              const allowIntention = cfg.projection?.intention === true && canReadPersona && memory?.kind === 'personal'
-              const planAccess: ProjectPlanAccess | null = allowIntention && project?.checkpointId && sessionId && memory
-                ? { ...project.binding, sessionId, isCurrent: memory.isCurrent } : null
-              const projectIntention = planAccess ? readProjectPlanIntention(db, planAccess, at) : null
-              const intention = allowIntention ? projectIntention ?? readLatestIntentionLine(db,
-                { now: at, personaId: 'main', personalOnly: true }) : null
+              intentionGrants.delete(identity)
+              let intention: ContinuityGrant | null = null
+              if (transportAdmission(llmApi) && cfg.projection?.intention && canReadPersona &&
+                  memory?.kind === 'personal' && sessionId && turnId) {
+                const planAccess: ProjectPlanAccess | null = project?.checkpointId
+                  ? { ...project.binding, sessionId, isCurrent: memory.isCurrent } : null
+                try {
+                  intention = intentionGrant(db, planAccess, () => runtimeCurrent() && runtime.db === db &&
+                    runtimeInputs.readForAgent(agent) === identity && runtime.personaInit?.identityHash === persona &&
+                    activityForeground.turnId(agent?.session) === turnId && personaGate(agent) && memory.isCurrent())
+                  if (intention) intentionGrants.set(identity, intention)
+                } catch (error) {
+                  diagnostics.report('上下文组装', 'intention-read-failed', '跳过本次意愿', error)
+                }
+              }
               const capabilities = ownDesktop ? ecosystem.list().filter(item => item.status === 'active')
                 .flatMap(item => item.capabilities.filter(offer => offer.available).map(({ kind, apiVersion, operations }) =>
                   ({ kind, apiVersion, operations: [...operations] }))) : null
               const webActivity = ownDesktop ? readWebActivity(db, 'main', at, cfg.activity?.webReadsPer24Hours) : null
               const activity = webActivity ? { active: webActivity.active, used: webActivity.used, limit: webActivity.limit,
                 scheduled: activitySchedule.pendingState ?? durableWebSchedule.pendingState } : null
-              return { at, turnId, personaRevision: persona, personaText, memory, recall, project, wakeCard, growth, intention, mood, affect, turnStyle,
+              return { at, turnId, personaRevision: persona, personaText, memory, recall, project, wakeCard, growth,
+                intention: intention?.section ?? null, mood, affect, turnStyle,
                 capabilities, activity, budget,
                 isCurrent: () => {
                   if (!personaConsistent || !runtimeCurrent() || runtime.db !== db || runtime.personaInit?.identityHash !== persona ||
                       runtimeInputs.readForAgent(agent) !== identity || turnId !== activityForeground.turnId(agent?.session) ||
-                      memory?.isCurrent() === false) return false
+                      memory?.isCurrent() === false || (intention && !intention.current())) return false
                   if (!project || !sessionId) return true
                   const active = readActiveProjectBinding(db, sessionId, 'main', 'desktop')
-                  return active?.bindingId === project.binding.bindingId && active.generation === project.binding.generation &&
-                    (!projectIntention || (planAccess !== null && readProjectPlanIntention(db, planAccess, Date.now()) === projectIntention))
+                  return active?.bindingId === project.binding.bindingId && active.generation === project.binding.generation
                 },
               }
             })
@@ -5919,9 +6170,10 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
     })
 
     // C2-C：本轮「记忆上下文」的只读回执（turnTail 标签展开用）。
-    // 只按 session+turn 查 pre-step 回执，不接受 runId；只返回 completed 且确实注入的条目。
+    // 已组装和已发送分开，当前宿主能力不能推断历史请求的发送结果。
     const injectionRoutes = buildInjectionRoutes({
-      ready,
+      ready, deliveries,
+      hostLocalRecallOnly: () => !transportAdmission(llmApi),
       db: () => runtime.db,
       unavailable: () => '记忆引擎还没准备好',
       channelAccess: session => {
@@ -5965,6 +6217,11 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
     const projectHandoffRoutes = registerProjectHandoffRoutes({
       ready,
       db: () => runtime.db,
+      continuationAccess,
+      continuationPeers: async sessionId => {
+        const workspaces = (await readWorkspaceViews())?.filter(w => w.sessionIds.includes(sessionId))
+        return workspaces?.length === 1 ? workspaces[0].sessionIds : []
+      },
       desktopIdentity: (sessionId) => {
         const binding = runtimeInputs.read(sessionId)
         return runtimeCurrent() && binding?.platform === 'desktop' && !binding.groupId ? binding : null
@@ -5983,6 +6240,7 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
       agent: key => digestAgents?.get?.(key) as { session?: { id?: string } } | undefined,
       session: key => (ctx.get?.('sessions') as { get(key: string): unknown } | undefined)?.get(key),
       desktopBinding: agent => desktopBinding(agent, id),
+      pressure: session => contextMonitor.forSession(session),
       tools: ctx.tools,
       policy: desktopGuard ? desktopPolicy : undefined,
     }, change)
@@ -6022,6 +6280,11 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
           build: startupBuild,
           startedAt: runtime.startedAt,
           databaseSchema: runtime.db?.userVersion() ?? null,
+          contextPressure: contextMonitor.latest,
+          hostRuntime,
+          memoryTransport: transportAdmission(llmApi)
+            ? { mode: 'per-attempt', protocol: 'dsh.transport-admission/2' }
+            : { mode: 'local-only', protocol: null },
           observation: observationInventory(ctx.tools, () => ctx.get?.('computerUse')),
           ...hostDoctor.status({
             ready: ecosystemReady(), guardInstalled: qqToolGuardAvailable,
@@ -6206,6 +6469,7 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
           await ready
           try {
             const blockedReason = qqBlocked()
+            const snapshot = qqBridge?.adminSnapshot() ?? null
             const participant = ecosystem.list().find(item => item.component === QQ_PARTICIPANT_ID &&
               item.builtIn === builtInQq && item.peerFingerprint === null)
             response.setHeader?.('Cache-Control', 'no-store')
@@ -6219,8 +6483,8 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
                   // 桥接没建起来时要能分清「没开」和「开不起来」。
                   startError: qqStartError,
                   failedEpoch: bridgeFailedEpoch,
-                  snapshot: qqBridge?.adminSnapshot() ?? null,
-                  logs: qqLogs.snapshot(),
+                  snapshot,
+                  logs: qqLogs.snapshot(blockedReason ? undefined : snapshot?.accountView),
                 }),
                 channel: {
                   source: builtInQq ? 'builtin' : 'plugin',
@@ -6336,11 +6600,17 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
         issueSlangHandle: target => qqObjects.issue(qqCurrentAccount(), target),
         resolveSlangHandle: handle => qqObjects.resolve(handle),
         diagnostics: async service => {
+          const bridge = qqBridge
+          const accountView = bridge?.adminSnapshot().accountView ?? null
+          const workspace = await qqWorkspaceCard().catch(() => null)
+          const snapshot = qqBridge?.adminSnapshot() ?? null
+          if (!runtimeCurrent() || bridge !== qqBridge || accountView !== (snapshot?.accountView ?? null)) {
+            return { ok: false, error: { code: 'E_QQ_DIAGNOSTIC_CHANGED', message: '账号已变化，请重新读取诊断。' } }
+          }
           const status = service.replyWindowStatus().body as unknown as {
             status?: string
             items?: Array<{ key: string; inWindow: boolean; source: string }>
           }
-          const snapshot = qqBridge?.adminSnapshot() ?? null
           const policies = parseQqContactPolicies(config.qq?.contacts)
           const hourly =
             policies.kind === 'ok'
@@ -6348,7 +6618,6 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
                   .map((entry) => entry.maxPerHour)
                   .filter((value): value is number => typeof value === 'number')
               : []
-          const workspace = await qqWorkspaceCard().catch(() => null)
           const pending = buildPendingReminders({ db: runtime.db as never, personaId: 'main', limit: 50 })
           // DG-05：额度只报「磁盘配置」是不够的——配置没应用成功、或桥根本没连上时，
           // 磁盘上的上限都没有在运行时生效。trusted 与原因取自同一份 runtime 事实。
@@ -6359,6 +6628,7 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
               : qqBridge.configTrust()
           return {
             ok: true,
+            accountView,
             sections: collectQqDiagnosticSummary({
               bridge: () => snapshot,
               policy: () =>
@@ -6393,7 +6663,8 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
               // `groupGaps` 是只读计数：旧形态群来源没有账号、群来源没有轮次身份。
               // 它们永远进不了候选，但「进不了」不等于「隔离生效」，所以要看得见。
               digest: () => ({
-                ...(qqLastDigestPlan ?? {}),
+                ...(qqLastDigestPlan.read(qqBridge, (bindingId, sessionRef) =>
+                  runtimeCurrent() && authorizeDigestBinding(runtime.db, bindingId, sessionRef)) ?? {}),
                 workerWired: digestWorkerWired,
                 groupGaps: (() => {
                   try {
@@ -6449,7 +6720,7 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
           await ready
           response.setHeader?.('Cache-Control', 'no-store')
           const page = qqBridge === null
-            ? { generatedAt: new Date().toISOString(), items: [], nextBefore: null, matched: 0 }
+            ? { generatedAt: new Date().toISOString(), items: [], nextBefore: null, matched: 0, accountView: null }
             : qqBridge.diagnosticPage(parsed.filter)
           sendJson(response, { ok: true, ...page })
         },
@@ -6821,6 +7092,27 @@ function activateBusiness(ctx: Context, config: PsycheConfig, runtime: Runtime, 
                 runtime.log.info('backup', `备份完成：${result.file}（${Math.round(result.bytes / 1024)} KB，${result.durationMs} ms）`)
                 // 回包带上最新的 ops()：前端不用再追一发 GET 才能刷新运维面板。
                 sendJson(response, { ok: true, action, backup: result, ops: ops() })
+                return
+              }
+              case 'revoke-growth-source': {
+                const sourceId = typeof body.sourceId === 'string' ? body.sourceId.trim() : ''
+                if (!sourceId || sourceId.length > 256 || body.confirm !== sourceId) {
+                  send(response, 400, { ok: false, error: '请核对并确认来源 ID' })
+                  return
+                }
+                const db = runtime.db
+                if (!db || runtime.core?.writesFrozen !== false) {
+                  send(response, 503, { ok: false, error: '当前记忆库暂停写入' })
+                  return
+                }
+                const found = db.transaction(() => {
+                  if (!owner.isCurrent() || runtime.db !== db || runtime.core?.writesFrozen !== false) {
+                    throw new Error('E_OWNER_RESULT_EXPIRED')
+                  }
+                  return revokeGrowthSource(db, sourceId, owner.id)
+                }, { important: true })
+                if (!found) send(response, 404, { ok: false, error: '未找到该来源' })
+                else sendJson(response, { ok: true, action })
                 return
               }
               case 'sync-growth': {

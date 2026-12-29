@@ -34,6 +34,7 @@
     "src/client/sea-renderer.ts",
     "src/client/sea-controls.ts",
     "src/client/tabs/sea.ts",
+    "src/client/desktop-continuation.ts",
     "src/client/index.ts"
   ],
   "include": [],

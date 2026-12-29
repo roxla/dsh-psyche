@@ -548,6 +548,10 @@ try {
       const request = { ...reading.selection, fromMs: 0, toMs: reading.selected.metadata.durationMs,
         id: provider.id, instanceId: provider.instanceId, recognizer: recognizer.name }
       const speechCount = () => db.get("SELECT count(*) n FROM activity_budget_runs WHERE action='video-audio'").n
+      const initialRuns = speechCount()
+      const stale = { ...request, voiceRevision: provider.revision - 1 }
+      assert.equal((await call('transcribe', stale)).body.error, 'ECOSYSTEM_VOICE_UNAVAILABLE')
+      assert.equal(speechCount(), initialRuns)
       const originalSpeech = engine.speech
       const extracting = Promise.withResolvers()
       engine.speech = async (_path, _from, _to, _offset, signal) => {
@@ -585,6 +589,9 @@ try {
       assert.match(transcript.text, recognizer.culture === 'zh-CN' ? /你好.*星期一/u : /good morning.*speech test/iu)
       assert.ok(transcript.segments.every(segment => segment.startMs >= transcript.fromMs && segment.startMs + segment.durationMs <= transcript.toMs))
       assert.deepEqual((await call('transcribe', request)).body.transcript, transcript)
+      assert.deepEqual((await call('transcribe', { ...request, voiceRevision: provider.revision })).body.transcript, transcript)
+      assert.equal((await call('transcribe', stale)).body.error, 'ECOSYSTEM_VOICE_UNAVAILABLE')
+      assert.equal(speechCount(), speechBefore + 1)
       const captured = (await call('receipt', reading.selection)).body.receipt
       const { transcriptId, ...observation } = transcript
       assert.deepEqual(captured.observations[1], { kind: 'asr', ...observation })

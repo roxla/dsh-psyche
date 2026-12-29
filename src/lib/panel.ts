@@ -122,6 +122,7 @@ export interface FoldPreview {
  * 读法：ok=false 时看 error/attempts/selfCheck；ok=true 时 state/growth 仍可能为 null（各自失败）。
  */
 export interface PanelPayload {
+  memoryTransport?: 'local-only' | 'per-attempt'
   ok: boolean
   enabled: boolean
   driver: string | null
